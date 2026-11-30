@@ -62,6 +62,7 @@ pub mod napalm_mx_ir_optimizing;
 pub mod napalm_gc;
 pub mod napalm_interner;
 pub mod napalm_ir;
+pub mod napalm_lir;
 pub mod napalm_lowerer;
 pub mod napalm_modules;
 pub mod napalm_trace_ir;

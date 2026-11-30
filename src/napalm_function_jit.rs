@@ -8,7 +8,7 @@
 //! preserving auto-memoization, async semantics and the normal frame ABI.
 
 use super::*;
-use cranelift::codegen::ir::{BlockArg, StackSlotData, StackSlotKind, UserFuncName};
+use cranelift::codegen::ir::UserFuncName;
 
 #[path = "napalm_wfjit_ir.rs"]
 mod wf_ir;
@@ -18,7 +18,8 @@ use cranelift::codegen::settings::{self, Configurable};
 use cranelift::frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift::jit::{JITBuilder, JITModule};
 use cranelift::module::{default_libcall_names, Linkage, Module};
-use cranelift::prelude::{AbiParam, FloatCC, InstBuilder, IntCC, MemFlagsData, types};
+use cranelift::prelude::types;
+use crate::napalm_lir as lir;
 use std::ffi::c_void;
 use std::mem::offset_of;
 
@@ -54,6 +55,8 @@ pub(crate) struct WholeFunctionJitStats {
     pub v2_compiled_functions: u64,
     /// Calls inlined by the v2 tier.
     pub v2_inlined_calls: u64,
+    /// Functions recompiled by the LLVM tier.
+    pub llvm_compiled_functions: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +88,25 @@ struct FunctionSlot {
     failed_sites: Vec<u32>,
     /// Speculative recompilations so far (each re-reads the profiles).
     recompiles: u8,
+    /// Body entries counted by the Cranelift tier's code (stable address,
+    /// kept across recompilations); allocated with the first compilation.
+    entry_counter: Option<Box<std::cell::UnsafeCell<u64>>>,
+    llvm: WfLlvmTier,
+}
+
+/// LLVM tier of one compiled function.
+enum WfLlvmTier {
+    /// Not eligible (no LLVM tier, or not compiled yet).
+    None,
+    /// Running Cranelift code; compiled by LLVM once the counter is hot.
+    Waiting(WfLlvmSource),
+    /// Hot, but the trace JIT (which owns the LLVM workers) was busy running
+    /// a trace: queued in `llvm_deferred` until it is back.
+    Deferred(WfLlvmSource),
+    /// Compiling; the result carries `ticket`.
+    Queued { ticket: u32 },
+    Installed,
+    Failed,
 }
 
 /// Speculative recompilations before the function is left to the
@@ -100,6 +122,7 @@ impl Default for FunctionSlot {
             hotness: 0, profile_retries: 0, state: FunctionState::Cold, entry: None,
             native_entries: 0, bailouts: 0, speculative: false,
             speculation_failures: 0, failed_sites: Vec::new(), recompiles: 0,
+            entry_counter: None, llvm: WfLlvmTier::None,
         }
     }
 }
@@ -115,296 +138,304 @@ pub(super) struct WholeFunctionJit {
         std::rc::Rc<std::cell::RefCell<crate::napalm_collections::HashMap<usize, usize>>>>,
     /// v2 background compiler (started on the first v2 compilation).
     background: Option<WfBackground>,
+    /// Body entries after which a function is recompiled by LLVM
+    /// (`NAPALM_WFJIT_LLVM_THRESHOLD`); `None` disables the tier.
+    llvm_threshold: Option<u64>,
+    /// Replies of the LLVM workers (shared with the trace tier) and how many
+    /// are outstanding.
+    llvm_reply: Option<(std::sync::mpsc::Sender<crate::napalm_tracing_jit::llvm::LirUnitDone>,
+        std::sync::mpsc::Receiver<crate::napalm_tracing_jit::llvm::LirUnitDone>)>,
+    llvm_pending: u32,
+    llvm_next_ticket: u32,
+    /// Functions whose LLVM request waits for the trace JIT (`Deferred`).
+    llvm_deferred: Vec<u32>,
+    /// Functions whose Cranelift code crossed the LLVM threshold, reported by
+    /// the code itself (`napalm_wfjit_llvm_due`); `llvm_attention` flags them
+    /// for the next interpreter entry (one hot bool instead of a per-call slot
+    /// check, which measured ~3% on entry-heavy code).
+    llvm_due: Vec<u32>,
+    llvm_attention: bool,
 }
 
-/// Every runtime helper declared in a whole-function `JITModule`.
-#[derive(Clone, Copy)]
-struct JitHelpers {
-    runtime_op: cranelift::module::FuncId,
-    direct_call: cranelift::module::FuncId,
-    direct_method: cranelift::module::FuncId,
-    profiled_method: cranelift::module::FuncId,
-    call_to_return: cranelift::module::FuncId,
-    reconstruct_frames: cranelift::module::FuncId,
-    string_eq: cranelift::module::FuncId,
-    string_code_point_at: cranelift::module::FuncId,
-    bytes_index: cranelift::module::FuncId,
-    call_explicit: cranelift::module::FuncId,
-    invoke_explicit: cranelift::module::FuncId,
-    small_map_literal_regs: cranelift::module::FuncId,
-    profiled_small_map: cranelift::module::FuncId,
-    profiled_small_map_commit: cranelift::module::FuncId,
-    specialized_factory: cranelift::module::FuncId,
-    bind_factory_contract: cranelift::module::FuncId,
-    reserved_typed_array: cranelift::module::FuncId,
-    speculation_failed: cranelift::module::FuncId,
-    write_barrier: cranelift::module::FuncId,
-    store_field_checked: cranelift::module::FuncId,
-    string_concat: cranelift::module::FuncId,
-    new_object: cranelift::module::FuncId,
-}
-
-/// A Cranelift module for whole-function code with every runtime helper
-/// registered and declared, owned by the v2 background compiler (worker thread).
-fn new_jit_module() -> Result<(JITModule, JitHelpers), String> {
-        let mut flags = settings::builder();
-        flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
-        flags.set("enable_alias_analysis", "true").map_err(|e| e.to_string())?;
-        flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
-        flags.set("is_pic", if cfg!(target_arch = "x86_64") { "true" } else { "false" })
-            .map_err(|e| e.to_string())?;
-        let isa = cranelift::native::builder()
-            .map_err(|e| format!("Cranelift does not support this host: {e}"))?
-            .finish(settings::Flags::new(flags))
-            .map_err(|e| format!("cannot build whole-function ISA: {e}"))?;
-
-        let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-        builder.symbol("napalm_wfjit_runtime_op", napalm_wfjit_runtime_op as *const u8);
-        builder.symbol("napalm_wfjit_direct_call", napalm_wfjit_direct_call as *const u8);
-        builder.symbol("napalm_wfjit_direct_method", napalm_wfjit_direct_method as *const u8);
-        builder.symbol("napalm_wfjit_profiled_method", napalm_wfjit_profiled_method as *const u8);
-        builder.symbol("napalm_wfjit_call_to_return", napalm_wfjit_call_to_return as *const u8);
-        builder.symbol("napalm_wfjit_reconstruct_frames", napalm_wfjit_reconstruct_frames as *const u8);
-        builder.symbol("napalm_wfjit_string_eq", napalm_wfjit_string_eq as *const u8);
-        builder.symbol("napalm_wfjit_string_code_point_at", napalm_wfjit_string_code_point_at as *const u8);
-        builder.symbol("napalm_wfjit_bytes_index", napalm_wfjit_bytes_index as *const u8);
-        builder.symbol("napalm_wfjit_call_explicit", napalm_wfjit_call_explicit as *const u8);
-        builder.symbol("napalm_wfjit_invoke_explicit", napalm_wfjit_invoke_explicit as *const u8);
-        builder.symbol(
-            "napalm_wfjit_small_map_literal_regs",
-            napalm_wfjit_small_map_literal_regs as *const u8,
-        );
-        builder.symbol(
-            "napalm_wfjit_profiled_small_map",
-            napalm_wfjit_profiled_small_map as *const u8,
-        );
-        builder.symbol(
-            "napalm_wfjit_profiled_small_map_commit",
-            napalm_wfjit_profiled_small_map_commit as *const u8,
-        );
-        builder.symbol(
-            "napalm_wfjit_specialized_factory",
-            napalm_wfjit_specialized_factory as *const u8,
-        );
-        builder.symbol(
-            "napalm_wfjit_bind_factory_contract",
-            napalm_wfjit_bind_factory_contract as *const u8,
-        );
-        builder.symbol(
-            "napalm_wfjit_commit_reserved_typed_array",
-            napalm_wfjit_commit_reserved_typed_array as *const u8,
-        );
-        builder.symbol("napalm_wfjit_speculation_failed", napalm_wfjit_speculation_failed as *const u8);
-        builder.symbol("napalm_wfjit_write_barrier", trace_heap_write_barrier as *const u8);
-        builder.symbol("napalm_wfjit_store_field_checked", napalm_wfjit_store_field_checked as *const u8);
-        builder.symbol("napalm_wfjit_string_concat", napalm_wfjit_string_concat as *const u8);
-        builder.symbol("napalm_wfjit_new_object", trace_new_object as *const u8);
-        let mut module = JITModule::new(builder);
-        if module.target_config().pointer_type() != types::I64 {
-            return Err("Napalm whole-function JIT requires a 64-bit host".to_owned());
-        }
-        let pointer = module.target_config().pointer_type();
-
-        let mut helper_sig = module.make_signature();
-        helper_sig.params.push(AbiParam::new(pointer));
-        helper_sig.params.push(AbiParam::new(types::I32));
-        helper_sig.returns.push(AbiParam::new(pointer));
-        let runtime_id = module
-            .declare_function("napalm_wfjit_runtime_op", Linkage::Import, &helper_sig)
-            .map_err(|e| format!("cannot declare whole-function runtime helper: {e}"))?;
-        let direct_id = module
-            .declare_function("napalm_wfjit_direct_call", Linkage::Import, &helper_sig)
-            .map_err(|e| format!("cannot declare whole-function direct-call helper: {e}"))?;
-        let direct_method_id = module
-            .declare_function("napalm_wfjit_direct_method", Linkage::Import, &helper_sig)
-            .map_err(|e| format!("cannot declare whole-function direct method helper: {e}"))?;
-        let mut profiled_method_sig = module.make_signature();
-        profiled_method_sig.params.push(AbiParam::new(pointer)); // vm
-        profiled_method_sig.params.push(AbiParam::new(types::I32)); // op index
-        profiled_method_sig.params.push(AbiParam::new(types::I32)); // prepared target
-        profiled_method_sig.returns.push(AbiParam::new(pointer));
-        let profiled_method_id = module
-            .declare_function("napalm_wfjit_profiled_method", Linkage::Import, &profiled_method_sig)
-            .map_err(|e| format!("cannot declare whole-function profiled method helper: {e}"))?;
-        let call_to_return_id = module
-            .declare_function("napalm_wfjit_call_to_return", Linkage::Import, &helper_sig)
-            .map_err(|e| format!("cannot declare whole-function generic call helper: {e}"))?;
-        let mut reconstruct_sig = module.make_signature();
-        for _ in 0..3 { reconstruct_sig.params.push(AbiParam::new(pointer)); } // vm, descriptor, values
-        let reconstruct_id = module
-            .declare_function("napalm_wfjit_reconstruct_frames", Linkage::Import, &reconstruct_sig)
-            .map_err(|e| format!("cannot declare whole-function frame reconstruction helper: {e}"))?;
+/// Runtime helpers whole-function code calls: symbol, address and LIR
+/// signature (pointers are `I64`). The single source for the Cranelift module
+/// imports and for the LIR every backend consumes.
+fn wf_helper_table() -> Vec<(&'static str, usize, lir::Signature)> {
+    use lir::types::{I32, I64};
+    let sig = |params: &[lir::Type], returns: &[lir::Type]| lir::Signature::new(params, returns, lir::CallConv::Host);
+    let runtime = sig(&[I64, I32], &[I64]);
+    let leaf = sig(&[I64, I64, I64], &[I64]);
+    let native_call = sig(&[I64, I32, I32, I64], &[I64]);
+    vec![
+        ("napalm_wfjit_runtime_op", napalm_wfjit_runtime_op as usize, runtime.clone()),
+        ("napalm_wfjit_direct_call", napalm_wfjit_direct_call as usize, runtime.clone()),
+        ("napalm_wfjit_direct_method", napalm_wfjit_direct_method as usize, runtime.clone()),
+        // (vm, op index, prepared target)
+        ("napalm_wfjit_profiled_method", napalm_wfjit_profiled_method as usize, sig(&[I64, I32, I32], &[I64])),
+        ("napalm_wfjit_call_to_return", napalm_wfjit_call_to_return as usize, runtime),
+        // (vm, descriptor, values)
+        ("napalm_wfjit_reconstruct_frames", napalm_wfjit_reconstruct_frames as usize, sig(&[I64, I64, I64], &[])),
         // Pure leaf helpers: (vm, receiver word, argument word) -> word.
-        let mut leaf_sig = module.make_signature();
-        leaf_sig.params.push(AbiParam::new(pointer));
-        leaf_sig.params.push(AbiParam::new(types::I64));
-        leaf_sig.params.push(AbiParam::new(types::I64));
-        leaf_sig.returns.push(AbiParam::new(types::I64));
-        let mut declare_leaf = |name: &str| module.declare_function(name, Linkage::Import, &leaf_sig)
-            .map_err(|e| format!("cannot declare whole-function leaf helper {name}: {e}"));
-        let string_eq_id = declare_leaf("napalm_wfjit_string_eq")?;
-        let string_code_point_id = declare_leaf("napalm_wfjit_string_code_point_at")?;
-        let bytes_index_id = declare_leaf("napalm_wfjit_bytes_index")?;
-        let mut explicit_sig = module.make_signature();
-        explicit_sig.params.push(AbiParam::new(pointer)); // vm
-        explicit_sig.params.push(AbiParam::new(types::I32)); // root call op
-        explicit_sig.params.push(AbiParam::new(types::I32)); // target
-        explicit_sig.params.push(AbiParam::new(types::I64)); // receiver
-        explicit_sig.params.push(AbiParam::new(types::I32)); // has receiver
-        explicit_sig.params.push(AbiParam::new(pointer)); // arguments
-        explicit_sig.params.push(AbiParam::new(types::I32)); // argument count
-        explicit_sig.params.push(AbiParam::new(pointer)); // result slot
-        explicit_sig.returns.push(AbiParam::new(types::I32));
-        let call_explicit_id = module
-            .declare_function("napalm_wfjit_call_explicit", Linkage::Import, &explicit_sig)
-            .map_err(|e| format!("cannot declare whole-function explicit call helper: {e}"))?;
-        let mut invoke_sig = module.make_signature();
-        invoke_sig.params.push(AbiParam::new(pointer)); // vm
-        invoke_sig.params.push(AbiParam::new(types::I32)); // root call op
-        invoke_sig.params.push(AbiParam::new(types::I32)); // inlined function
-        invoke_sig.params.push(AbiParam::new(types::I32)); // its inline cache slot
-        invoke_sig.params.push(AbiParam::new(types::I64)); // receiver
-        invoke_sig.params.push(AbiParam::new(pointer)); // arguments
-        invoke_sig.params.push(AbiParam::new(types::I32)); // argument count
-        invoke_sig.params.push(AbiParam::new(pointer)); // result slot
-        invoke_sig.returns.push(AbiParam::new(types::I32));
-        let invoke_explicit_id = module
-            .declare_function("napalm_wfjit_invoke_explicit", Linkage::Import, &invoke_sig)
-            .map_err(|e| format!("cannot declare whole-function dispatched call helper: {e}"))?;
-
-        // Lightweight native-recursion helpers receive the owning function/op
-        // identity plus the explicit register base. They never rely on hot-frame
-        // register pointers, which is what lets nested calls avoid a Napalm Frame.
-        let mut native_call_sig = module.make_signature();
-        native_call_sig.params.push(AbiParam::new(pointer));
-        native_call_sig.params.push(AbiParam::new(types::I32));
-        native_call_sig.params.push(AbiParam::new(types::I32));
-        native_call_sig.params.push(AbiParam::new(pointer));
-        native_call_sig.returns.push(AbiParam::new(types::I64));
-        let small_map_regs_id = module
-            .declare_function(
-                "napalm_wfjit_small_map_literal_regs",
-                Linkage::Import,
-                &native_call_sig,
-            )
-            .map_err(|e| format!("cannot declare register-based small-map helper: {e}"))?;
-
-        let specialized_factory_id = module
-            .declare_function(
-                "napalm_wfjit_specialized_factory",
-                Linkage::Import,
-                &native_call_sig,
-            )
-            .map_err(|e| format!("cannot declare native specialized factory: {e}"))?;
-
-        let mut bind_contract_sig = module.make_signature();
-        bind_contract_sig.params.push(AbiParam::new(pointer));
-        bind_contract_sig.params.push(AbiParam::new(types::I32));
-        bind_contract_sig.params.push(AbiParam::new(types::I32));
-        bind_contract_sig.params.push(AbiParam::new(types::I64));
-        bind_contract_sig.returns.push(AbiParam::new(types::I64));
-        let bind_factory_contract_id = module
-            .declare_function(
-                "napalm_wfjit_bind_factory_contract",
-                Linkage::Import,
-                &bind_contract_sig,
-            )
-            .map_err(|e| format!("cannot declare specialized contract binder: {e}"))?;
-
-        let mut profiled_map_sig = module.make_signature();
-        profiled_map_sig.params.push(AbiParam::new(pointer)); // vm
-        profiled_map_sig.params.push(AbiParam::new(types::I32)); // shape
-        profiled_map_sig.params.push(AbiParam::new(pointer)); // initialized InlineMapValues
-        profiled_map_sig.returns.push(AbiParam::new(types::I64));
-        let profiled_small_map_id = module
-            .declare_function(
-                "napalm_wfjit_profiled_small_map",
-                Linkage::Import,
-                &profiled_map_sig,
-            )
-            .map_err(|e| format!("cannot declare profiled small-map helper: {e}"))?;
-
-        let mut profiled_map_commit_sig = module.make_signature();
-        profiled_map_commit_sig.params.push(AbiParam::new(pointer)); // vm
-        profiled_map_commit_sig.params.push(AbiParam::new(types::I64)); // reserved object address
-        profiled_map_commit_sig.params.push(AbiParam::new(types::I32)); // shape
-        profiled_map_commit_sig.params.push(AbiParam::new(pointer)); // initialized InlineMapValues
-        profiled_map_commit_sig.returns.push(AbiParam::new(types::I64));
-        let profiled_small_map_commit_id = module
-            .declare_function(
-                "napalm_wfjit_profiled_small_map_commit",
-                Linkage::Import,
-                &profiled_map_commit_sig,
-            )
-            .map_err(|e| format!("cannot declare profiled small-map commit helper: {e}"))?;
-
-        let mut typed_array_commit_sig = module.make_signature();
-        typed_array_commit_sig.params.push(AbiParam::new(pointer)); // interpreter
-        typed_array_commit_sig.params.push(AbiParam::new(types::I32)); // function
-        typed_array_commit_sig.params.push(AbiParam::new(types::I32)); // op
-        typed_array_commit_sig.params.push(AbiParam::new(types::I64)); // reserved object address
-        typed_array_commit_sig.returns.push(AbiParam::new(types::I64));
-        let reserved_typed_array_id = module
-            .declare_function(
-                "napalm_wfjit_commit_reserved_typed_array",
-                Linkage::Import,
-                &typed_array_commit_sig,
-            )
-            .map_err(|e| format!("cannot declare typed array Immix commit helper: {e}"))?;
-
-        let mut speculation_sig = module.make_signature();
-        speculation_sig.params.extend([AbiParam::new(pointer), AbiParam::new(types::I32), AbiParam::new(types::I32)]);
-        let speculation_failed_id = module
-            .declare_function("napalm_wfjit_speculation_failed", Linkage::Import, &speculation_sig)
-            .map_err(|e| format!("cannot declare speculation feedback helper: {e}"))?;
-
-        let mut barrier_sig = module.make_signature();
-        barrier_sig.params.extend([AbiParam::new(pointer), AbiParam::new(pointer), AbiParam::new(types::I64)]);
-        let write_barrier_id = module
-            .declare_function("napalm_wfjit_write_barrier", Linkage::Import, &barrier_sig)
-            .map_err(|e| format!("cannot declare write barrier helper: {e}"))?;
-        let mut store_sig = module.make_signature();
-        store_sig.params.extend([AbiParam::new(pointer), AbiParam::new(types::I64), AbiParam::new(types::I64), AbiParam::new(types::I32)]);
-        store_sig.returns.push(AbiParam::new(types::I32));
-        let store_field_checked_id = module
-            .declare_function("napalm_wfjit_store_field_checked", Linkage::Import, &store_sig)
-            .map_err(|e| format!("cannot declare checked field store helper: {e}"))?;
-        let concat_id = module
-            .declare_function("napalm_wfjit_string_concat", Linkage::Import, &leaf_sig)
-            .map_err(|e| format!("cannot declare string concatenation helper: {e}"))?;
-        let mut new_object_sig = module.make_signature();
-        new_object_sig.params.extend([AbiParam::new(pointer), AbiParam::new(types::I32), AbiParam::new(types::I64), AbiParam::new(types::I32), AbiParam::new(pointer)]);
-        new_object_sig.returns.push(AbiParam::new(types::I64));
-        let new_object_id = module
-            .declare_function("napalm_wfjit_new_object", Linkage::Import, &new_object_sig)
-            .map_err(|e| format!("cannot declare object allocation helper: {e}"))?;
-
-        Ok((module, JitHelpers {
-            runtime_op: runtime_id,
-            direct_call: direct_id,
-            direct_method: direct_method_id,
-            profiled_method: profiled_method_id,
-            call_to_return: call_to_return_id,
-            reconstruct_frames: reconstruct_id,
-            string_eq: string_eq_id,
-            string_code_point_at: string_code_point_id,
-            bytes_index: bytes_index_id,
-            call_explicit: call_explicit_id,
-            invoke_explicit: invoke_explicit_id,
-            small_map_literal_regs: small_map_regs_id,
-            profiled_small_map: profiled_small_map_id,
-            profiled_small_map_commit: profiled_small_map_commit_id,
-            specialized_factory: specialized_factory_id,
-            bind_factory_contract: bind_factory_contract_id,
-            reserved_typed_array: reserved_typed_array_id,
-            speculation_failed: speculation_failed_id,
-            write_barrier: write_barrier_id,
-            store_field_checked: store_field_checked_id,
-            string_concat: concat_id,
-            new_object: new_object_id,
-        }))
+        ("napalm_wfjit_string_eq", napalm_wfjit_string_eq as usize, leaf.clone()),
+        ("napalm_wfjit_string_code_point_at", napalm_wfjit_string_code_point_at as usize, leaf.clone()),
+        ("napalm_wfjit_bytes_index", napalm_wfjit_bytes_index as usize, leaf.clone()),
+        // (vm, root call op, target, receiver, has receiver, arguments, count, result slot) -> status
+        ("napalm_wfjit_call_explicit", napalm_wfjit_call_explicit as usize,
+            sig(&[I64, I32, I32, I64, I32, I64, I32, I64], &[I32])),
+        // (vm, root call op, inlined function, IC slot, receiver, arguments, count, result slot) -> status
+        ("napalm_wfjit_invoke_explicit", napalm_wfjit_invoke_explicit as usize,
+            sig(&[I64, I32, I32, I32, I64, I64, I32, I64], &[I32])),
+        // Native-recursion helpers: (vm, function, op, explicit register base).
+        ("napalm_wfjit_small_map_literal_regs", napalm_wfjit_small_map_literal_regs as usize, native_call.clone()),
+        ("napalm_wfjit_specialized_factory", napalm_wfjit_specialized_factory as usize, native_call),
+        // (vm, shape, initialized InlineMapValues) -> object
+        ("napalm_wfjit_profiled_small_map", napalm_wfjit_profiled_small_map as usize, sig(&[I64, I32, I64], &[I64])),
+        // (vm, reserved address, shape, initialized InlineMapValues) -> object
+        ("napalm_wfjit_profiled_small_map_commit", napalm_wfjit_profiled_small_map_commit as usize,
+            sig(&[I64, I64, I32, I64], &[I64])),
+        // (vm, function, op, object) -> object
+        ("napalm_wfjit_bind_factory_contract", napalm_wfjit_bind_factory_contract as usize,
+            sig(&[I64, I32, I32, I64], &[I64])),
+        // (vm, function, op, reserved address) -> object
+        ("napalm_wfjit_commit_reserved_typed_array", napalm_wfjit_commit_reserved_typed_array as usize,
+            sig(&[I64, I32, I32, I64], &[I64])),
+        // (vm, function, site)
+        ("napalm_wfjit_speculation_failed", napalm_wfjit_speculation_failed as usize, sig(&[I64, I32, I32], &[])),
+        // (vm, owner address, stored word)
+        ("napalm_wfjit_write_barrier", trace_heap_write_barrier as usize, sig(&[I64, I64, I64], &[])),
+        // (vm, object, value, slot) -> status
+        ("napalm_wfjit_store_field_checked", napalm_wfjit_store_field_checked as usize, sig(&[I64, I64, I64, I32], &[I32])),
+        ("napalm_wfjit_string_concat", napalm_wfjit_string_concat as usize, leaf),
+        // (vm, function): the body's entry counter reached the LLVM threshold.
+        ("napalm_wfjit_llvm_due", napalm_wfjit_llvm_due as usize, sig(&[I64, I32], &[])),
+        // (vm, kind tag, shape/class key, slot count, values) -> object | 0
+        ("napalm_wfjit_new_object", trace_new_object as usize, sig(&[I64, I32, I64, I32, I64], &[I64])),
+    ]
 }
 
+/// Import helper `name` from `wf_helper_table` into a LIR function.
+fn import_wf_helper(b: &mut lir::FunctionBuilder<'_>, table: &[(&'static str, usize, lir::Signature)], name: &str) -> lir::FuncRef {
+    let (symbol, address, signature) = table.iter().find(|(symbol, ..)| *symbol == name)
+        .unwrap_or_else(|| panic!("unknown whole-function helper {name}"));
+    b.import_function(lir::ExtFuncData {
+        name: (*symbol).to_owned(),
+        signature: signature.clone(),
+        target: lir::FuncTarget::Address(*address),
+        pure: false,
+    })
+}
+
+/// Name of the body in a whole-function LIR unit (the entry calls it).
+const WF_BODY_SYMBOL: &str = "napalm_wf_body";
+
+/// A whole-function compilation unit in LIR: the native body (`Tail`
+/// convention, native self-calls) and its host-ABI entry trampoline.
+struct WfLirUnit {
+    body: lir::Function,
+    entry: lir::Function,
+}
+
+/// Lower a v2 IR function to LIR. Pure data in, pure data out: it runs on a
+/// background compiler thread and feeds either backend. `entry_counter`
+/// (lower tiers only) is the cell counting body entries for the LLVM tier.
+fn wf_lir_unit(ir: &wf_ir::WfFunction, fast_alloc: Option<GcFastAllocationInfo>, entry_counter: Option<(usize, u64)>) -> WfLirUnit {
+    use lir::types::{F64, I32, I64};
+    let table = wf_helper_table();
+    let mut body_params = vec![I64, I64, I32];
+    body_params.extend(ir.param_types.iter().map(|ty| if *ty == wf_ir::WfTy::F64 { F64 } else { I64 }));
+    if ir.has_this { body_params.push(I64); }
+    let body_signature = lir::Signature::new(&body_params, &[I64], lir::CallConv::Tail);
+    let mut body = lir::Function::new(WF_BODY_SYMBOL, body_signature.clone());
+    {
+        let mut b = lir::FunctionBuilder::new(&mut body);
+        let self_ref = b.import_function(lir::ExtFuncData {
+            name: WF_BODY_SYMBOL.to_owned(),
+            signature: body_signature.clone(),
+            target: lir::FuncTarget::Local(WF_BODY_SYMBOL.to_owned()),
+            pure: false,
+        });
+        let mut helper = |name: &str| import_wf_helper(&mut b, &table, name);
+        let helpers = wf_lower::WfHelperRefs {
+            self_ref,
+            speculation_failed: helper("napalm_wfjit_speculation_failed"),
+            runtime_op: helper("napalm_wfjit_runtime_op"),
+            direct_call: helper("napalm_wfjit_direct_call"),
+            direct_method: helper("napalm_wfjit_direct_method"),
+            profiled_method: helper("napalm_wfjit_profiled_method"),
+            call_to_return: helper("napalm_wfjit_call_to_return"),
+            profiled_small_map: helper("napalm_wfjit_profiled_small_map"),
+            profiled_small_map_commit: helper("napalm_wfjit_profiled_small_map_commit"),
+            bind_factory_contract: helper("napalm_wfjit_bind_factory_contract"),
+            small_map_literal_regs: helper("napalm_wfjit_small_map_literal_regs"),
+            specialized_factory: helper("napalm_wfjit_specialized_factory"),
+            reserved_typed_array: helper("napalm_wfjit_commit_reserved_typed_array"),
+            reconstruct: helper("napalm_wfjit_reconstruct_frames"),
+            call_explicit: helper("napalm_wfjit_call_explicit"),
+            invoke_explicit: helper("napalm_wfjit_invoke_explicit"),
+            string_eq: helper("napalm_wfjit_string_eq"),
+            string_code_point_at: helper("napalm_wfjit_string_code_point_at"),
+            bytes_index: helper("napalm_wfjit_bytes_index"),
+            write_barrier: helper("napalm_wfjit_write_barrier"),
+            store_field_checked: helper("napalm_wfjit_store_field_checked"),
+            string_concat: helper("napalm_wfjit_string_concat"),
+            new_object: helper("napalm_wfjit_new_object"),
+            llvm_due: helper("napalm_wfjit_llvm_due"),
+        };
+        wf_lower::lower_body(&mut b, ir, fast_alloc, helpers, entry_counter);
+        b.finalize();
+    }
+    let entry = wf_lir_entry(ir, &body_signature, &table);
+    WfLirUnit { body: optimized_lir(body), entry: optimized_lir(entry) }
+}
+
+/// Run the LIR pipeline; a function the pipeline left invalid (a pass bug)
+/// is used unoptimized instead, and reported under `NAPALM_JIT_EVENTS`.
+fn optimized_lir(function: lir::Function) -> lir::Function {
+    let mut optimized = function.clone();
+    match lir::optimizing::optimize(&mut optimized) {
+        Ok(()) => optimized,
+        Err(error) => {
+            // Validation runs (`NAPALM_LIR_VERIFY=1`) must not hide pass bugs.
+            assert!(std::env::var_os("NAPALM_LIR_VERIFY").is_none(), "LIR optimization failed: {error}");
+            if std::env::var_os("NAPALM_JIT_EVENTS").is_some() {
+                eprintln!("[napalm-lir] optimization of {} failed, using it unoptimized: {error}", function.name);
+            }
+            debug_assert!(false, "LIR optimization failed: {error}");
+            function
+        }
+    }
+}
+
+/// Host-ABI entry trampoline `(vm, regs) -> i64`: the interpreter-built frame
+/// holds the arguments at their entry registers; the chain depth starts at
+/// `active_depth`.
+fn wf_lir_entry(ir: &wf_ir::WfFunction, body_signature: &lir::Signature, table: &[(&'static str, usize, lir::Signature)]) -> lir::Function {
+    use lir::types::{F64, I32, I64};
+    use lir::{FloatCC, IntCC, MemFlagsData};
+    let mut entry = lir::Function::new("napalm_wf_entry", lir::Signature::new(&[I64, I64], &[I64], lir::CallConv::Host));
+    let mut b = lir::FunctionBuilder::new(&mut entry);
+    let body_ref = b.import_function(lir::ExtFuncData {
+        name: WF_BODY_SYMBOL.to_owned(),
+        signature: body_signature.clone(),
+        target: lir::FuncTarget::Local(WF_BODY_SYMBOL.to_owned()),
+        pure: false,
+    });
+    let speculation_ref = import_wf_helper(&mut b, table, "napalm_wfjit_speculation_failed");
+    let block = b.create_block();
+    b.append_block_params_for_function_params(block);
+    b.switch_to_block(block);
+    let (vm, regs) = (b.block_params(block)[0], b.block_params(block)[1]);
+    let flags = MemFlagsData::trusted();
+    let jit = b.ins().load(I64, flags, vm, offset_of!(Interpreter<'static>, whole_function_jit) as i32);
+    let depth = b.ins().load(I32, flags, jit, offset_of!(WholeFunctionJit, active_depth) as i32);
+    // Entry guards (method epoch, unboxed parameters) fail before any effect:
+    // resume the interpreter at op 0 with the frame untouched.
+    let deopt = b.create_block();
+    b.set_cold_block(deopt);
+    let mut arguments = vec![vm, regs, depth];
+    if let Some((expected, _)) = ir.entry_epoch_guard {
+        let epoch = b.ins().load(I64, flags, vm, offset_of!(Interpreter<'static>, method_epoch) as i32);
+        let valid = b.ins().icmp_imm(IntCC::Equal, epoch, expected as i64);
+        let next = b.create_block();
+        b.ins().brif(valid, next, &[], deopt, &[]);
+        b.switch_to_block(next);
+    }
+    for argument in 0..ir.arity {
+        let destination = ir.frame.entry_arg_dsts[argument];
+        let word = if destination == u16::MAX {
+            b.ins().iconst(I64, TAG_NULL as i64)
+        } else {
+            b.ins().load(I64, flags, regs, destination as i32 * 8)
+        };
+        if ir.param_types[argument] == wf_ir::WfTy::F64 {
+            let tag = b.ins().band_imm(word, TAG_MASK as i64);
+            let is_number = b.ins().icmp_imm(IntCC::NotEqual, tag, TAG_BASE as i64);
+            let next = b.create_block();
+            b.ins().brif(is_number, next, &[], deopt, &[]);
+            b.switch_to_block(next);
+            arguments.push(b.ins().bitcast(F64, MemFlagsData::new(), word));
+        } else {
+            arguments.push(word);
+        }
+    }
+    if ir.has_this {
+        arguments.push(b.ins().load(I64, flags, regs, ir.frame.entry_this_dst as i32 * 8));
+    }
+    let call = b.ins().call(body_ref, &arguments);
+    let mut result = b.inst_results(call)[0];
+    match ir.return_ty {
+        wf_ir::WfTy::F64 => {
+            // Raw f64 bits from the body: canonicalize NaN for the
+            // interpreter, but pass the bailout sentinel through.
+            let bits = b.ins().bitcast(F64, MemFlagsData::new(), result);
+            let is_nan = b.ins().fcmp(FloatCC::Unordered, bits, bits);
+            let bailout = b.ins().icmp_imm(IntCC::Equal, result, WFJIT_BAILOUT as i64);
+            let not_bailout = b.ins().bxor_imm(bailout, 1);
+            let canonicalize = b.ins().band(is_nan, not_bailout);
+            let canonical = b.ins().iconst(I64, CANONICAL_NAN as i64);
+            result = b.ins().select(canonicalize, canonical, result);
+        }
+        wf_ir::WfTy::Bool => {
+            // Raw 0/1 from the body: box it, passing the sentinel through.
+            let bailout = b.ins().icmp_imm(IntCC::Equal, result, WFJIT_BAILOUT as i64);
+            let boxed = b.ins().iadd_imm(result, TAG_FALSE as i64);
+            result = b.ins().select(bailout, result, boxed);
+        }
+        wf_ir::WfTy::Tagged => {}
+    }
+    b.ins().return_(&[result]);
+    b.switch_to_block(deopt);
+    let function_arg = b.ins().iconst(I32, ir.function_index as i64);
+    let site = b.ins().iconst(I32, ENTRY_SPECULATION_SITE as i64);
+    b.ins().call(speculation_ref, &[vm, function_arg, site]);
+    let hot_frame = b.ins().load(I64, flags, vm, offset_of!(Interpreter<'static>, hot_frame) as i32);
+    let root_map = b.ins().iconst(I32, ir.frame.gc_map_by_op[0] as i64);
+    b.ins().store(flags, root_map, hot_frame, offset_of!(Frame, root_map) as i32);
+    let pc = b.ins().iconst(I32, 0);
+    b.ins().store(flags, pc, vm, offset_of!(Interpreter<'static>, hot_pc) as i32);
+    let sentinel = b.ins().iconst(I64, WFJIT_BAILOUT as i64);
+    b.ins().return_(&[sentinel]);
+    b.finalize();
+    entry
+}
+
+/// Helper symbol -> its import in a whole-function `JITModule`.
+type JitHelpers = crate::napalm_collections::HashMap<&'static str, cranelift::module::FuncId>;
+
+/// A Cranelift module for whole-function code with every runtime helper of
+/// `wf_helper_table` registered and declared, owned by the v2 background
+/// compiler (worker thread).
+fn new_jit_module() -> Result<(JITModule, JitHelpers), String> {
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    flags.set("enable_alias_analysis", "true").map_err(|e| e.to_string())?;
+    flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
+    flags.set("is_pic", if cfg!(target_arch = "x86_64") { "true" } else { "false" })
+        .map_err(|e| e.to_string())?;
+    let isa = cranelift::native::builder()
+        .map_err(|e| format!("Cranelift does not support this host: {e}"))?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| format!("cannot build whole-function ISA: {e}"))?;
+
+    let table = wf_helper_table();
+    let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+    for (symbol, address, _) in &table {
+        builder.symbol(*symbol, *address as *const u8);
+    }
+    let mut module = JITModule::new(builder);
+    if module.target_config().pointer_type() != types::I64 {
+        return Err("Napalm whole-function JIT requires a 64-bit host".to_owned());
+    }
+    let host = module.make_signature().call_conv;
+    let mut helpers = JitHelpers::default();
+    for (symbol, _, signature) in &table {
+        let id = module
+            .declare_function(symbol, Linkage::Import, &lir::cranelift::cl_signature(signature, host))
+            .map_err(|e| format!("cannot declare whole-function helper {symbol}: {e}"))?;
+        helpers.insert(*symbol, id);
+    }
+    Ok((module, helpers))
+}
 impl WholeFunctionJit {
     pub(super) fn new(function_count: usize, entry_threshold: u32) -> Result<Self, String> {
         let result = Self {
@@ -417,6 +448,13 @@ impl WholeFunctionJit {
             active_depth: 0,
             stats: WholeFunctionJitStats::default(),
             wf_loop_counters: Default::default(),
+            llvm_threshold: wfjit_llvm_threshold(),
+            llvm_reply: None,
+            llvm_pending: 0,
+            llvm_next_ticket: 0,
+            llvm_deferred: Vec::new(),
+            llvm_due: Vec::new(),
+            llvm_attention: false,
         };
         Ok(result)
     }
@@ -467,6 +505,7 @@ impl WholeFunctionJit {
             slot.recompiles = slot.recompiles.saturating_add(1);
             slot.speculative = false;
             slot.entry = None;
+            slot.llvm = WfLlvmTier::None;
             self.stats.deoptimized_functions = self.stats.deoptimized_functions.saturating_add(1);
             if slot.recompiles > MAX_SPECULATIVE_RECOMPILES {
                 slot.state = FunctionState::Rejected;
@@ -486,6 +525,7 @@ impl WholeFunctionJit {
             // than it saves: leave the function to the interpreter and tracer.
             slot.state = FunctionState::Rejected;
             slot.entry = None;
+            slot.llvm = WfLlvmTier::None;
             self.stats.rejected_functions = self.stats.rejected_functions.saturating_add(1);
         }
     }
@@ -504,6 +544,7 @@ impl WholeFunctionJit {
         if let Some(slot) = self.slots.get_mut(function as usize) {
             slot.state = FunctionState::Rejected;
             slot.entry = None;
+            slot.llvm = WfLlvmTier::None;
         }
         self.stats.rejected_functions = self.stats.rejected_functions.saturating_add(1);
     }
@@ -651,187 +692,102 @@ impl WfCodegen {
         Ok(Self { module, context, function_context: FunctionBuilderContext::new(), helpers, last_clif_insts: 0 })
     }
 
-    fn compile(&mut self, ir: &wf_ir::WfFunction, fast_alloc: Option<GcFastAllocationInfo>) -> Result<WholeFunctionEntry, String> {
-        let pointer = self.module.target_config().pointer_type();
-        let mut entry_signature = self.module.make_signature();
-        entry_signature.params.push(AbiParam::new(pointer));
-        entry_signature.params.push(AbiParam::new(pointer));
-        entry_signature.returns.push(AbiParam::new(types::I64));
-        let mut body_signature = entry_signature.clone();
-        body_signature.call_conv = cranelift::codegen::isa::CallConv::Tail;
-        body_signature.params.push(AbiParam::new(types::I32));
-        for ty in &ir.param_types {
-            body_signature.params.push(AbiParam::new(if *ty == wf_ir::WfTy::F64 { types::F64 } else { types::I64 }));
-        }
-        if ir.has_this { body_signature.params.push(AbiParam::new(types::I64)); }
+    fn compile(&mut self, ir: &wf_ir::WfFunction, fast_alloc: Option<GcFastAllocationInfo>, entry_counter: Option<(usize, u64)>) -> Result<WholeFunctionEntry, String> {
+        let unit = wf_lir_unit(ir, fast_alloc, entry_counter);
+        let host = self.module.make_signature().call_conv;
+        let body_signature = lir::cranelift::cl_signature(&unit.body.signature, host);
         let body_id = self.module.declare_anonymous_function(&body_signature)
             .map_err(|e| format!("cannot declare v2 body: {e}"))?;
-
-        self.context.clear();
-        self.context.func.signature = body_signature;
-        self.context.func.name = UserFuncName::user(2, body_id.as_u32());
-        self.function_context = FunctionBuilderContext::new();
-        {
-            let target_config = self.module.target_config();
-            let func = &mut self.context.func;
-            let helpers = wf_lower::WfHelperRefs {
-                self_ref: self.module.declare_func_in_func(body_id, func),
-                speculation_failed: self.module.declare_func_in_func(self.helpers.speculation_failed, func),
-                runtime_op: self.module.declare_func_in_func(self.helpers.runtime_op, func),
-                direct_call: self.module.declare_func_in_func(self.helpers.direct_call, func),
-                direct_method: self.module.declare_func_in_func(self.helpers.direct_method, func),
-                profiled_method: self.module.declare_func_in_func(self.helpers.profiled_method, func),
-                call_to_return: self.module.declare_func_in_func(self.helpers.call_to_return, func),
-                profiled_small_map: self.module.declare_func_in_func(self.helpers.profiled_small_map, func),
-                profiled_small_map_commit: self.module.declare_func_in_func(self.helpers.profiled_small_map_commit, func),
-                bind_factory_contract: self.module.declare_func_in_func(self.helpers.bind_factory_contract, func),
-                small_map_literal_regs: self.module.declare_func_in_func(self.helpers.small_map_literal_regs, func),
-                specialized_factory: self.module.declare_func_in_func(self.helpers.specialized_factory, func),
-                reserved_typed_array: self.module.declare_func_in_func(self.helpers.reserved_typed_array, func),
-                reconstruct: self.module.declare_func_in_func(self.helpers.reconstruct_frames, func),
-                string_eq: self.module.declare_func_in_func(self.helpers.string_eq, func),
-                string_code_point_at: self.module.declare_func_in_func(self.helpers.string_code_point_at, func),
-                bytes_index: self.module.declare_func_in_func(self.helpers.bytes_index, func),
-                call_explicit: self.module.declare_func_in_func(self.helpers.call_explicit, func),
-                invoke_explicit: self.module.declare_func_in_func(self.helpers.invoke_explicit, func),
-                write_barrier: self.module.declare_func_in_func(self.helpers.write_barrier, func),
-                store_field_checked: self.module.declare_func_in_func(self.helpers.store_field_checked, func),
-                string_concat: self.module.declare_func_in_func(self.helpers.string_concat, func),
-                new_object: self.module.declare_func_in_func(self.helpers.new_object, func),
-            };
-            let mut b = FunctionBuilder::new(&mut self.context.func, &mut self.function_context);
-            wf_lower::lower_body(&mut b, ir, fast_alloc, helpers);
-            b.finalize(target_config);
-        }
+        self.define(&unit.body, body_id, body_signature, body_id)
+            .map_err(|e| format!("cannot define v2 body {:?}: {e}", ir.function_index))?;
         self.last_clif_insts = self.context.func.dfg.num_insts();
-        let disasm = std::env::var_os("NAPALM_CRANELIFT_DISASM").is_some();
-        self.context.set_disasm(disasm);
-        self.module.define_function(body_id, &mut self.context)
-            .map_err(|e| format!("cannot define v2 body {:?}: {e:?}", ir.function_index))?;
-        if disasm {
-            if let Some(vcode) = self.context.compiled_code().and_then(|code| code.vcode.as_ref()) {
-                eprintln!("[napalm-wfjit] v2 disassembly {:?}:\n{vcode}", ir.function_index);
-            }
-        }
-
-        // Host-ABI trampoline: the interpreter-built frame holds the arguments
-        // at their entry registers; the chain depth starts at active_depth.
+        let entry_signature = lir::cranelift::cl_signature(&unit.entry.signature, host);
         let entry_id = self.module.declare_anonymous_function(&entry_signature)
             .map_err(|e| format!("cannot declare v2 entry: {e}"))?;
-        self.context.clear();
-        self.context.func.signature = entry_signature;
-        self.context.func.name = UserFuncName::user(2, entry_id.as_u32());
-        self.function_context = FunctionBuilderContext::new();
-        {
-            let target_config = self.module.target_config();
-            let body_ref = self.module.declare_func_in_func(body_id, &mut self.context.func);
-            let mut b = FunctionBuilder::new(&mut self.context.func, &mut self.function_context);
-            let block = b.create_block();
-            b.append_block_params_for_function_params(block);
-            b.switch_to_block(block);
-            let (vm, regs) = (b.block_params(block)[0], b.block_params(block)[1]);
-            let flags = MemFlagsData::trusted();
-            let jit = b.ins().load(types::I64, flags, vm,
-                offset_of!(Interpreter<'static>, whole_function_jit) as i32);
-            let depth = b.ins().load(types::I32, flags, jit,
-                offset_of!(WholeFunctionJit, active_depth) as i32);
-            // Entry guards (method epoch, unboxed parameters) fail before any
-            // effect: resume the interpreter at op 0 with the frame untouched.
-            let deopt = b.create_block();
-            b.set_cold_block(deopt);
-            let mut arguments = vec![vm, regs, depth];
-            if let Some((expected, _)) = ir.entry_epoch_guard {
-                let epoch = b.ins().load(types::I64, flags, vm,
-                    offset_of!(Interpreter<'static>, method_epoch) as i32);
-                let valid = b.ins().icmp_imm(IntCC::Equal, epoch, expected as i64);
-                let next = b.create_block();
-                b.ins().brif(valid, next, &[], deopt, &[]);
-                b.switch_to_block(next);
-            }
-            for argument in 0..ir.arity {
-                let destination = ir.frame.entry_arg_dsts[argument];
-                let word = if destination == u16::MAX {
-                    b.ins().iconst(types::I64, TAG_NULL as i64)
-                } else {
-                    b.ins().load(types::I64, flags, regs, destination as i32 * 8)
-                };
-                if ir.param_types[argument] == wf_ir::WfTy::F64 {
-                    let tag = b.ins().band_imm(word, TAG_MASK as i64);
-                    let is_number = b.ins().icmp_imm(IntCC::NotEqual, tag, TAG_BASE as i64);
-                    let next = b.create_block();
-                    b.ins().brif(is_number, next, &[], deopt, &[]);
-                    b.switch_to_block(next);
-                    arguments.push(b.ins().bitcast(types::F64, MemFlagsData::new(), word));
-                } else {
-                    arguments.push(word);
-                }
-            }
-            if ir.has_this {
-                arguments.push(b.ins().load(types::I64, flags, regs, ir.frame.entry_this_dst as i32 * 8));
-            }
-            let call = b.ins().call(body_ref, &arguments);
-            let mut result = b.inst_results(call)[0];
-            match ir.return_ty {
-                wf_ir::WfTy::F64 => {
-                    // Raw f64 bits from the body: canonicalize NaN for the
-                    // interpreter, but pass the bailout sentinel through.
-                    let bits = b.ins().bitcast(types::F64, MemFlagsData::new(), result);
-                    let is_nan = b.ins().fcmp(FloatCC::Unordered, bits, bits);
-                    let bailout = b.ins().icmp_imm(IntCC::Equal, result, WFJIT_BAILOUT as i64);
-                    let not_bailout = b.ins().bxor_imm(bailout, 1);
-                    let canonicalize = b.ins().band(is_nan, not_bailout);
-                    let canonical = b.ins().iconst(types::I64, CANONICAL_NAN as i64);
-                    result = b.ins().select(canonicalize, canonical, result);
-                }
-                wf_ir::WfTy::Bool => {
-                    // Raw 0/1 from the body: box it, passing the sentinel through.
-                    let bailout = b.ins().icmp_imm(IntCC::Equal, result, WFJIT_BAILOUT as i64);
-                    let boxed = b.ins().iadd_imm(result, TAG_FALSE as i64);
-                    result = b.ins().select(bailout, result, boxed);
-                }
-                wf_ir::WfTy::Tagged => {}
-            }
-            b.ins().return_(&[result]);
-            b.switch_to_block(deopt);
-            let speculation_ref = self.module.declare_func_in_func(self.helpers.speculation_failed, b.func);
-            let function_arg = b.ins().iconst(types::I32, ir.function_index as i64);
-            let site = b.ins().iconst(types::I32, ENTRY_SPECULATION_SITE as i64);
-            b.ins().call(speculation_ref, &[vm, function_arg, site]);
-            let hot_frame = b.ins().load(types::I64, flags, vm, offset_of!(Interpreter<'static>, hot_frame) as i32);
-            let root_map = b.ins().iconst(types::I32, ir.frame.gc_map_by_op[0] as i64);
-            b.ins().store(flags, root_map, hot_frame, offset_of!(Frame, root_map) as i32);
-            let pc = b.ins().iconst(types::I32, 0);
-            b.ins().store(flags, pc, vm, offset_of!(Interpreter<'static>, hot_pc) as i32);
-            let sentinel = b.ins().iconst(types::I64, WFJIT_BAILOUT as i64);
-            b.ins().return_(&[sentinel]);
-            b.seal_all_blocks();
-            b.finalize(target_config);
-        }
-        self.context.set_disasm(false);
-        self.module.define_function(entry_id, &mut self.context)
-            .map_err(|e| format!("cannot define v2 entry {:?}: {e:?}", ir.function_index))?;
+        self.define(&unit.entry, entry_id, entry_signature, body_id)
+            .map_err(|e| format!("cannot define v2 entry {:?}: {e}", ir.function_index))?;
         self.module.finalize_definitions()
             .map_err(|e| format!("cannot finalize v2 function {:?}: {e}", ir.function_index))?;
         let code = self.module.get_finalized_function(entry_id);
         Ok(unsafe { std::mem::transmute::<*const u8, WholeFunctionEntry>(code) })
     }
-}
 
+    /// Emit one LIR function of a unit as Cranelift function `id`. Calls to
+    /// the unit's body resolve to `body_id`, helpers to their module imports.
+    fn define(
+        &mut self,
+        function: &lir::Function,
+        id: cranelift::module::FuncId,
+        signature: cranelift::codegen::ir::Signature,
+        body_id: cranelift::module::FuncId,
+    ) -> Result<(), String> {
+        self.context.clear();
+        self.context.func.signature = signature;
+        self.context.func.name = UserFuncName::user(2, id.as_u32());
+        self.function_context = FunctionBuilderContext::new();
+        {
+            let target_config = self.module.target_config();
+            let (module, helpers) = (&mut self.module, &self.helpers);
+            let mut b = FunctionBuilder::new(&mut self.context.func, &mut self.function_context);
+            lir::cranelift::emit(function, &mut b, |_, data, b| {
+                let callee = match &data.target {
+                    lir::FuncTarget::Local(name) if name == WF_BODY_SYMBOL => body_id,
+                    _ => *helpers.get(data.name.as_str())
+                        .unwrap_or_else(|| panic!("{} is not a whole-function helper", data.name)),
+                };
+                module.declare_func_in_func(callee, b.func)
+            });
+            b.finalize(target_config);
+        }
+        let disasm = std::env::var_os("NAPALM_CRANELIFT_DISASM").is_some();
+        self.context.set_disasm(disasm);
+        self.module.define_function(id, &mut self.context).map_err(|e| format!("{e:?}"))?;
+        if disasm {
+            if let Some(vcode) = self.context.compiled_code().and_then(|code| code.vcode.as_ref()) {
+                eprintln!("[napalm-wfjit] v2 disassembly {}:\n{vcode}", function.name);
+            }
+        }
+        self.context.set_disasm(false);
+        Ok(())
+    }
+}
 /// A v2 compilation handed to the background compiler.
 struct WfJob {
     function_index: u32,
-    ir: wf_ir::WfFunction,
+    ir: Box<wf_ir::WfFunction>,
     fast_alloc: Option<GcFastAllocationInfo>,
+    /// Body-entry counter cell and LLVM threshold (`None`: no LLVM tier).
+    entry_counter: Option<(usize, u64)>,
 }
 
 // SAFETY: the IR is owned data; the TLAB description only holds addresses
 // that generated code embeds as constants (never dereferenced by the worker).
 unsafe impl Send for WfJob {}
 
-/// Result of a background compilation: entry address and Cranelift size.
+/// Result of a background compilation: entry address and Cranelift size,
+/// plus the IR back when the LLVM tier may want it (the body counts entries).
 struct WfDone {
     function_index: u32,
     result: Result<(usize, usize), String>,
+    source: Option<WfLlvmSource>,
+}
+
+/// What an LLVM compilation of a function needs: its IR and TLAB layout.
+struct WfLlvmSource {
+    ir: Box<wf_ir::WfFunction>,
+    fast_alloc: Option<GcFastAllocationInfo>,
+}
+
+// SAFETY: as for `WfJob`.
+unsafe impl Send for WfLlvmSource {}
+
+impl WfLlvmSource {
+    /// The unit LLVM compiles: the same LIR as the Cranelift tier, without
+    /// the tier-up counter.
+    fn into_functions(self) -> Vec<lir::Function> {
+        let unit = wf_lir_unit(&self.ir, self.fast_alloc, None);
+        vec![unit.body, unit.entry]
+    }
 }
 
 /// The v2 background compiler: a small pool of worker threads, each owning a
@@ -881,9 +837,10 @@ impl WfBackground {
                             Err(_) => break,
                         };
                         let Ok(job) = job else { break };
-                        let result = codegen.compile(&job.ir, job.fast_alloc)
+                        let result = codegen.compile(&job.ir, job.fast_alloc, job.entry_counter)
                             .map(|entry| (entry as usize, codegen.last_clif_insts));
-                        if done_tx.send(WfDone { function_index: job.function_index, result }).is_err() { break; }
+                        let source = job.entry_counter.map(|_| WfLlvmSource { ir: job.ir, fast_alloc: job.fast_alloc });
+                        if done_tx.send(WfDone { function_index: job.function_index, result, source }).is_err() { break; }
                     }
                 })
                 .map_err(|error| format!("cannot start the v2 background compiler: {error}"))?;
@@ -918,6 +875,98 @@ fn wfjit_blocking() -> bool {
     *BLOCKING.get_or_init(|| cfg!(test) || std::env::var_os("NAPALM_WFJIT_SYNC").is_some())
 }
 
+/// Body entries after which Cranelift whole-function code is recompiled by
+/// LLVM: `NAPALM_WFJIT_LLVM_THRESHOLD` (default 5000; `0` compiles right after
+/// Cranelift). Off with `NAPALM_NO_LLVM`, without the `llvm-jit` feature, and
+/// in unit tests unless the variable is set (tests enable it explicitly).
+fn wfjit_llvm_threshold() -> Option<u64> {
+    if !cfg!(feature = "llvm-jit") || std::env::var_os("NAPALM_NO_LLVM").is_some() {
+        return None;
+    }
+    match std::env::var("NAPALM_WFJIT_LLVM_THRESHOLD") {
+        Ok(value) => value.trim().parse().ok(),
+        Err(_) if cfg!(test) => None,
+        Err(_) => Some(5000),
+    }
+}
+
+/// Whether recompiling a body with LLVM is worth it: only bodies that do their
+/// work natively. Generic helpers (`RuntimeOp`, `CallExplicit`) are opaque calls
+/// that run the real work in the interpreter, so LLVM cannot improve them;
+/// measured on the LSP parser, helper-heavy bodies ran ~10% slower than with
+/// Cranelift, while native bodies gained 15-30% (recursion, inlined methods).
+fn llvm_tier_pays_off(ir: &wf_ir::WfFunction) -> bool {
+    !ir.blocks.iter().flat_map(|block| &block.insts).any(|(_, inst)| {
+        matches!(inst, wf_ir::WfInst::RuntimeOp { .. } | wf_ir::WfInst::CallExplicit { .. })
+    })
+}
+
+/// Request the LLVM tier for the functions whose code reported itself hot.
+unsafe fn check_llvm_tier(vm: &mut Interpreter<'_>, jit_ptr: *mut WholeFunctionJit) {
+    let due = std::mem::take(unsafe { &mut (*jit_ptr).llvm_due });
+    unsafe { (*jit_ptr).llvm_attention = false };
+    for function in due {
+        unsafe { request_llvm_tier(vm, jit_ptr, function) };
+    }
+}
+
+/// Cold path of a Cranelift body whose entry counter just reached the LLVM
+/// threshold: queue the function for the next interpreter entry. Never runs
+/// code or allocates.
+unsafe extern "C" fn napalm_wfjit_llvm_due(vm: *mut c_void, function: u32) {
+    let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
+    if let Some(jit) = vm.whole_function_jit.as_mut() {
+        jit.llvm_due.push(function);
+        jit.llvm_attention = true;
+    }
+}
+
+/// Queue `target`'s LLVM compilation on the trace tier's LLVM workers. Its
+/// Cranelift code keeps running until the result is installed.
+unsafe fn request_llvm_tier(vm: &mut Interpreter<'_>, jit_ptr: *mut WholeFunctionJit, target: u32) {
+    let jit = unsafe { &mut *jit_ptr };
+    let events = std::env::var_os("NAPALM_JIT_EVENTS").is_some();
+    let slot = &mut jit.slots[target as usize];
+    let source = match std::mem::replace(&mut slot.llvm, WfLlvmTier::Failed) {
+        WfLlvmTier::Waiting(source) | WfLlvmTier::Deferred(source) => source,
+        other => { slot.llvm = other; return; }
+    };
+    // The tracer takes its JIT out of the VM while recording or running a
+    // trace: queue the request until a later entry finds it back.
+    let Some(tracing) = vm.jit.as_mut() else {
+        slot.llvm = WfLlvmTier::Deferred(source);
+        jit.llvm_deferred.push(target);
+        return;
+    };
+    let ticket = jit.llvm_next_ticket;
+    jit.llvm_next_ticket = jit.llvm_next_ticket.wrapping_add(1);
+    let reply = jit.llvm_reply.get_or_insert_with(std::sync::mpsc::channel).0.clone();
+    let job = crate::napalm_tracing_jit::llvm::LirUnitJob {
+        symbol: "napalm_wf_entry".to_owned(),
+        build: Box::new(move || source.into_functions()),
+        dump: std::env::var_os("NAPALM_LLVM_DUMP").is_some(),
+        reply,
+        tag: (u64::from(ticket) << 32) | u64::from(target),
+    };
+    match tracing.submit_lir_unit(job) {
+        Ok(()) => {
+            jit.slots[target as usize].llvm = WfLlvmTier::Queued { ticket };
+            jit.llvm_pending += 1;
+            if events { eprintln!("[napalm-wfjit] LLVM tier requested for function {target}"); }
+            if wfjit_blocking() {
+                while matches!(jit.slots[target as usize].llvm, WfLlvmTier::Queued { ticket: queued } if queued == ticket)
+                    && jit.llvm_pending > 0
+                {
+                    jit.poll_llvm(true);
+                }
+            }
+        }
+        Err(reason) => {
+            if events { eprintln!("[napalm-wfjit] LLVM tier unavailable for function {target}: {reason}"); }
+        }
+    }
+}
+
 impl WholeFunctionJit {
     /// Hand a built v2 IR to the background compiler; the function keeps
     /// running in baseline until the entry is installed.
@@ -931,10 +980,17 @@ impl WholeFunctionJit {
         if self.background.is_none() {
             self.background = Some(WfBackground::start()?);
         }
+        // Only bodies the LLVM tier would take pay for the counter (one
+        // load/add/store per call, measured ~6% on helper-heavy code).
+        let entry_counter = (self.llvm_threshold.is_some() && llvm_tier_pays_off(&ir)).then(|| {
+            let slot = &mut self.slots[function_index as usize];
+            let cell = slot.entry_counter.get_or_insert_with(|| Box::new(std::cell::UnsafeCell::new(0))).get() as usize;
+            (cell, self.llvm_threshold.unwrap_or(u64::MAX))
+        });
         let background = self.background.as_mut().expect("background compiler");
         let inlined = ir.inlined_calls;
         background.jobs.as_ref().ok_or("background compiler stopped")?
-            .send(WfJob { function_index, ir, fast_alloc })
+            .send(WfJob { function_index, ir: Box::new(ir), fast_alloc, entry_counter })
             .map_err(|_| "background compiler stopped".to_string())?;
         background.pending.insert(function_index, (summary, inlined));
         self.slots[function_index as usize].state = FunctionState::Compiling;
@@ -967,6 +1023,58 @@ impl WholeFunctionJit {
         true
     }
 
+    /// Tests: recompile with LLVM on the second entry of compiled code.
+    #[cfg(test)]
+    pub(super) fn enable_llvm_tier(&mut self) {
+        self.llvm_threshold = Some(0);
+    }
+
+
+
+    /// Install finished LLVM compilations (the next one when `block`).
+    #[inline]
+    fn poll_llvm(&mut self, block: bool) {
+        if self.llvm_pending == 0 { return; }
+        let Some((_, replies)) = &self.llvm_reply else { return };
+        let mut finished = Vec::new();
+        if block {
+            match replies.recv() {
+                Ok(done) => finished.push(done),
+                Err(_) => { self.llvm_pending = 0; return; }
+            }
+        }
+        while let Ok(done) = replies.try_recv() { finished.push(done); }
+        for done in finished {
+            self.llvm_pending = self.llvm_pending.saturating_sub(1);
+            self.install_llvm(done);
+        }
+    }
+
+    fn install_llvm(&mut self, done: crate::napalm_tracing_jit::llvm::LirUnitDone) {
+        let events = std::env::var_os("NAPALM_JIT_EVENTS").is_some();
+        let index = (done.tag & u64::from(u32::MAX)) as usize;
+        let ticket = (done.tag >> 32) as u32;
+        let Some(slot) = self.slots.get_mut(index) else { return };
+        // A function deoptimized or recompiled meanwhile keeps its new state;
+        // the stale code just stays unused in its LLVM engine.
+        if slot.state != FunctionState::Compiled || !matches!(slot.llvm, WfLlvmTier::Queued { ticket: queued } if queued == ticket) {
+            return;
+        }
+        match done.result {
+            Ok(code) => {
+                slot.entry = Some(unsafe { std::mem::transmute::<usize, WholeFunctionEntry>(code.address) });
+                slot.llvm = WfLlvmTier::Installed;
+                self.stats.llvm_compiled_functions = self.stats.llvm_compiled_functions.saturating_add(1);
+                if events { eprintln!("[napalm-wfjit] LLVM compiled function {index} in {} us", code.micros); }
+            }
+            Err(reason) => {
+                // The Cranelift code stays installed.
+                slot.llvm = WfLlvmTier::Failed;
+                if events { eprintln!("[napalm-wfjit] LLVM tier failed for function {index}: {reason}"); }
+            }
+        }
+    }
+
     fn install_v2(&mut self, done: WfDone, summary: String, inlined: u32) {
         let events = std::env::var_os("NAPALM_JIT_EVENTS").is_some();
         let index = done.function_index as usize;
@@ -980,6 +1088,10 @@ impl WholeFunctionJit {
                 slot.native_entries = 0;
                 slot.bailouts = 0;
                 slot.speculation_failures = 0;
+                slot.llvm = match done.source {
+                    Some(source) if slot.entry_counter.is_some() => WfLlvmTier::Waiting(source),
+                    _ => WfLlvmTier::None,
+                };
                 self.stats.compiled_functions = self.stats.compiled_functions.saturating_add(1);
                 self.stats.v2_compiled_functions = self.stats.v2_compiled_functions.saturating_add(1);
                 self.stats.v2_inlined_calls = self.stats.v2_inlined_calls.saturating_add(u64::from(inlined));
@@ -1073,24 +1185,6 @@ fn native_map_property_pic(function: &PreparedFunction, index: usize) -> Option<
 }
 
 
-/// Dense value base (Instance fields or shaped-Map values) from a handle
-/// sidecar: inline storage publishes a tagged owner-relative offset (it moves
-/// with the GC object), boxed/spilled storage an absolute pointer (bit 0
-/// clear). Branch-free decode against the live owner `address` already loaded
-/// from the same entry.
-fn emit_heap_data_base(
-    b: &mut FunctionBuilder<'_>,
-    entry: cranelift::prelude::Value,
-    address: cranelift::prelude::Value,
-) -> cranelift::prelude::Value {
-    let encoded = b.ins().load(types::I64, MemFlagsData::trusted(), entry,
-        offset_of!(TraceHeapEntry, data) as i32);
-    let relative = b.ins().band_imm(encoded, TRACE_HEAP_DATA_RELATIVE_MASK as i64);
-    let owner_mask = b.ins().ineg(relative);
-    let base = b.ins().band(address, owner_mask);
-    let offset = b.ins().band_imm(encoded, !(TRACE_HEAP_DATA_RELATIVE_MASK as u64) as i64);
-    b.ins().iadd(base, offset)
-}
 
 /// Whether a compiled function may recurse through the lightweight native ABI.
 ///
@@ -1145,40 +1239,6 @@ fn wfjit_call_counters_enabled() -> bool {
     *ENABLED.get_or_init(|| cfg!(test) || std::env::var_os("NAPALM_JIT_STATS").is_some())
 }
 
-/// Memory flags for frame GPR `reg`. Every GPR gets its own Cranelift alias
-/// region, so the egraph alias analysis can forward a register store to later
-/// loads and drop redundant reloads across stores to *other* registers and
-/// across untagged VM-field loads (an untagged store is still a full fence).
-///
-/// Soundness: generated code touches frame-register memory only through
-/// `load_reg`/`store_reg`, so a given address is always accessed with its
-/// register's region. Register banks of different frames (the caller's base,
-/// inlined/native child stack slots) share a region per index, which is merely
-/// conservative. Runtime helpers access registers only inside calls, and calls
-/// are fences that clear all alias state.
-#[inline]
-fn reg_flags(b: &mut FunctionBuilder<'_>, reg: u8) -> MemFlagsData {
-    let region = b.func.dfg.alias_regions.insert(cranelift::codegen::ir::AliasRegionData {
-        user_id: reg as u32,
-        description: std::borrow::Cow::Borrowed("napalm gpr"),
-    });
-    MemFlagsData::trusted().with_alias_region(Some(region))
-}
-#[inline]
-fn load_reg(b: &mut FunctionBuilder<'_>, regs: cranelift::prelude::Value, reg: u8) -> cranelift::prelude::Value {
-    let flags = reg_flags(b, reg);
-    b.ins().load(types::I64, flags, regs, reg as i32 * 8)
-}
-#[inline]
-fn store_reg(b: &mut FunctionBuilder<'_>, regs: cranelift::prelude::Value, reg: u8, value: cranelift::prelude::Value) {
-    let flags = reg_flags(b, reg);
-    b.ins().store(flags, value, regs, reg as i32 * 8);
-}
-#[inline]
-fn store_i32(b: &mut FunctionBuilder<'_>, regs: cranelift::prelude::Value, reg: u8, value: cranelift::prelude::Value) {
-    let wide = b.ins().uextend(types::I64, value);
-    store_reg(b, regs, reg, wide);
-}
 
 #[derive(Clone, Copy, Debug)]
 struct NativeProfiledSmallMapSite {
@@ -1262,55 +1322,6 @@ fn native_profiled_small_map_site(
     Some(result)
 }
 
-fn emit_native_root_map_update(
-    b: &mut FunctionBuilder<'_>,
-    vm: cranelift::prelude::Value,
-    regs: cranelift::prelude::Value,
-    root_map: u32,
-    op_index: u32,
-) {
-    let flags = MemFlagsData::trusted();
-    let top = b.create_block();
-    let nested = b.create_block();
-    let ready = b.create_block();
-    let hot_regs = b.ins().load(
-        types::I64,
-        flags,
-        vm,
-        offset_of!(Interpreter<'static>, hot_registers) as i32,
-    );
-    let is_top = b.ins().icmp(IntCC::Equal, regs, hot_regs);
-    b.ins().brif(is_top, top, &[], nested, &[]);
-
-    b.switch_to_block(top);
-    let frame = b.ins().load(
-        types::I64,
-        flags,
-        vm,
-        offset_of!(Interpreter<'static>, hot_frame) as i32,
-    );
-    let root = b.ins().iconst(types::I32, root_map as i64);
-    b.ins().store(flags, root, frame, offset_of!(Frame, root_map) as i32);
-    let pc = b.ins().iconst(types::I32, op_index as i64);
-    b.ins().store(flags, pc, vm, offset_of!(Interpreter<'static>, hot_pc) as i32);
-    b.ins().jump(ready, &[]);
-
-    b.switch_to_block(nested);
-    let shadow = b.ins().load(
-        types::I64,
-        flags,
-        vm,
-        offset_of!(Interpreter<'static>, native_shadow_top) as i32,
-    );
-    let root = b.ins().iconst(types::I32, root_map as i64);
-    b.ins().store(flags, root, shadow, offset_of!(NativeShadowFrame, root_map) as i32);
-    b.ins().jump(ready, &[]);
-
-    b.switch_to_block(ready);
-    b.seal_block(top);
-    b.seal_block(nested);
-    b.seal_block(ready);
-}
 
 /// What `emit_native_typed_array_alloc` needs to know about its op, captured
 /// up front so code generation never reads live VM metadata (it can run on a
@@ -1333,273 +1344,7 @@ fn typed_array_site(function: &PreparedFunction, bytecode: &BytecodeFunction, in
     TypedArraySite { capacity_reg: op.b, with_capacity, root_map: function.gc_map_by_op[index] }
 }
 
-fn emit_native_typed_array_alloc(
-    b: &mut FunctionBuilder<'_>,
-    slow_helper: cranelift::codegen::ir::FuncRef,
-    commit_helper: cranelift::codegen::ir::FuncRef,
-    vm: cranelift::prelude::Value,
-    regs: cranelift::prelude::Value,
-    site: TypedArraySite,
-    function_index: u32,
-    index: usize,
-    fast: Option<GcFastAllocationInfo>,
-    abort: cranelift::prelude::Block,
-) -> cranelift::prelude::Value {
-    let Some(fast) = fast else {
-        return call_native_value_helper(b, slow_helper, vm, function_index, index as u32, regs, abort);
-    };
-    let Some(with_capacity) = site.with_capacity else {
-        return call_native_value_helper(b, slow_helper, vm, function_index, index as u32, regs, abort);
-    };
-    if !fast.alignment.is_power_of_two() || fast.bytes == 0 {
-        return call_native_value_helper(b, slow_helper, vm, function_index, index as u32, regs, abort);
-    }
 
-    emit_native_root_map_update(b, vm, regs, site.root_map, index as u32);
-    let flags = MemFlagsData::trusted();
-    let try_fast = b.create_block();
-    let slow = b.create_block();
-    let commit = b.create_block();
-    let done = b.create_block();
-    b.append_block_param(commit, types::I64);
-    b.append_block_param(done, types::I64);
-    if with_capacity {
-        let capacity = load_reg(b, regs, site.capacity_reg);
-        let empty = b.ins().icmp_imm(IntCC::Equal, capacity, 0);
-        b.ins().brif(empty, try_fast, &[], slow, &[]);
-    } else {
-        b.ins().jump(try_fast, &[]);
-    }
-
-    b.switch_to_block(try_fast);
-    let cursor_ptr = b.ins().iconst(types::I64, fast.cursor as usize as i64);
-    let limit_ptr = b.ins().iconst(types::I64, fast.limit as usize as i64);
-    let cursor = b.ins().load(types::I64, flags, cursor_ptr, 0);
-    let limit = b.ins().load(types::I64, flags, limit_ptr, 0);
-    let biased = b.ins().iadd_imm(cursor, (fast.alignment - 1) as i64);
-    let mask = b.ins().iconst(types::I64, -(fast.alignment as i64));
-    let aligned = b.ins().band(biased, mask);
-    let end = b.ins().iadd_imm(aligned, fast.bytes as i64);
-    let fits = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, limit);
-    let no_overflow = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, end, aligned);
-    let alignment_ok = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, biased, cursor);
-    let valid = b.ins().band(fits, no_overflow);
-    let valid = b.ins().band(valid, alignment_ok);
-    b.ins().brif(valid, commit, &[BlockArg::Value(aligned)], slow, &[]);
-
-    b.switch_to_block(commit);
-    let address = b.block_params(commit)[0];
-    let end = b.ins().iadd_imm(address, fast.bytes as i64);
-    b.ins().store(flags, end, cursor_ptr, 0);
-    let func = b.ins().iconst(types::I32, function_index as i64);
-    let op_index = b.ins().iconst(types::I32, index as i64);
-    let call = b.ins().call(commit_helper, &[vm, func, op_index, address]);
-    let result = b.inst_results(call)[0];
-    b.ins().jump(done, &[BlockArg::Value(result)]);
-
-    b.switch_to_block(slow);
-    let func = b.ins().iconst(types::I32, function_index as i64);
-    let op_index = b.ins().iconst(types::I32, index as i64);
-    let call = b.ins().call(slow_helper, &[vm, func, op_index, regs]);
-    let result = b.inst_results(call)[0];
-    b.ins().jump(done, &[BlockArg::Value(result)]);
-
-    b.seal_block(try_fast);
-    b.seal_block(commit);
-    b.seal_block(slow);
-    b.seal_block(done);
-    b.switch_to_block(done);
-    let value = b.block_params(done)[0];
-    let failed = b.ins().icmp_imm(IntCC::Equal, value, WFJIT_BAILOUT as i64);
-    let success = b.create_block();
-    b.append_block_param(success, types::I64);
-    b.ins().brif(failed, abort, &[], success, &[BlockArg::Value(value)]);
-    b.seal_block(success);
-    b.switch_to_block(success);
-    b.block_params(success)[0]
-}
-
-fn emit_profiled_small_map_alloc(
-    b: &mut FunctionBuilder<'_>,
-    slow_helper: cranelift::codegen::ir::FuncRef,
-    commit_helper: cranelift::codegen::ir::FuncRef,
-    bind_contract_helper: cranelift::codegen::ir::FuncRef,
-    vm: cranelift::prelude::Value,
-    regs: cranelift::prelude::Value,
-    root_map: u32,
-    function_index: u32,
-    index: usize,
-    site: &NativeProfiledSmallMapSite,
-    fast_alloc: Option<GcFastAllocationInfo>,
-    abort: cranelift::prelude::Block,
-) -> cranelift::prelude::Value {
-    let field_count = site.field_count as usize;
-
-    // Program-string handles cannot be recycled. Guard their exact tagged words
-    // so a polymorphic/dynamic-key fused site safely bails to the baseline path.
-    for i in 0..field_count {
-        if !site.guard_keys { break; }
-        let actual = load_reg(b, regs, site.key_regs[i]);
-        let expected = b.ins().iconst(types::I64, site.key_words[i] as i64);
-        let matches = b.ins().icmp(IntCC::Equal, actual, expected);
-        let ok = b.create_block();
-        b.ins().brif(matches, ok, &[], abort, &[]);
-        b.switch_to_block(ok);
-        b.seal_block(ok);
-    }
-
-    emit_native_root_map_update(
-        b,
-        vm,
-        regs,
-        root_map,
-        index as u32,
-    );
-
-    let storage = b.create_sized_stack_slot(StackSlotData::new(
-        StackSlotKind::ExplicitSlot,
-        std::mem::size_of::<InlineMapValues>() as u32,
-        3,
-    ));
-    let values = b.ins().stack_addr(types::I64, storage, 0);
-    let flags = MemFlagsData::trusted();
-    // Materialize the final slot order once in generated code. The site has
-    // already validated every slot; neither helper needs to unpack/check it
-    // again for every node. Initialize padding and unused fields as well.
-    let zero = b.ins().iconst(types::I64, 0);
-    b.ins().store(flags, zero, values, offset_of!(InlineMapValues, len) as i32);
-    let len = b.ins().iconst(types::I8, site.value_count as i64);
-    b.ins().store(flags, len, values, offset_of!(InlineMapValues, len) as i32);
-    let null = b.ins().iconst(types::I64, TAG_NULL as i64);
-    for slot in 0..SMALL_MAP_INLINE_FIELDS {
-        // Duplicate literal keys retain their last value without duplicate
-        // runtime stores. All initializer expressions have already executed.
-        let value = if site.null_fields {
-            null
-        } else {
-            (0..field_count).rfind(|&i| site.slots[i] as usize == slot)
-                .map_or(null, |i| load_reg(b, regs, site.value_regs[i]))
-        };
-        b.ins().store(flags, value, values,
-            (offset_of!(InlineMapValues, values) + slot * 8) as i32);
-    }
-
-    let shape = b.ins().iconst(types::I32, site.shape as i64);
-
-    let value = if let Some(fast) = fast_alloc {
-        debug_assert!(fast.alignment.is_power_of_two());
-        debug_assert!(fast.bytes > 0);
-
-        let fast_block = b.create_block();
-        let slow_block = b.create_block();
-        let commit_block = b.create_block();
-        let done_block = b.create_block();
-        b.append_block_param(commit_block, types::I64); // reserved object address
-        b.append_block_param(done_block, types::I64); // tagged Napalm result
-
-        // Load the current Immix TLAB state directly. MMTk's precise-stress mode
-        // deliberately makes the limit fail this check, so it naturally reaches
-        // the ordinary allocation helper. A concurrent collection request may
-        // wait until this finite TLAB is exhausted; no GC can inspect the mutator
-        // until it subsequently enters a safepoint/slow path.
-        b.ins().jump(fast_block, &[]);
-        b.switch_to_block(fast_block);
-        let cursor_ptr = b.ins().iconst(types::I64, fast.cursor as usize as i64);
-        let limit_ptr = b.ins().iconst(types::I64, fast.limit as usize as i64);
-        let cursor = b.ins().load(types::I64, flags, cursor_ptr, 0);
-        let limit = b.ins().load(types::I64, flags, limit_ptr, 0);
-        let biased = b.ins().iadd_imm(cursor, (fast.alignment - 1) as i64);
-        let align_mask = b.ins().iconst(types::I64, -(fast.alignment as i64));
-        let aligned = b.ins().band(biased, align_mask);
-        let new_cursor = b.ins().iadd_imm(aligned, fast.bytes as i64);
-        let fits = b
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, new_cursor, limit);
-        let without_end_overflow = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, new_cursor, aligned);
-        let without_alignment_overflow = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, biased, cursor);
-        let fits = b.ins().band(fits, without_end_overflow);
-        let fits = b.ins().band(fits, without_alignment_overflow);
-        b.ins().brif(
-            fits,
-            commit_block,
-            &[BlockArg::Value(aligned)],
-            slow_block,
-            &[],
-        );
-
-        b.switch_to_block(commit_block);
-        let reserved = b.block_params(commit_block)[0];
-        let committed_cursor = b.ins().iadd_imm(reserved, fast.bytes as i64);
-        b.ins().store(flags, committed_cursor, cursor_ptr, 0);
-        let call = b.ins().call(
-            commit_helper,
-            &[vm, reserved, shape, values],
-        );
-        let committed = b.inst_results(call)[0];
-        b.ins().jump(done_block, &[BlockArg::Value(committed)]);
-
-        b.switch_to_block(slow_block);
-        let call = b
-            .ins()
-            .call(slow_helper, &[vm, shape, values]);
-        let allocated = b.inst_results(call)[0];
-        b.ins().jump(done_block, &[BlockArg::Value(allocated)]);
-
-        b.seal_block(fast_block);
-        b.seal_block(commit_block);
-        b.seal_block(slow_block);
-        b.seal_block(done_block);
-        b.switch_to_block(done_block);
-        b.block_params(done_block)[0]
-    } else {
-        let call = b
-            .ins()
-            .call(slow_helper, &[vm, shape, values]);
-        b.inst_results(call)[0]
-    };
-
-    let value = if site.bind_contract {
-        // The complete object is published by the map helper before contract
-        // validation. On failure the helper returns BAILOUT; baseline replays
-        // the allocation and reports the original structural-type error.
-        let function = b.ins().iconst(types::I32, function_index as i64);
-        let op = b.ins().iconst(types::I32, index as i64);
-        let call = b.ins().call(bind_contract_helper, &[vm, function, op, value]);
-        b.inst_results(call)[0]
-    } else {
-        value
-    };
-
-    let failed = b.ins().icmp_imm(IntCC::Equal, value, WFJIT_BAILOUT as i64);
-    let ok = b.create_block();
-    b.append_block_param(ok, types::I64);
-    b.ins().brif(failed, abort, &[], ok, &[BlockArg::Value(value)]);
-    b.seal_block(ok);
-    b.switch_to_block(ok);
-    b.block_params(ok)[0]
-}
-
-fn call_native_value_helper(
-    b: &mut FunctionBuilder<'_>,
-    helper: cranelift::codegen::ir::FuncRef,
-    vm: cranelift::prelude::Value,
-    function_index: u32,
-    op_index: u32,
-    regs: cranelift::prelude::Value,
-    abort: cranelift::prelude::Block,
-) -> cranelift::prelude::Value {
-    let function = b.ins().iconst(types::I32, function_index as i64);
-    let op = b.ins().iconst(types::I32, op_index as i64);
-    let call = b.ins().call(helper, &[vm, function, op, regs]);
-    let value = b.inst_results(call)[0];
-    let failed = b.ins().icmp_imm(IntCC::Equal, value, WFJIT_BAILOUT as i64);
-    let ok = b.create_block();
-    b.append_block_param(ok, types::I64);
-    b.ins().brif(failed, abort, &[], ok, &[BlockArg::Value(value)]);
-    b.seal_block(ok);
-    b.switch_to_block(ok);
-    b.block_params(ok)[0]
-}
 
 /// Compile a target after it has become hot and execute it immediately if a
 /// native entry is available. Auto-memoized targets are never compiled: their
@@ -1787,14 +1532,27 @@ unsafe fn collect_inline_callees(
 /// native entry if one is installed. Auto-memoized targets never compile.
 unsafe fn compiled_entry(vm: &mut Interpreter<'_>, target: u32) -> Option<WholeFunctionEntry> {
     let jit_ptr = vm.whole_function_jit.as_mut().map(|jit| &mut **jit as *mut WholeFunctionJit)?;
-    // Install whatever the background compiler finished (no-op when idle).
+    // Install whatever the background compilers finished (no-op when idle).
     unsafe { (*jit_ptr).poll_background(false); }
+    unsafe { (*jit_ptr).poll_llvm(false); }
+    if unsafe { !(*jit_ptr).llvm_deferred.is_empty() } && vm.jit.is_some() {
+        let deferred = std::mem::take(unsafe { &mut (*jit_ptr).llvm_deferred });
+        for function in deferred {
+            unsafe { request_llvm_tier(vm, jit_ptr, function) };
+        }
+    }
     // Settled functions (the common case on hot paths) need one state check:
     // rejected ones never compile again, compiled ones just return their entry.
     let settled = unsafe { (*jit_ptr).slots.get(target as usize).map(|slot| (slot.state, slot.entry)) };
     match settled {
         None | Some((FunctionState::Rejected, _)) | Some((FunctionState::Compiling, _)) => return None,
         Some((FunctionState::Compiled, entry)) => {
+            if unsafe { (*jit_ptr).llvm_attention } {
+                unsafe { check_llvm_tier(vm, jit_ptr) };
+                // A blocking (test) tier-up installs the LLVM entry right away.
+                let entry = unsafe { (*jit_ptr).entry(target) };
+                return if unsafe { (*jit_ptr).active_depth } < MAX_NATIVE_CALL_DEPTH { entry } else { None };
+            }
             return if unsafe { (*jit_ptr).active_depth } < MAX_NATIVE_CALL_DEPTH { entry } else { None };
         }
         Some((FunctionState::Cold, _)) => {}

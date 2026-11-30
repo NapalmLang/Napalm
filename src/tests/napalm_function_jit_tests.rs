@@ -252,6 +252,36 @@ fn napalm_whole_function_v2_inlines_guarded_methods_and_replays_on_miss() {
 /// Run `source` in the interpreter and with only the whole-function tier
 /// (loop traces off, entry traces never install), assert equal `result`
 /// values and return the WFJIT stats.
+#[test]
+fn napalm_whole_function_llvm_tier_survives_trace_jit_resets() {
+    // The LLVM tier compiles whole-function code on the trace JIT's LLVM
+    // workers, whose engines own the code. Binding methods (the class
+    // declaration, executed after the first calls) replaces the trace JIT while `fib` keeps its LLVM entry:
+    // the workers must outlive that reset.
+    let (program, entry, manifest) = whole_function_program(r#"
+        function fib(n, o) { if (n < 2) { return n + o.k; } return fib(n - 1, o) + fib(n - 2, o); }
+        const o = {k: 0};
+        let total = fib(15, o) + fib(15, o) + fib(15, o);
+        class Later { value() { return 1; } }
+        total += new Later().value();
+        total += fib(15, o) + fib(15, o);
+        const result = total;
+    "#);
+    let mut vm = source_vm(&program, &manifest);
+    vm.set_jit_options(Some(TracingJitOptions {
+        hot_entry_threshold: 2,
+        hot_loop_threshold: u32::MAX,
+        min_entry_trace_bytecodes: u32::MAX,
+        llvm_hot_threshold: 1,
+        ..Default::default()
+    }));
+    vm.whole_function_jit.as_mut().unwrap().enable_llvm_tier();
+    vm.run_module(entry).unwrap();
+    assert_eq!(source_result(&vm), 5.0 * 610.0 + 1.0);
+    let stats = vm.whole_function_jit_stats().unwrap();
+    assert!(stats.llvm_compiled_functions >= 1, "fib never reached the LLVM tier: {stats:?}");
+}
+
 fn whole_function_only_run(source: &str) -> WholeFunctionJitStats {
     let (program, entry, manifest) = whole_function_program(source);
     let mut baseline = source_vm(&program, &manifest);

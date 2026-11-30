@@ -10205,6 +10205,10 @@ impl<'p> Interpreter<'p> {
             if let Some((repository, worker_id)) = shared_repository {
                 jit.set_shared_repository(Some(repository), worker_id);
             }
+            // The whole-function JIT survives this reset and may run code the
+            // LLVM workers own: keep them alive in the new JIT.
+            #[cfg(feature = "llvm-jit")]
+            jit.adopt_llvm_service(self.jit.as_mut().and_then(|old| old.take_llvm_service()));
             self.jit = Some(Box::new(jit));
         }
         for function in &mut self.prepared.functions {

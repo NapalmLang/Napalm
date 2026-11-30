@@ -295,6 +295,30 @@ pub(super) struct LlvmJob {
     pub(super) region: Vec<region::RegionMemberJob>,
 }
 
+/// A compilation unit in LIR (whole-function code): `build` produces its
+/// functions on the worker (so lowering never runs on the VM thread); they go
+/// into one module and `symbol` is the entry to return.
+pub(crate) struct LirUnitJob {
+    pub(crate) symbol: String,
+    pub(crate) build: Box<dyn FnOnce() -> Vec<crate::napalm_lir::Function> + Send>,
+    pub(crate) dump: bool,
+    /// Answered here rather than on the trace manager's channel.
+    pub(crate) reply: Sender<LirUnitDone>,
+    /// Caller's identification of the job (echoed back).
+    pub(crate) tag: u64,
+}
+
+pub(crate) struct LirUnitDone {
+    pub(crate) tag: u64,
+    pub(crate) result: Result<LlvmCode, String>,
+}
+
+/// Work for an LLVM compiler worker.
+pub(super) enum LlvmWork {
+    Trace(LlvmJob),
+    Unit(LirUnitJob),
+}
+
 pub(super) struct LlvmDone {
     pub(super) trace: TraceId,
     pub(super) ticket: u64,
@@ -345,19 +369,19 @@ pub(super) fn finish_process(code: u8) -> u8 {
     code
 }
 
-pub(super) struct LlvmCode {
-    pub(super) address: usize,
-    pub(super) micros: u64,
-    pub(super) optimized_ir: Option<String>,
+pub(crate) struct LlvmCode {
+    pub(crate) address: usize,
+    pub(crate) micros: u64,
+    pub(crate) optimized_ir: Option<String>,
 }
 
 /// Pool of LLVM compiler workers owned by one TracingJit. Each worker owns its
 /// own LLVM context and execution engines (LLVM contexts are single-threaded),
 /// so generated code lives exactly as long as this service. Workers are spawned
 /// lazily as the queue grows, up to `max_workers`.
-pub(super) struct LlvmService {
-    jobs: Option<Sender<LlvmJob>>,
-    queue: Arc<Mutex<Receiver<LlvmJob>>>,
+pub(crate) struct LlvmService {
+    jobs: Option<Sender<LlvmWork>>,
+    queue: Arc<Mutex<Receiver<LlvmWork>>>,
     done_tx: Sender<LlvmDone>,
     done: Receiver<LlvmDone>,
     /// Set by a worker after each result; read by the native dispatcher
@@ -373,7 +397,7 @@ pub(super) struct LlvmService {
 
 impl LlvmService {
     pub(super) fn spawn() -> Result<Self, String> {
-        let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<LlvmJob>();
+        let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<LlvmWork>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<LlvmDone>();
         let max_workers = std::env::var("NAPALM_LLVM_THREADS")
             .ok()
@@ -421,6 +445,15 @@ impl LlvmService {
     }
 
     pub(super) fn submit(&mut self, job: LlvmJob) -> Result<(), String> {
+        self.send(LlvmWork::Trace(job))
+    }
+
+    /// Queue a LIR unit; its result arrives on `job.reply`.
+    pub(crate) fn submit_unit(&mut self, job: LirUnitJob) -> Result<(), String> {
+        self.send(LlvmWork::Unit(job))
+    }
+
+    fn send(&mut self, job: LlvmWork) -> Result<(), String> {
         let outstanding = self.pending.fetch_add(1, Ordering::AcqRel) + 1;
         let sent = self
             .jobs
@@ -470,7 +503,7 @@ impl Drop for LlvmService {
 }
 
 fn llvm_worker_main(
-    queue: Arc<Mutex<Receiver<LlvmJob>>>,
+    queue: Arc<Mutex<Receiver<LlvmWork>>>,
     done: Sender<LlvmDone>,
     ready: Arc<AtomicU32>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -488,6 +521,20 @@ fn llvm_worker_main(
                 pending.fetch_sub(1, Ordering::AcqRel);
                 break;
             }
+            let job = match job {
+                LlvmWork::Trace(job) => job,
+                LlvmWork::Unit(unit) => {
+                    let LirUnitJob { symbol, build, dump, reply, tag } = unit;
+                    let result = match &setup {
+                        Ok((host, machine)) => compile_lir_unit(context, host, machine, &symbol, build(), dump, &mut engines),
+                        Err(error) => Err(error.clone()),
+                    };
+                    pending.fetch_sub(1, Ordering::AcqRel);
+                    // The requester may be gone (VM dropped); nothing to do.
+                    let _ = reply.send(LirUnitDone { tag, result });
+                    continue;
+                }
+            };
             let (result, unavailable) = match &setup {
                 Ok((host, machine)) => (compile_job(context, host, machine, &job, &mut engines), false),
                 Err(error) => (Err(error.clone()), true),
@@ -556,6 +603,25 @@ fn compile_job(
         eprintln!("[napalm-llvm] generated {}:\n{ir}", job.symbol);
     }
     compile_ir(context, machine, &job.symbol, &ir, &job.pipeline, job.slp_vectorize, job.dump, engines, started)
+}
+
+/// Lower a LIR unit to LLVM IR and compile it like a trace (same pipeline).
+fn compile_lir_unit(
+    context: &'static Context,
+    host: &HostInfo,
+    machine: &TargetMachine,
+    symbol: &str,
+    functions: Vec<crate::napalm_lir::Function>,
+    dump: bool,
+    engines: &mut Vec<(Module<'static>, ExecutionEngine<'static>)>,
+) -> Result<LlvmCode, String> {
+    let started = std::time::Instant::now();
+    let functions: Vec<&crate::napalm_lir::Function> = functions.iter().collect();
+    let ir = crate::napalm_lir::llvm::emit_module(&functions, &host.data_layout, &host.triple);
+    if dump {
+        eprintln!("[napalm-llvm] generated {symbol}:\n{ir}");
+    }
+    compile_ir(context, machine, symbol, &ir, "default<O3>", false, dump, engines, started)
 }
 
 fn compile_ir(

@@ -205,9 +205,14 @@ fn reactive_computed_survives_collections_and_recycled_handles() {
         vm.run_module(entry).unwrap_or_else(|error| panic!("jit={jit}: {error:?}"));
         assert_eq!(source_result(&vm), expected, "jit={jit}");
         vm.collect_garbage();
-        let live = vm.reactive_observers.iter().filter(|observer| observer.kind != ReactiveObserverKind::Free).count();
+        let live: Vec<_> = vm.reactive_observers.iter()
+            .filter(|observer| observer.kind != ReactiveObserverKind::Free)
+            .map(|observer| (observer.owner, observer.cache_slot, observer.collections))
+            .collect();
         // `keep` owns two records; the 1000 temporaries reused a handful.
-        assert_eq!(live, 2, "jit={jit}");
+        // (owner, cache slot, collection epoch) of every surviving record, so
+        // a rare failure in the full suite says which owner stayed alive.
+        assert_eq!(live.len(), 2, "jit={jit}: live records {live:?}, gc {:?}", vm.heap.mutator.statistics());
         assert!(vm.reactive_observers.len() < 200, "jit={jit}: {} records", vm.reactive_observers.len());
     }
 }

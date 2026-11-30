@@ -461,20 +461,34 @@ fn native_decorators_debounce_throttle_edges_and_async_adoption() {
 #[test]
 fn native_decorators_expiry_is_per_key_and_does_not_refresh_on_hit() {
     // Timers may fire late (loaded machine, parallel tests) but never early.
-    // Each wait (250 ms) stays far below the expiry (400 ms) while both together
-    // (>= 500 ms) always exceed it: up to 150 ms of lateness per wait is safe.
+    // Each wait (250 ms) stays below the expiry (400 ms) while both together
+    // (>= 500 ms) always exceed it, as long as neither wait is ~150 ms late. A
+    // loaded test run can be later than that, so the scenario measures its own
+    // waits and, when one broke that premise, runs again with fresh keys
+    // instead of asserting on an impossible schedule.
     run_napalm(r#"
         let calls = 0;
         @memoizeExpiring(400)
         function value(key) { calls++; return calls; }
-        const first = value("a");
-        await Timer.delay(250);
-        const second = value("a");
-        const other = value("b");
-        await Timer.delay(250);
-        const expired = value("a");
-        const stillLive = value("b");
-        const result = [first, second, other, expired, stillLive, calls];
+        let result = null;
+        for (let attempt = 0; attempt < 8 && result == null; attempt++) {
+            const a = "a" + attempt;
+            const b = "b" + attempt;
+            const start = calls;
+            const t0 = System.clock;
+            const first = value(a) - start;
+            await Timer.delay(250);
+            const t1 = System.clock;
+            const second = value(a) - start;
+            const other = value(b) - start;
+            await Timer.delay(250);
+            const t2 = System.clock;
+            const expired = value(a) - start;
+            const stillLive = value(b) - start;
+            if (t1 - t0 < 0.38 && t2 - t1 < 0.38) {
+                result = [first, second, other, expired, stillLive, calls - start];
+            }
+        }
     "#, "[1, 1, 2, 3, 2, 3]");
 }
 

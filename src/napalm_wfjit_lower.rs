@@ -1,4 +1,5 @@
-//! Cranelift lowering of the whole-function v2 IR (`napalm_wfjit_ir.rs`).
+//! LIR lowering of the whole-function v2 IR (`napalm_wfjit_ir.rs`). The LIR
+//! (`napalm_lir.rs`) then goes to Cranelift, or to LLVM once the function is hot.
 //!
 //! Body ABI (Cranelift `tail` convention):
 //! `(vm: ptr, frame: ptr, depth: i32, arg0..argN: i64) -> i64`.
@@ -9,12 +10,14 @@
 
 use super::wf_ir::*;
 use super::*;
-use cranelift::codegen::ir::{BlockArg, FuncRef};
-use cranelift::prelude::Value as ClValue;
+use crate::napalm_lir::{
+    self as lir, BlockArg, FloatCC, FuncRef, FunctionBuilder, IntCC, MemFlagsData, StackSlotData, StackSlotKind,
+    Value as ClValue, types,
+};
 use smallvec::{SmallVec, smallvec};
 
 #[inline]
-fn cl_type(ty: WfTy) -> cranelift::prelude::Type {
+fn cl_type(ty: WfTy) -> lir::Type {
     match ty {
         WfTy::Tagged => types::I64,
         WfTy::F64 => types::F64,
@@ -55,6 +58,8 @@ pub(super) struct WfHelperRefs {
     pub(super) string_concat: FuncRef,
     /// TLAB-only allocation `(vm, kind tag, shape/class key, slots, values) -> object | 0`.
     pub(super) new_object: FuncRef,
+    /// `(vm, function)`: the entry counter reached the LLVM tier threshold.
+    pub(super) llvm_due: FuncRef,
 }
 
 /// Only heap-independent words can retain their *bank equality* fact after
@@ -195,13 +200,13 @@ struct Lowering<'a, 'b> {
     /// Mutable Cranelift SSA variables for Tagged words that can carry heap
     /// handles. After a safepoint, reads must come from the relocated root
     /// bank, not the pre-GC Cranelift value. Pure immediates use plain SSA.
-    relocated: Vec<Option<cranelift::frontend::Variable>>,
-    blocks: Vec<cranelift::prelude::Block>,
-    deopt_blocks: Vec<Option<cranelift::prelude::Block>>,
+    relocated: Vec<Option<lir::Variable>>,
+    blocks: Vec<lir::Block>,
+    deopt_blocks: Vec<Option<lir::Block>>,
     vm: ClValue,
     /// The top frame's GPR bank (null in nested frames). A host helper may move
     /// the bank, so it is an SSA variable redefined after each RuntimeOp.
-    frame: cranelift::frontend::Variable,
+    frame: lir::Variable,
     depth: ClValue,
     params: SmallVec<[ClValue; 4]>,
     helpers: WfHelperRefs,
@@ -226,9 +231,9 @@ struct Lowering<'a, 'b> {
     /// The body can run as a nested native frame (it has native self-calls):
     /// helpers and deopts must check for the top frame.
     may_nest: bool,
-    bail: Option<cranelift::prelude::Block>,
-    tails: [Option<cranelift::prelude::Block>; 2],
-    nested_spec_bail: Option<cranelift::prelude::Block>,
+    bail: Option<lir::Block>,
+    tails: [Option<lir::Block>; 2],
+    nested_spec_bail: Option<lir::Block>,
 }
 
 impl Lowering<'_, '_> {
@@ -269,7 +274,7 @@ impl Lowering<'_, '_> {
         }
     }
 
-    fn deopt_block(&mut self, deopt: WfDeopt) -> cranelift::prelude::Block {
+    fn deopt_block(&mut self, deopt: WfDeopt) -> lir::Block {
         // Every reference is a guard site: keep only bank contents known at
         // all of them.
         let slot = &mut self.deopt_known[deopt.0 as usize];
@@ -381,7 +386,7 @@ impl Lowering<'_, '_> {
     fn lower_inlined_safepoint(
         &mut self,
         state: WfDeopt,
-        emit: impl FnOnce(&mut Self, ClValue, u32, cranelift::prelude::Block) -> ClValue,
+        emit: impl FnOnce(&mut Self, ClValue, u32, lir::Block) -> ClValue,
     ) -> ClValue {
         let flags = MemFlagsData::trusted();
         let ir = self.ir;
@@ -1243,7 +1248,7 @@ impl Lowering<'_, '_> {
     /// Materialize a deopt state for the interpreter (top frame only), then
     /// return the bailout sentinel.
     /// Shared cold block returning the bailout sentinel.
-    fn bail_block(&mut self) -> cranelift::prelude::Block {
+    fn bail_block(&mut self) -> lir::Block {
         if let Some(block) = self.bail { return block; }
         let block = self.b.create_block();
         self.b.set_cold_block(block);
@@ -1253,7 +1258,7 @@ impl Lowering<'_, '_> {
 
     /// Shared deopt tail (params: root map, pc): count a failed speculation
     /// if `speculative`, publish the resume point of the top frame and bail.
-    fn deopt_tail(&mut self, speculative: bool) -> cranelift::prelude::Block {
+    fn deopt_tail(&mut self, speculative: bool) -> lir::Block {
         if let Some(block) = self.tails[speculative as usize] { return block; }
         let block = self.b.create_block();
         self.b.set_cold_block(block);
@@ -1265,7 +1270,7 @@ impl Lowering<'_, '_> {
 
     /// Shared cold block for a speculative failure in a nested frame (param:
     /// the failed op): count it and unwind.
-    fn nested_speculative_bail(&mut self) -> cranelift::prelude::Block {
+    fn nested_speculative_bail(&mut self) -> lir::Block {
         if let Some(block) = self.nested_spec_bail { return block; }
         let block = self.b.create_block();
         self.b.set_cold_block(block);
@@ -1306,7 +1311,7 @@ impl Lowering<'_, '_> {
         }
     }
 
-    fn lower_deopt(&mut self, deopt: WfDeopt, block: cranelift::prelude::Block) {
+    fn lower_deopt(&mut self, deopt: WfDeopt, block: lir::Block) {
         let state = &self.ir.deopts[deopt.0 as usize];
         let flags = MemFlagsData::trusted();
         self.b.switch_to_block(block);
@@ -1386,11 +1391,34 @@ pub(super) fn lower_body(
     ir: &WfFunction,
     fast_alloc: Option<GcFastAllocationInfo>,
     helpers: WfHelperRefs,
+    entry_counter: Option<(usize, u64)>,
 ) {
     let entry = b.create_block();
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let params: SmallVec<[ClValue; 8]> = b.block_params(entry).iter().copied().collect();
+    // Tier-up profile: body entries, native self-calls included (a plain add
+    // on a per-function cell; only lower tiers count). Crossing the threshold
+    // reports the function once through a cold call.
+    let entry = if let Some((counter, threshold)) = entry_counter {
+        let cell = b.ins().iconst(types::I64, counter as i64);
+        let count = b.ins().load(types::I64, MemFlagsData::trusted(), cell, 0);
+        let next = b.ins().iadd_imm(count, 1);
+        b.ins().store(MemFlagsData::trusted(), next, cell, 0);
+        let crossed = b.ins().icmp_imm(IntCC::Equal, next, threshold.max(1) as i64);
+        let report = b.create_block();
+        b.set_cold_block(report);
+        let body = b.create_block();
+        b.ins().brif(crossed, report, &[], body, &[]);
+        b.switch_to_block(report);
+        let function = b.ins().iconst(types::I32, ir.function_index as i64);
+        b.ins().call(helpers.llvm_due, &[params[0], function]);
+        b.ins().jump(body, &[]);
+        b.switch_to_block(body);
+        body
+    } else {
+        entry
+    };
     let frame = b.declare_var(types::I64);
     b.def_var(frame, params[1]);
     let mut blocks = Vec::with_capacity(ir.blocks.len());
@@ -1462,6 +1490,378 @@ pub(super) fn lower_body(
     }
     lowering.lower_shared_blocks();
     lowering.b.seal_all_blocks();
+}
+
+// ============================================================================
+// Shared emitters (allocation fast paths, GC root maps, register access)
+// ============================================================================
+
+/// Dense value base (Instance fields or shaped-Map values) from a handle
+/// sidecar: inline storage publishes a tagged owner-relative offset (it moves
+/// with the GC object), boxed/spilled storage an absolute pointer (bit 0
+/// clear). Branch-free decode against the live owner `address` already loaded
+/// from the same entry.
+fn emit_heap_data_base(
+    b: &mut FunctionBuilder<'_>,
+    entry: ClValue,
+    address: ClValue,
+) -> ClValue {
+    let encoded = b.ins().load(types::I64, MemFlagsData::trusted(), entry,
+        offset_of!(TraceHeapEntry, data) as i32);
+    let relative = b.ins().band_imm(encoded, TRACE_HEAP_DATA_RELATIVE_MASK as i64);
+    let owner_mask = b.ins().ineg(relative);
+    let base = b.ins().band(address, owner_mask);
+    let offset = b.ins().band_imm(encoded, !(TRACE_HEAP_DATA_RELATIVE_MASK as u64) as i64);
+    b.ins().iadd(base, offset)
+}
+
+/// Memory flags for frame GPR `reg`. Every GPR gets its own alias
+/// region, so the egraph alias analysis can forward a register store to later
+/// loads and drop redundant reloads across stores to *other* registers and
+/// across untagged VM-field loads (an untagged store is still a full fence).
+///
+/// Soundness: generated code touches frame-register memory only through
+/// `load_reg`/`store_reg`, so a given address is always accessed with its
+/// register's region. Register banks of different frames (the caller's base,
+/// inlined/native child stack slots) share a region per index, which is merely
+/// conservative. Runtime helpers access registers only inside calls, and calls
+/// are fences that clear all alias state.
+#[inline]
+fn reg_flags(reg: u8) -> MemFlagsData {
+    MemFlagsData::trusted().with_alias_region(Some(u32::from(reg)))
+}
+#[inline]
+fn load_reg(b: &mut FunctionBuilder<'_>, regs: ClValue, reg: u8) -> ClValue {
+    let flags = reg_flags(reg);
+    b.ins().load(types::I64, flags, regs, reg as i32 * 8)
+}
+#[inline]
+fn store_reg(b: &mut FunctionBuilder<'_>, regs: ClValue, reg: u8, value: ClValue) {
+    let flags = reg_flags(reg);
+    b.ins().store(flags, value, regs, reg as i32 * 8);
+}
+#[inline]
+fn store_i32(b: &mut FunctionBuilder<'_>, regs: ClValue, reg: u8, value: ClValue) {
+    let wide = b.ins().uextend(types::I64, value);
+    store_reg(b, regs, reg, wide);
+}
+
+fn emit_native_root_map_update(
+    b: &mut FunctionBuilder<'_>,
+    vm: ClValue,
+    regs: ClValue,
+    root_map: u32,
+    op_index: u32,
+) {
+    let flags = MemFlagsData::trusted();
+    let top = b.create_block();
+    let nested = b.create_block();
+    let ready = b.create_block();
+    let hot_regs = b.ins().load(
+        types::I64,
+        flags,
+        vm,
+        offset_of!(Interpreter<'static>, hot_registers) as i32,
+    );
+    let is_top = b.ins().icmp(IntCC::Equal, regs, hot_regs);
+    b.ins().brif(is_top, top, &[], nested, &[]);
+
+    b.switch_to_block(top);
+    let frame = b.ins().load(
+        types::I64,
+        flags,
+        vm,
+        offset_of!(Interpreter<'static>, hot_frame) as i32,
+    );
+    let root = b.ins().iconst(types::I32, root_map as i64);
+    b.ins().store(flags, root, frame, offset_of!(Frame, root_map) as i32);
+    let pc = b.ins().iconst(types::I32, op_index as i64);
+    b.ins().store(flags, pc, vm, offset_of!(Interpreter<'static>, hot_pc) as i32);
+    b.ins().jump(ready, &[]);
+
+    b.switch_to_block(nested);
+    let shadow = b.ins().load(
+        types::I64,
+        flags,
+        vm,
+        offset_of!(Interpreter<'static>, native_shadow_top) as i32,
+    );
+    let root = b.ins().iconst(types::I32, root_map as i64);
+    b.ins().store(flags, root, shadow, offset_of!(NativeShadowFrame, root_map) as i32);
+    b.ins().jump(ready, &[]);
+
+    b.switch_to_block(ready);
+    b.seal_block(top);
+    b.seal_block(nested);
+    b.seal_block(ready);
+}
+
+fn emit_native_typed_array_alloc(
+    b: &mut FunctionBuilder<'_>,
+    slow_helper: FuncRef,
+    commit_helper: FuncRef,
+    vm: ClValue,
+    regs: ClValue,
+    site: TypedArraySite,
+    function_index: u32,
+    index: usize,
+    fast: Option<GcFastAllocationInfo>,
+    abort: lir::Block,
+) -> ClValue {
+    let Some(fast) = fast else {
+        return call_native_value_helper(b, slow_helper, vm, function_index, index as u32, regs, abort);
+    };
+    let Some(with_capacity) = site.with_capacity else {
+        return call_native_value_helper(b, slow_helper, vm, function_index, index as u32, regs, abort);
+    };
+    if !fast.alignment.is_power_of_two() || fast.bytes == 0 {
+        return call_native_value_helper(b, slow_helper, vm, function_index, index as u32, regs, abort);
+    }
+
+    emit_native_root_map_update(b, vm, regs, site.root_map, index as u32);
+    let flags = MemFlagsData::trusted();
+    let try_fast = b.create_block();
+    let slow = b.create_block();
+    let commit = b.create_block();
+    let done = b.create_block();
+    b.append_block_param(commit, types::I64);
+    b.append_block_param(done, types::I64);
+    if with_capacity {
+        let capacity = load_reg(b, regs, site.capacity_reg);
+        let empty = b.ins().icmp_imm(IntCC::Equal, capacity, 0);
+        b.ins().brif(empty, try_fast, &[], slow, &[]);
+    } else {
+        b.ins().jump(try_fast, &[]);
+    }
+
+    b.switch_to_block(try_fast);
+    let cursor_ptr = b.ins().iconst(types::I64, fast.cursor as usize as i64);
+    let limit_ptr = b.ins().iconst(types::I64, fast.limit as usize as i64);
+    let cursor = b.ins().load(types::I64, flags, cursor_ptr, 0);
+    let limit = b.ins().load(types::I64, flags, limit_ptr, 0);
+    let biased = b.ins().iadd_imm(cursor, (fast.alignment - 1) as i64);
+    let mask = b.ins().iconst(types::I64, -(fast.alignment as i64));
+    let aligned = b.ins().band(biased, mask);
+    let end = b.ins().iadd_imm(aligned, fast.bytes as i64);
+    let fits = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, limit);
+    let no_overflow = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, end, aligned);
+    let alignment_ok = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, biased, cursor);
+    let valid = b.ins().band(fits, no_overflow);
+    let valid = b.ins().band(valid, alignment_ok);
+    b.ins().brif(valid, commit, &[BlockArg::Value(aligned)], slow, &[]);
+
+    b.switch_to_block(commit);
+    let address = b.block_params(commit)[0];
+    let end = b.ins().iadd_imm(address, fast.bytes as i64);
+    b.ins().store(flags, end, cursor_ptr, 0);
+    let func = b.ins().iconst(types::I32, function_index as i64);
+    let op_index = b.ins().iconst(types::I32, index as i64);
+    let call = b.ins().call(commit_helper, &[vm, func, op_index, address]);
+    let result = b.inst_results(call)[0];
+    b.ins().jump(done, &[BlockArg::Value(result)]);
+
+    b.switch_to_block(slow);
+    let func = b.ins().iconst(types::I32, function_index as i64);
+    let op_index = b.ins().iconst(types::I32, index as i64);
+    let call = b.ins().call(slow_helper, &[vm, func, op_index, regs]);
+    let result = b.inst_results(call)[0];
+    b.ins().jump(done, &[BlockArg::Value(result)]);
+
+    b.seal_block(try_fast);
+    b.seal_block(commit);
+    b.seal_block(slow);
+    b.seal_block(done);
+    b.switch_to_block(done);
+    let value = b.block_params(done)[0];
+    let failed = b.ins().icmp_imm(IntCC::Equal, value, WFJIT_BAILOUT as i64);
+    let success = b.create_block();
+    b.append_block_param(success, types::I64);
+    b.ins().brif(failed, abort, &[], success, &[BlockArg::Value(value)]);
+    b.seal_block(success);
+    b.switch_to_block(success);
+    b.block_params(success)[0]
+}
+
+fn emit_profiled_small_map_alloc(
+    b: &mut FunctionBuilder<'_>,
+    slow_helper: FuncRef,
+    commit_helper: FuncRef,
+    bind_contract_helper: FuncRef,
+    vm: ClValue,
+    regs: ClValue,
+    root_map: u32,
+    function_index: u32,
+    index: usize,
+    site: &NativeProfiledSmallMapSite,
+    fast_alloc: Option<GcFastAllocationInfo>,
+    abort: lir::Block,
+) -> ClValue {
+    let field_count = site.field_count as usize;
+
+    // Program-string handles cannot be recycled. Guard their exact tagged words
+    // so a polymorphic/dynamic-key fused site safely bails to the baseline path.
+    for i in 0..field_count {
+        if !site.guard_keys { break; }
+        let actual = load_reg(b, regs, site.key_regs[i]);
+        let expected = b.ins().iconst(types::I64, site.key_words[i] as i64);
+        let matches = b.ins().icmp(IntCC::Equal, actual, expected);
+        let ok = b.create_block();
+        b.ins().brif(matches, ok, &[], abort, &[]);
+        b.switch_to_block(ok);
+        b.seal_block(ok);
+    }
+
+    emit_native_root_map_update(
+        b,
+        vm,
+        regs,
+        root_map,
+        index as u32,
+    );
+
+    let storage = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        std::mem::size_of::<InlineMapValues>() as u32,
+        3,
+    ));
+    let values = b.ins().stack_addr(types::I64, storage, 0);
+    let flags = MemFlagsData::trusted();
+    // Materialize the final slot order once in generated code. The site has
+    // already validated every slot; neither helper needs to unpack/check it
+    // again for every node. Initialize padding and unused fields as well.
+    let zero = b.ins().iconst(types::I64, 0);
+    b.ins().store(flags, zero, values, offset_of!(InlineMapValues, len) as i32);
+    let len = b.ins().iconst(types::I8, site.value_count as i64);
+    b.ins().store(flags, len, values, offset_of!(InlineMapValues, len) as i32);
+    let null = b.ins().iconst(types::I64, TAG_NULL as i64);
+    for slot in 0..SMALL_MAP_INLINE_FIELDS {
+        // Duplicate literal keys retain their last value without duplicate
+        // runtime stores. All initializer expressions have already executed.
+        let value = if site.null_fields {
+            null
+        } else {
+            (0..field_count).rfind(|&i| site.slots[i] as usize == slot)
+                .map_or(null, |i| load_reg(b, regs, site.value_regs[i]))
+        };
+        b.ins().store(flags, value, values,
+            (offset_of!(InlineMapValues, values) + slot * 8) as i32);
+    }
+
+    let shape = b.ins().iconst(types::I32, site.shape as i64);
+
+    let value = if let Some(fast) = fast_alloc {
+        debug_assert!(fast.alignment.is_power_of_two());
+        debug_assert!(fast.bytes > 0);
+
+        let fast_block = b.create_block();
+        let slow_block = b.create_block();
+        let commit_block = b.create_block();
+        let done_block = b.create_block();
+        b.append_block_param(commit_block, types::I64); // reserved object address
+        b.append_block_param(done_block, types::I64); // tagged Napalm result
+
+        // Load the current Immix TLAB state directly. MMTk's precise-stress mode
+        // deliberately makes the limit fail this check, so it naturally reaches
+        // the ordinary allocation helper. A concurrent collection request may
+        // wait until this finite TLAB is exhausted; no GC can inspect the mutator
+        // until it subsequently enters a safepoint/slow path.
+        b.ins().jump(fast_block, &[]);
+        b.switch_to_block(fast_block);
+        let cursor_ptr = b.ins().iconst(types::I64, fast.cursor as usize as i64);
+        let limit_ptr = b.ins().iconst(types::I64, fast.limit as usize as i64);
+        let cursor = b.ins().load(types::I64, flags, cursor_ptr, 0);
+        let limit = b.ins().load(types::I64, flags, limit_ptr, 0);
+        let biased = b.ins().iadd_imm(cursor, (fast.alignment - 1) as i64);
+        let align_mask = b.ins().iconst(types::I64, -(fast.alignment as i64));
+        let aligned = b.ins().band(biased, align_mask);
+        let new_cursor = b.ins().iadd_imm(aligned, fast.bytes as i64);
+        let fits = b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, new_cursor, limit);
+        let without_end_overflow = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, new_cursor, aligned);
+        let without_alignment_overflow = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, biased, cursor);
+        let fits = b.ins().band(fits, without_end_overflow);
+        let fits = b.ins().band(fits, without_alignment_overflow);
+        b.ins().brif(
+            fits,
+            commit_block,
+            &[BlockArg::Value(aligned)],
+            slow_block,
+            &[],
+        );
+
+        b.switch_to_block(commit_block);
+        let reserved = b.block_params(commit_block)[0];
+        let committed_cursor = b.ins().iadd_imm(reserved, fast.bytes as i64);
+        b.ins().store(flags, committed_cursor, cursor_ptr, 0);
+        let call = b.ins().call(
+            commit_helper,
+            &[vm, reserved, shape, values],
+        );
+        let committed = b.inst_results(call)[0];
+        b.ins().jump(done_block, &[BlockArg::Value(committed)]);
+
+        b.switch_to_block(slow_block);
+        let call = b
+            .ins()
+            .call(slow_helper, &[vm, shape, values]);
+        let allocated = b.inst_results(call)[0];
+        b.ins().jump(done_block, &[BlockArg::Value(allocated)]);
+
+        b.seal_block(fast_block);
+        b.seal_block(commit_block);
+        b.seal_block(slow_block);
+        b.seal_block(done_block);
+        b.switch_to_block(done_block);
+        b.block_params(done_block)[0]
+    } else {
+        let call = b
+            .ins()
+            .call(slow_helper, &[vm, shape, values]);
+        b.inst_results(call)[0]
+    };
+
+    let value = if site.bind_contract {
+        // The complete object is published by the map helper before contract
+        // validation. On failure the helper returns BAILOUT; baseline replays
+        // the allocation and reports the original structural-type error.
+        let function = b.ins().iconst(types::I32, function_index as i64);
+        let op = b.ins().iconst(types::I32, index as i64);
+        let call = b.ins().call(bind_contract_helper, &[vm, function, op, value]);
+        b.inst_results(call)[0]
+    } else {
+        value
+    };
+
+    let failed = b.ins().icmp_imm(IntCC::Equal, value, WFJIT_BAILOUT as i64);
+    let ok = b.create_block();
+    b.append_block_param(ok, types::I64);
+    b.ins().brif(failed, abort, &[], ok, &[BlockArg::Value(value)]);
+    b.seal_block(ok);
+    b.switch_to_block(ok);
+    b.block_params(ok)[0]
+}
+
+fn call_native_value_helper(
+    b: &mut FunctionBuilder<'_>,
+    helper: FuncRef,
+    vm: ClValue,
+    function_index: u32,
+    op_index: u32,
+    regs: ClValue,
+    abort: lir::Block,
+) -> ClValue {
+    let function = b.ins().iconst(types::I32, function_index as i64);
+    let op = b.ins().iconst(types::I32, op_index as i64);
+    let call = b.ins().call(helper, &[vm, function, op, regs]);
+    let value = b.inst_results(call)[0];
+    let failed = b.ins().icmp_imm(IntCC::Equal, value, WFJIT_BAILOUT as i64);
+    let ok = b.create_block();
+    b.append_block_param(ok, types::I64);
+    b.ins().brif(failed, abort, &[], ok, &[BlockArg::Value(value)]);
+    b.seal_block(ok);
+    b.switch_to_block(ok);
+    b.block_params(ok)[0]
 }
 
 #[cfg(test)]

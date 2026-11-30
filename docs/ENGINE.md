@@ -348,9 +348,34 @@ of helper calls, `NAPALM_WFJIT_OPT=0` skips the IR optimizer and
 - **IR** (`src/napalm_wfjit_ir.rs`). A backend-neutral IR with blocks, typed block
   parameters (`Tagged`, `F64`, `Bool`), one value per instruction and explicit
   deoptimization states. Basic blocks are translated in reverse postorder, with
-  backward liveness iterated to a fixpoint. Cranelift lowers it in
-  `src/napalm_wfjit_lower.rs`; the IR is designed so that an LLVM lowering can
-  consume it as well.
+  backward liveness iterated to a fixpoint. `src/napalm_wfjit_lower.rs` lowers
+  it to LIR (below), once, for both native tiers.
+- **LIR and the two native tiers** (`src/napalm_lir.rs`). LIR is the low-level SSA IR shared by the JIT tiers, at Cranelift's level:
+  - **Contents.** Blocks with typed parameters, about 40 instructions, Cranelift-style variables, stack slots, and external functions given by name, signature and address.
+  - **Builder.** It mirrors Cranelift's `FunctionBuilder` API, so lowerings read the same against either.
+  - **Optimization** (`napalm_lir_optimizer.rs` holds the analyses and the pass manager, `napalm_lir_optimizing.rs` the passes). Only what is decidable from loads, stores, calls, alias regions and cold blocks runs at this level, for every tier at once. Language-level optimization stays in the front-end IRs; loop vectorization and versioning stay in LLVM.
+    - **Runs once:** `StackScalarReplacement` turns non-escaping stack slots into variables, then `SsaConstruction` turns variables into block parameters (Cytron).
+    - **Repeated until stable:**
+      - `InstCombine`: folding, identities, immediate forms, and `unbox(box(x))` and boolean re-test round trips.
+      - `GlobalValueNumbering`.
+      - `MemoryForwarding`: store-to-load and load-to-load forwarding plus dead and redundant store elimination through alias regions. This covers the VM register bank, where each GPR has its own region.
+      - `GuardFolding`: branches decided by dominating conditions, with unsigned/signed ranges, which covers repeated bounds checks.
+      - `SimplifyCfg`, `DeadCode`.
+    - **Finally:** `ColdPropagation` and compaction.
+    - **Validation.** `NAPALM_LIR_OPT=0` skips the pipeline. `NAPALM_LIR_VERIFY=1` checks structure and SSA dominance after every pass, as debug builds do, and aborts on a failure instead of falling back to the unoptimized LIR. `NAPALM_JIT_PASS_EVENTS=1` times each pass.
+    - **Measured.** On Cranelift code the passes give walk -34% and tree -10%, because Cranelift forwards and eliminates stores less aggressively; on LLVM code walk -8%. LSP steady state is unchanged and its cold start about +4%. Every pass is linear apart from the pass manager's bounded rounds; a quadratic dead-code pass first cost 626 ms on one parser function.
+  - **Cranelift backend** (`napalm_lir/cranelift.rs`). It replays LIR 1:1 in creation order, giving the same code a direct lowering built.
+  - **LLVM backend** (`napalm_lir/llvm.rs`). It emits textual IR:
+    - Block params become phis, with split edges where a `brif` targets one block twice.
+    - Variables and stack slots become prologue `alloca`s for mem2reg.
+    - Cold blocks become unlikely branch weights, and alias regions become TBAA.
+    - Internal functions use the System V convention on x86-64, also on Windows: Win64 `fastcc` passes only four arguments in registers and reserves shadow space on each call, which made recursion 5% slower.
+  - **LLVM tier for whole functions.** Cranelift compiles first. Bodies without generic helpers (`RuntimeOp`, `CallExplicit`) then carry an entry counter. When it crosses `NAPALM_WFJIT_LLVM_THRESHOLD` (default 5000; `0` right after Cranelift) the body reports itself through a cold call (`napalm_wfjit_llvm_due`). The next interpreter entry queues the same LIR, built without the counter on the worker, on the trace tier's LLVM workers (`LirUnitJob`): one LLVM setup for every tier. The new entry is installed when the result arrives.
+    - **Helper-heavy bodies stay on Cranelift.** Their work runs inside opaque calls that LLVM cannot improve. Measured on the LSP parser they ran ~10% slower; the counter alone cost ~6% there.
+    - **Native bodies gain.** fib -6 to -15%, inlined methods (`walk`) about -30%.
+    - **Deferred requests.** While a trace runs, the tracer holds its JIT outside the VM, so the request is deferred until it is back.
+  - **Service lifetime.** Resetting the trace JIT (method rebinding) hands its LLVM workers to the new one, together with the ticket counter: their engines own whole-function code that outlives the reset.
+  - **Still trace-specific.** Traces still lower to LLVM text with their own emitter (`napalm_tracing_jit/llvm.rs`), and its memory classes, PGO weights and invariant-load metadata are not available to LIR yet. Moving traces onto LIR is the next stage.
 - **Object allocation and sinking.**
   - **`NewObject` from SSA operands.** Small literals (`NewObjectWithProperties`, `NewObjectEmpty`, `NewObjectShape`, `NewInterfaceOrTypeObject` without a contract) and `new C()` allocate through `WfInst::NewObject`, using the layout the VM described when the IR was built.
   - **Constructors are inlined.** Stores into a fresh object of the same build are not effects for the replay rule (an op replay simply allocates again). This lets constructors run inside natively recursive functions too. A constructor frame is never rebuilt, because the interpreter cannot re-enter it through its `new C()` op, so inlining declines when that would be needed. If the constructor cannot be inlined, the root runs the whole op through the generic call path.

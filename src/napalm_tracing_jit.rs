@@ -55,7 +55,7 @@ use parking_lot::Mutex;
 
 mod inlining;
 #[cfg(feature = "llvm-jit")]
-mod llvm;
+pub(crate) mod llvm;
 #[cfg(test)]
 #[path = "tests/heap_proof_tests.rs"]
 mod heap_proof_tests;
@@ -14238,6 +14238,46 @@ impl TracingJit {
                 self.record_llvm_failure(id, error);
             }
         }
+    }
+
+    /// Hand this JIT's LLVM workers to its replacement (`adopt_llvm_service`).
+    /// Their engines own every function LLVM compiled, whole-function code
+    /// included, which outlives the trace state being discarded.
+    #[cfg(feature = "llvm-jit")]
+    pub(crate) fn take_llvm_service(&mut self) -> Option<(llvm::LlvmService, u64)> {
+        self.llvm_service.take().map(|service| (service, self.llvm_next_ticket))
+    }
+
+    /// Keep the previous JIT's LLVM workers alive (see `take_llvm_service`).
+    /// Ticket numbering continues from the previous JIT, so results still in
+    /// flight for its traces never match a ticket this JIT issues and are
+    /// ignored even when a new trace reuses the same TraceId.
+    #[cfg(feature = "llvm-jit")]
+    pub(crate) fn adopt_llvm_service(&mut self, service: Option<(llvm::LlvmService, u64)>) {
+        if let Some((service, next_ticket)) = service
+            && self.llvm_service.is_none()
+        {
+            self.llvm_service = Some(service);
+            self.llvm_next_ticket = self.llvm_next_ticket.max(next_ticket);
+        }
+    }
+
+    /// Compile a LIR unit (whole-function code) on this JIT's LLVM workers,
+    /// so every tier shares one LLVM setup. The result arrives on
+    /// `job.reply`. Fails when the LLVM tier is disabled or unavailable.
+    #[cfg(feature = "llvm-jit")]
+    pub(crate) fn submit_lir_unit(&mut self, job: llvm::LirUnitJob) -> Result<(), String> {
+        if self.options.llvm_hot_threshold == 0 {
+            return Err("the LLVM tier is disabled".to_owned());
+        }
+        if self.llvm_unavailable {
+            return Err(self.stats.last_llvm_error.clone().unwrap_or_else(|| "LLVM is unavailable".to_owned()));
+        }
+        if self.llvm_service.is_none() {
+            let service = llvm::LlvmService::spawn().inspect_err(|_| self.llvm_unavailable = true)?;
+            self.llvm_service = Some(service);
+        }
+        self.llvm_service.as_mut().unwrap().submit_unit(job)
     }
 
     fn record_llvm_failure(&mut self, id: TraceId, error: String) {

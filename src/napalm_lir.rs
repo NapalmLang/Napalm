@@ -15,8 +15,10 @@
 //! `use_var`). Its builder mirrors Cranelift's `FunctionBuilder` API (same
 //! method names and argument order), so a Cranelift lowering ports to LIR by
 //! switching imports. Language-level optimizations stay in the front-end
-//! IRs; generic optimizations are the backends' job (Cranelift's egraph,
-//! LLVM's pipeline), so LIR itself has no optimizer.
+//! IRs; machine-level ones that every backend benefits from (constant and
+//! range propagation, memory forwarding, dead stores, loop code motion...)
+//! run on LIR itself (`optimizing`, with the analyses in `optimizer`) before
+//! Cranelift's egraph or LLVM's pipeline see it.
 //!
 //! Semantics follow Cranelift's: integer comparisons produce an `I8` 0/1,
 //! `brif`/`select` test an integer for non-zero, `F64` comparisons are IEEE

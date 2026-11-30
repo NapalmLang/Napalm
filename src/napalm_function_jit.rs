@@ -291,9 +291,14 @@ fn wf_lir_unit(ir: &wf_ir::WfFunction, fast_alloc: Option<GcFastAllocationInfo>,
 /// Run the LIR pipeline; a function the pipeline left invalid (a pass bug)
 /// is used unoptimized instead, and reported under `NAPALM_JIT_EVENTS`.
 fn optimized_lir(function: lir::Function) -> lir::Function {
+    let dump = std::env::var_os("NAPALM_LIR_DUMP").is_some();
+    if dump { eprintln!("[napalm-lir] before optimization:\n{function}"); }
     let mut optimized = function.clone();
     match lir::optimizing::optimize(&mut optimized) {
-        Ok(()) => optimized,
+        Ok(()) => {
+            if dump { eprintln!("[napalm-lir] after optimization:\n{optimized}"); }
+            optimized
+        }
         Err(error) => {
             // Validation runs (`NAPALM_LIR_VERIFY=1`) must not hide pass bugs.
             assert!(std::env::var_os("NAPALM_LIR_VERIFY").is_none(), "LIR optimization failed: {error}");

@@ -353,18 +353,30 @@ of helper calls, `NAPALM_WFJIT_OPT=0` skips the IR optimizer and
 - **LIR and the two native tiers** (`src/napalm_lir.rs`). LIR is the low-level SSA IR shared by the JIT tiers, at Cranelift's level:
   - **Contents.** Blocks with typed parameters, about 40 instructions, Cranelift-style variables, stack slots, and external functions given by name, signature and address.
   - **Builder.** It mirrors Cranelift's `FunctionBuilder` API, so lowerings read the same against either.
-  - **Optimization** (`napalm_lir_optimizer.rs` holds the analyses and the pass manager, `napalm_lir_optimizing.rs` the passes). Only what is decidable from loads, stores, calls, alias regions and cold blocks runs at this level, for every tier at once. Language-level optimization stays in the front-end IRs; loop vectorization and versioning stay in LLVM.
-    - **Runs once:** `StackScalarReplacement` turns non-escaping stack slots into variables, then `SsaConstruction` turns variables into block parameters (Cytron).
-    - **Repeated until stable:**
+  - **Optimization** (`napalm_lir_optimizer.rs` holds the pass manager and the analyses: CFG, dominators and post-dominators with control dependences, natural loops and preheaders, memory locations and aliasing, known bits, demanded bits, sparse value ranges; `napalm_lir_optimizing.rs` holds the passes). Only what is decidable from loads, stores, calls, alias regions and cold blocks runs at this level, for every tier at once. Language-level optimization stays in the front-end IRs; vectorization stays in LLVM. Passes that overlap are kept on purpose: each catches cases the others miss.
+    - **Setup (once):** `StackScalarReplacement` turns non-escaping stack slots into variables, `SsaConstruction` turns variables into block parameters (Cytron), `AddressCanonicalization` folds constant address arithmetic into access offsets.
+    - **Scalar phase (up to 4 rounds, until stable):**
+      - `Sccp`: sparse conditional constant propagation (constants through block parameters, never-taken edges dropped).
       - `InstCombine`: folding, identities, immediate forms, and `unbox(box(x))` and boolean re-test round trips.
-      - `GlobalValueNumbering`.
-      - `MemoryForwarding`: store-to-load and load-to-load forwarding plus dead and redundant store elimination through alias regions. This covers the VM register bank, where each GPR has its own region.
-      - `GuardFolding`: branches decided by dominating conditions, with unsigned/signed ranges, which covers repeated bounds checks.
-      - `SimplifyCfg`, `DeadCode`.
+      - `SelectSimplification`: zero tests and negations folded into `select`/`brif` conditions, nested selects, boolean selects.
+      - `Reassociation`: associative chains regrouped, constants folded, loop-invariant operands first.
+      - `KnownBitsSimplification`, `DemandedBitsSimplification`: masks, extensions and comparisons decided by the bits a value can hold or its users observe.
+      - `AddressCanonicalization`, `GlobalValueNumbering`.
+      - `PartialRedundancyElimination`: an expression some predecessors of a join already computed becomes a block parameter.
+      - `MemoryForwarding` (dominator paths, dead stores inside a block) and `GlobalMemoryForwarding` (across joins with block parameters, and loops for locations the loop never writes). Both use alias regions; the VM register bank has one region per GPR.
+      - `GlobalDeadStoreElimination`: stores overwritten on every path before any possible read.
+      - `GuardFolding` (truth of dominating conditions) and `SparseValueRangePropagation` (integer ranges from definitions and every dominating or edge condition, widened at loop parameters): repeated guards, implied conditions, bounds checks.
+      - `SimplifyCfg`, `DeadCode`, `AggressiveDeadCode` (Cytron's ADCE: branches nothing depends on, dead parameter cycles).
+    - **Loop phase (once):** `LoopInvariantCodeMotion` (to preheaders, innermost first; trusted loads only when the loop never writes them), `InductionVariableSimplification` (duplicate induction variables merged; narrow ones whose increments provably never wrap widened to I64), `LoopStrengthReduction` (`iv * c` and `base + iv << k` become induction variables). If it changed anything, the scalar phase runs 2 more rounds.
     - **Finally:** `ColdPropagation` and compaction.
-    - **Validation.** `NAPALM_LIR_OPT=0` skips the pipeline. `NAPALM_LIR_VERIFY=1` checks structure and SSA dominance after every pass, as debug builds do, and aborts on a failure instead of falling back to the unoptimized LIR. `NAPALM_JIT_PASS_EVENTS=1` times each pass.
-    - **Measured.** On Cranelift code the passes give walk -34% and tree -10%, because Cranelift forwards and eliminates stores less aggressively; on LLVM code walk -8%. LSP steady state is unchanged and its cold start about +4%. Every pass is linear apart from the pass manager's bounded rounds; a quadratic dead-code pass first cost 626 ms on one parser function.
-  - **Cranelift backend** (`napalm_lir/cranelift.rs`). It replays LIR 1:1 in creation order, giving the same code a direct lowering built.
+    - **Validation.** `NAPALM_LIR_OPT=0` skips the pipeline. `NAPALM_LIR_VERIFY=1` checks structure and SSA dominance after every pass, as debug builds do, and aborts on a failure instead of falling back to the unoptimized LIR. `NAPALM_JIT_PASS_EVENTS=1` times each pass. `NAPALM_LIR_DUMP=1` prints every function before and after optimization.
+    - **Measured** (2026-11-30, all passes against `NAPALM_LIR_OPT=0`, interleaved medians):
+      - Steady state, default tiers: walk -11.5%, everything else within ±2% (tree, lit, fib, collatz, maps, lists, methods, strings, LSP parser, reactive bench). LLVM already does most of this work for the bodies that tier up.
+      - Steady state, Cranelift only (`NAPALM_NO_LLVM=1`, which is where helper-heavy bodies stay): walk -35%, lit -6%, fib -4%, tree -3%.
+      - Cold start: `parser_selfhost` 267 → 338 ms. The passes cost ~350 ms of background CPU there, which delays tier-up in short programs; other scripts are unchanged.
+      - What fires on real code (LSP parser, reactive, WF benchmarks): DCE, GVN, SimplifyCfg, guard folding and both memory forwardings on most functions; SCCP, SVRP, select simplification and address canonicalization on many; PRE, ADCE and LICM on a few. Global DSE, demanded bits, induction variables and LSR find nothing in WF code today (its loop counters are F64, and helper calls keep stores live). They target the integer loops traces will bring.
+    - **Cost discipline.** Every pass must stay linear in practice: a quadratic dead-code pass once cost 626 ms on one parser function; SCCP's edge propagation and SVRP's per-predecessor lookups were each quadratic on blocks with hundreds of predecessors (the shared deoptimization exit) until edge arguments got their own users and predecessor positions were precomputed.
+  - **Cranelift backend** (`napalm_lir/cranelift.rs`). It replays LIR 1:1 in reverse postorder, giving the same code a direct lowering built.
   - **LLVM backend** (`napalm_lir/llvm.rs`). It emits textual IR:
     - Block params become phis, with split edges where a `brif` targets one block twice.
     - Variables and stack slots become prologue `alloca`s for mem2reg.

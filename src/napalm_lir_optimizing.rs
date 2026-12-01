@@ -66,7 +66,8 @@ pub fn optimize(f: &mut Function) -> Result<(), String> {
         &PartialRedundancyElimination, &MemoryForwarding, &GlobalMemoryForwarding, &GlobalDeadStoreElimination,
         &GuardFolding, &SparseValueRangePropagation, &SimplifyCfg, &DeadCode, &AggressiveDeadCode,
     ];
-    let loops: [&dyn LirOptimization; 3] = [&LoopInvariantCodeMotion, &InductionVariableSimplification, &LoopStrengthReduction];
+    let loops: [&dyn LirOptimization; 4] =
+        [&LoopInvariantCodeMotion, &LoopScalarPromotion, &InductionVariableSimplification, &LoopStrengthReduction];
     let setup: [&dyn LirOptimization; 3] = [&StackScalarReplacement, &SsaConstruction, &AddressCanonicalization];
     let finish: [&dyn LirOptimization; 2] = [&ColdPropagation, &Compact];
     Optimize {
@@ -80,6 +81,30 @@ pub fn optimize(f: &mut Function) -> Result<(), String> {
         verify_each: cfg!(debug_assertions),
     }
     .run(f)
+}
+
+/// `function` through the pipeline. One the pipeline left invalid (a pass
+/// bug) is used unoptimized instead, reported under `NAPALM_JIT_EVENTS`;
+/// validation runs (`NAPALM_LIR_VERIFY=1`) and debug builds stop instead.
+/// `NAPALM_LIR_DUMP=1` prints it before and after.
+pub fn optimized(function: Function) -> Function {
+    let dump = std::env::var_os("NAPALM_LIR_DUMP").is_some();
+    if dump { eprintln!("[napalm-lir] before optimization:\n{function}"); }
+    let mut optimized = function.clone();
+    match optimize(&mut optimized) {
+        Ok(()) => {
+            if dump { eprintln!("[napalm-lir] after optimization:\n{optimized}"); }
+            optimized
+        }
+        Err(error) => {
+            assert!(std::env::var_os("NAPALM_LIR_VERIFY").is_none(), "LIR optimization failed: {error}");
+            if std::env::var_os("NAPALM_JIT_EVENTS").is_some() {
+                eprintln!("[napalm-lir] optimization of {} failed, using it unoptimized: {error}", function.name);
+            }
+            debug_assert!(false, "LIR optimization failed: {error}");
+            function
+        }
+    }
 }
 
 fn enabled() -> bool {
@@ -178,10 +203,24 @@ fn eval_inst(f: &Function, data: &InstData, ty: Type, get: &dyn Fn(Value) -> Opt
                 FloatBinOp::Fsub => a - b,
                 FloatBinOp::Fmul => a * b,
                 FloatBinOp::Fdiv => a / b,
+                FloatBinOp::Fcopysign => a.copysign(b),
                 FloatBinOp::Fmin | FloatBinOp::Fmax => return None,
             };
             if value.is_nan() { return None; }
             Const::F64(value.to_bits())
+        }
+        InstData::IntDiv { op, lhs, rhs } => {
+            let (a, b) = (int(*lhs)?, int(*rhs)?);
+            let (ua, ub) = (a as u64 & mask(ty), b as u64 & mask(ty));
+            if ub == 0 { return None; }
+            let value = match op {
+                DivOp::Sdiv | DivOp::Srem if a == signed_min(ty) && b == -1 => return None,
+                DivOp::Sdiv => a / b,
+                DivOp::Srem => a % b,
+                DivOp::Udiv => (ua / ub) as i64,
+                DivOp::Urem => (ua % ub) as i64,
+            };
+            Const::Int(ty, normalize(ty, value))
         }
         InstData::FloatUn { op, arg } => {
             let a = float(*arg)?;
@@ -230,7 +269,7 @@ fn apply(f: &mut Function, rewrites: Vec<(Inst, InstData)>, aliases: &[Option<Va
     let mut changed = false;
     for (inst, data) in rewrites {
         if f.insts[inst.index()].data != data {
-            f.insts[inst.index()].data = data;
+            rewrite_inst(f, inst, data);
             changed = true;
         }
     }
@@ -667,7 +706,7 @@ impl SccpState<'_> {
             },
             InstData::Iconst { .. } | InstData::F64const { .. } | InstData::IntBin { .. } | InstData::IntBinImm { .. }
             | InstData::Ineg { .. } | InstData::Icmp { .. } | InstData::IcmpImm { .. } | InstData::Fcmp { .. }
-            | InstData::FloatBin { .. } | InstData::FloatUn { .. } | InstData::Conv { .. } => {
+            | InstData::FloatBin { .. } | InstData::FloatUn { .. } | InstData::Conv { .. } | InstData::IntDiv { .. } => {
                 let args = data.args();
                 if args.iter().any(|&arg| state(arg) == Lattice::Varying) { return Lattice::Varying; }
                 if args.iter().any(|&arg| state(arg) == Lattice::Undefined) { return Lattice::Undefined; }
@@ -805,7 +844,21 @@ impl LirOptimization for InstCombine {
             let Some(&result) = node.results.first() else { continue };
             let result_ty = f.value_type(result);
             let mut data = node.data.clone();
-            data.for_each_value_mut(|value| *value = aliases[value.index()].unwrap_or(*value));
+            data.for_each_value_mut(|value| *value = aliases.get(value.index()).copied().flatten().unwrap_or(*value));
+            // x / 2^k is exactly x * 2^-k (same rounding, signs and specials):
+            // a multiplication instead of a division.
+            if let InstData::FloatBin { op: FloatBinOp::Fdiv, lhs, rhs } = data
+                && let Some(Const::F64(bits)) = constant(f, &defs, rhs)
+                && let Some(reciprocal) = exact_power_of_two_reciprocal(f64::from_bits(bits))
+            {
+                let block = f.insts[inst.index()].block;
+                let position = f.blocks[block.index()].insts.iter().position(|&i| i == inst).expect("placed instruction");
+                let (constant_inst, results) = new_inst(f, block, InstData::F64const { bits: reciprocal.to_bits() }, &[types::F64]);
+                insert_inst(f, block, position, constant_inst);
+                f.insts[inst.index()].data = InstData::FloatBin { op: FloatBinOp::Fmul, lhs, rhs: results[0] };
+                changed = true;
+                continue;
+            }
             let folded = match data {
                 InstData::Iconst { .. } | InstData::F64const { .. } => None,
                 _ => eval_inst(f, &data, result_ty, &|value| constant(f, &defs, value)),
@@ -816,7 +869,7 @@ impl LirOptimization for InstCombine {
             };
             match replacement {
                 Some(Ok(new_data)) if new_data != f.insts[inst.index()].data => {
-                    f.insts[inst.index()].data = new_data;
+                    rewrite_inst(f, inst, new_data);
                     changed = true;
                 }
                 Some(Err(value)) if value != result => {
@@ -895,6 +948,21 @@ fn combine(f: &Function, defs: &[Option<Inst>], data: &InstData, result_ty: Type
     }
 }
 
+/// The reciprocal of an exact binary power of two, when IEEE division by it
+/// equals multiplication by the reciprocal: a finite, normal divisor whose
+/// reciprocal neither overflows nor underflows (division by zero, infinity
+/// and NaN are excluded).
+fn exact_power_of_two_reciprocal(divisor: f64) -> Option<f64> {
+    const FRACTION_MASK: u64 = (1u64 << 52) - 1;
+    let abs_bits = divisor.to_bits() & !(1u64 << 63);
+    let exponent = (abs_bits >> 52) & 0x7ff;
+    if exponent == 0 || exponent == 0x7ff || (abs_bits & FRACTION_MASK) != 0 {
+        return None;
+    }
+    let reciprocal = divisor.recip();
+    (reciprocal.is_finite() && reciprocal != 0.0 && reciprocal.is_normal()).then_some(reciprocal)
+}
+
 /// `select(fcmp_uno(x, x), NaN, bitcast_i64(x))` reinterpreted as F64 is `x`.
 fn unbox_round_trip(f: &Function, defs: &[Option<Inst>], condition: Value, if_true: Value, if_false: Value) -> Option<Value> {
     let Some(InstData::Fcmp { cc: FloatCC::Unordered, lhs, rhs }) = def_data(f, defs, condition) else { return None };
@@ -935,6 +1003,7 @@ impl LirOptimization for SelectSimplification {
         let defs = defs(f, cfg);
         let mut rewrites: Vec<(Inst, InstData)> = Vec::new();
         let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut swapped: Vec<Inst> = Vec::new();
         for &block in &cfg.rpo {
             for &inst in &f.blocks[block.index()].insts {
                 let node = &f.insts[inst.index()];
@@ -968,14 +1037,22 @@ impl LirOptimization for SelectSimplification {
                         if let Some((test, inverted)) = zero_test(f, &defs, *condition) {
                             let (a, b) = if inverted { (otherwise, then) } else { (then, otherwise) };
                             rewrites.push((inst, InstData::Brif { condition: test, then: a.clone(), otherwise: b.clone() }));
+                            if inverted { swapped.push(inst); }
                         } else if let Some(&InstData::IntBinImm { op: IntBinOp::Bxor, lhs, imm: 1 }) = def_data(f, &defs, *condition)
                             && is_boolean(f, &defs, lhs)
                         {
                             rewrites.push((inst, InstData::Brif { condition: lhs, then: otherwise.clone(), otherwise: then.clone() }));
+                            swapped.push(inst);
                         }
                     }
                     _ => {}
                 }
+            }
+        }
+        // Measured counts follow their edges.
+        for inst in swapped {
+            if let Some((then_count, else_count)) = f.branch_weights.get(&inst).copied() {
+                f.branch_weights.insert(inst, (else_count, then_count));
             }
         }
         apply(f, rewrites, &aliases)
@@ -1072,7 +1149,7 @@ impl LirOptimization for Reassociation {
                     _ => None,
                 };
                 if folded.is_some() && folded == absorbing {
-                    f.insts[root.index()].data = InstData::Iconst { ty, imm: folded.unwrap() };
+                    rewrite_inst(f, root, InstData::Iconst { ty, imm: folded.unwrap() });
                     changed = true;
                     continue;
                 }
@@ -1114,7 +1191,7 @@ impl LirOptimization for Reassociation {
                 // Rebuild before the root.
                 changed = true;
                 if leaves.is_empty() {
-                    f.insts[root.index()].data = InstData::Iconst { ty, imm: folded.unwrap_or(identity) };
+                    rewrite_inst(f, root, InstData::Iconst { ty, imm: folded.unwrap_or(identity) });
                     continue;
                 }
                 if leaves.len() == 1 && folded.is_none() {
@@ -1126,7 +1203,7 @@ impl LirOptimization for Reassociation {
                 for (index, &leaf) in leaves.iter().enumerate().skip(1) {
                     let data = InstData::IntBin { op, lhs: acc, rhs: leaf };
                     if index == leaves.len() - 1 && folded.is_none() {
-                        f.insts[root.index()].data = data;
+                        rewrite_inst(f, root, data);
                     } else {
                         let (inst, results) = new_inst(f, block, data, &[ty]);
                         insert_inst(f, block, position, inst);
@@ -1135,7 +1212,7 @@ impl LirOptimization for Reassociation {
                     }
                 }
                 if let Some(imm) = folded {
-                    f.insts[root.index()].data = InstData::IntBinImm { op, lhs: acc, imm };
+                    rewrite_inst(f, root, InstData::IntBinImm { op, lhs: acc, imm });
                 }
             }
         }
@@ -1394,7 +1471,7 @@ fn gvn_key(f: &Function, data: &InstData) -> Option<InstData> {
         InstData::Iconst { .. } | InstData::F64const { .. } | InstData::IntBin { .. } | InstData::IntBinImm { .. }
         | InstData::Ineg { .. } | InstData::Icmp { .. } | InstData::IcmpImm { .. } | InstData::FloatBin { .. }
         | InstData::FloatUn { .. } | InstData::Fcmp { .. } | InstData::Select { .. } | InstData::Conv { .. }
-        | InstData::StackAddr { .. } => data.clone(),
+        | InstData::StackAddr { .. } | InstData::IntDiv { .. } => data.clone(),
         InstData::Call { func, .. } if f.ext_funcs[func.index()].pure => data.clone(),
         _ => return None,
     };
@@ -1582,6 +1659,8 @@ struct Avail {
     ty: Type,
     region: Option<u32>,
     held: Held,
+    /// From an invariant load: no store or call changes it.
+    invariant: bool,
 }
 
 impl Avail {
@@ -1619,17 +1698,19 @@ fn meet_memory(out: &[Option<Vec<Avail>>], preds: &[Block], block: Block, mut ph
     'places: for avail in first {
         let mut incoming = vec![(preds[0], avail.held)];
         let mut region = avail.region;
+        let mut invariant = avail.invariant;
         for &pred in &preds[1..] {
             let Some(other) = out[pred.index()].as_ref().and_then(|s| s.iter().find(|o| o.same_place(avail))) else { continue 'places };
             if other.region != region { region = None; }
+            if !other.invariant { invariant = false; }
             incoming.push((pred, other.held));
         }
         if incoming.iter().all(|(_, held)| *held == avail.held) {
-            met.push(Avail { region, ..avail.clone() });
+            met.push(Avail { region, invariant, ..avail.clone() });
         } else if let Some(phis) = phis.as_deref_mut() && created < 16 {
             phis.push(PendingPhi { block, ty: avail.ty, incoming, param: None });
             created += 1;
-            met.push(Avail { region, held: Held::Phi(phis.len() - 1), ..avail.clone() });
+            met.push(Avail { region, invariant, held: Held::Phi(phis.len() - 1), ..avail.clone() });
         }
     }
     met
@@ -1638,7 +1719,7 @@ fn meet_memory(out: &[Option<Vec<Avail>>], preds: &[Block], block: Block, mut ph
 impl LirOptimization for GlobalMemoryForwarding {
     fn run(&self, f: &mut Function, analyses: &mut Analyses) -> bool {
         let cfg = analyses.cfg(f);
-        let slots = stack_slot_bases(f, cfg);
+        let slots = MemoryModel::new(f, cfg);
         let loop_memory: HashMap<Block, LoopMemory> = natural_loops(cfg).iter()
             .map(|lp| (lp.header, LoopMemory::new(f, lp)))
             .collect();
@@ -1659,7 +1740,7 @@ impl LirOptimization for GlobalMemoryForwarding {
                     Some(memory) if preds.iter().all(|&p| !cfg.retreating(p, block) || cfg.dominates(block, p)) => {
                         let forward: Vec<Block> = preds.iter().copied().filter(|&p| !cfg.retreating(p, block)).collect();
                         let mut state = meet_memory(&out, &forward, block, None);
-                        state.retain(|avail| memory.preserves(&slots, avail.location()));
+                        state.retain(|avail| avail.invariant || memory.preserves(&slots, avail.location()));
                         state
                     }
                     _ => Vec::new(),
@@ -1673,7 +1754,7 @@ impl LirOptimization for GlobalMemoryForwarding {
                     InstData::Load { ty, flags, addr, offset } => {
                         let result = f.insts[inst.index()].results[0];
                         let base = resolve(&aliases, addr);
-                        let probe = Avail { base, offset, ty, region: flags.alias_region, held: Held::Known(result) };
+                        let probe = Avail { base, offset, ty, region: flags.alias_region, held: Held::Known(result), invariant: flags.invariant };
                         match state.iter().find(|avail| avail.same_place(&probe)).map(|avail| avail.held) {
                             Some(Held::Known(value)) => aliases[result.index()] = Some(value),
                             Some(Held::Phi(index)) => aliases[result.index()] = Some(materialize(f, &mut phis, index)),
@@ -1684,15 +1765,15 @@ impl LirOptimization for GlobalMemoryForwarding {
                         let base = resolve(&aliases, addr);
                         let value = resolve(&aliases, value);
                         let ty = f.value_type(value);
-                        let written = Avail { base, offset, ty, region: flags.alias_region, held: Held::Known(value) };
+                        let written = Avail { base, offset, ty, region: flags.alias_region, held: Held::Known(value), invariant: false };
                         if flags.trusted && state.iter().any(|avail| avail.same_place(&written) && avail.held == written.held) {
                             dead.push(inst);
                             continue;
                         }
-                        state.retain(|avail| !may_alias(&slots, written.location(), avail.location()));
+                        state.retain(|avail| avail.invariant || !slots.may_alias(written.location(), avail.location()));
                         state.push(written);
                     }
-                    InstData::Call { func, .. } if !f.ext_funcs[func.index()].pure => state.clear(),
+                    ref other if clobbers_memory(f, other) => state.retain(|avail| avail.invariant || f.call_leaves_region(inst, avail.region)),
                     _ => {}
                 }
             }
@@ -1732,7 +1813,7 @@ fn covers(set: &[Location], location: Location) -> bool {
 impl GlobalDeadStoreElimination {
     /// The set at `block`'s start from the set at its end; dead stores are
     /// pushed into `dead` when given.
-    fn transfer(f: &Function, slots: &HashMap<Value, StackSlot>, block: Block, mut set: Vec<Location>,
+    fn transfer(f: &Function, slots: &MemoryModel, block: Block, mut set: Vec<Location>,
                 mut dead: Option<&mut Vec<Inst>>) -> Vec<Location> {
         for &inst in f.blocks[block.index()].insts.iter().rev() {
             let data = &f.insts[inst.index()].data;
@@ -1747,9 +1828,9 @@ impl GlobalDeadStoreElimination {
                 }
                 InstData::Load { .. } => {
                     let location = access_location(f, data).unwrap();
-                    set.retain(|&e| !may_alias(slots, e, location));
+                    set.retain(|&e| !slots.may_alias(e, location));
                 }
-                InstData::Call { func, .. } if !f.ext_funcs[func.index()].pure => set.clear(),
+                other if clobbers_memory(f, other) => set.retain(|location| f.call_leaves_region(inst, location.3)),
                 InstData::Return { .. } => set.clear(),
                 _ => {}
             }
@@ -1788,7 +1869,7 @@ impl LirOptimization for GlobalDeadStoreElimination {
         if !f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(f.insts[i.index()].data, InstData::Store { .. })) {
             return false;
         }
-        let slots = stack_slot_bases(f, cfg);
+        let slots = MemoryModel::new(f, cfg);
         let order: Vec<Block> = cfg.rpo.iter().rev().copied().collect();
         let mut starts: Vec<Option<Vec<Location>>> = vec![None; f.blocks.len()];
         let mut stable = false;
@@ -2156,13 +2237,16 @@ impl LirOptimization for AggressiveDeadCode {
 /// that uses them.
 struct LoopInvariantCodeMotion;
 
-fn hoistable(f: &Function, cfg: &Cfg, slots: &HashMap<Value, StackSlot>, lp: &Loop, memory: &LoopMemory, block: Block, data: &InstData) -> bool {
+fn hoistable(f: &Function, cfg: &Cfg, slots: &MemoryModel, lp: &Loop, memory: &LoopMemory, block: Block, data: &InstData) -> bool {
     match data {
         InstData::Iconst { .. } | InstData::F64const { .. } | InstData::IntBin { .. } | InstData::IntBinImm { .. }
         | InstData::Ineg { .. } | InstData::Icmp { .. } | InstData::IcmpImm { .. } | InstData::FloatBin { .. }
-        | InstData::FloatUn { .. } | InstData::Fcmp { .. } | InstData::Select { .. } | InstData::Conv { .. }
+        | InstData::FloatUn { .. } | InstData::Fcmp { .. } | InstData::Select { .. }
         | InstData::StackAddr { .. } => true,
-        InstData::Load { flags, .. } => flags.trusted && memory.preserves(slots, access_location(f, data).unwrap()),
+        // Range-checked conversions are undefined before their check.
+        InstData::Conv { op, .. } => !op.may_be_undefined(),
+        // Invariant memory is never written while the function runs.
+        InstData::Load { flags, .. } => flags.trusted && (flags.invariant || memory.preserves(slots, access_location(f, data).unwrap())),
         InstData::Call { func, .. } => f.ext_funcs[func.index()].pure && lp.latches.iter().all(|&latch| cfg.dominates(block, latch)),
         _ => false,
     }
@@ -2171,7 +2255,7 @@ fn hoistable(f: &Function, cfg: &Cfg, slots: &HashMap<Value, StackSlot>, lp: &Lo
 /// The instructions of `lp` to hoist, in definition order: invariant ones,
 /// constants only when a hoisted instruction uses them. Empty when nothing
 /// but constants would move.
-fn loop_invariants(f: &Function, cfg: &Cfg, slots: &HashMap<Value, StackSlot>, lp: &Loop,
+fn loop_invariants(f: &Function, cfg: &Cfg, slots: &MemoryModel, lp: &Loop,
                    value_block: &dyn Fn(Value) -> Option<Block>) -> Vec<Inst> {
     let memory = LoopMemory::new(f, lp);
     let mut invariant: HashSet<Value> = HashSet::new();
@@ -2210,7 +2294,7 @@ impl LirOptimization for LoopInvariantCodeMotion {
         loop {
             let cfg = analyses.cfg(f);
             let blocks = def_blocks(f, cfg);
-            let slots = stack_slot_bases(f, cfg);
+            let slots = MemoryModel::new(f, cfg);
             let mut created = false;
             for lp in natural_loops(cfg) {
                 if loop_invariants(f, cfg, &slots, &lp, &|v| blocks[v.index()]).is_empty() { continue; }
@@ -2226,7 +2310,7 @@ impl LirOptimization for LoopInvariantCodeMotion {
         let cfg = analyses.cfg(f);
         let defs = defs(f, cfg);
         let blocks = def_blocks(f, cfg);
-        let slots = stack_slot_bases(f, cfg);
+        let slots = MemoryModel::new(f, cfg);
         for lp in natural_loops(cfg) {
             let Some((pre, _)) = preheader(f, cfg, &lp, false) else { continue };
             // Placement changes as inner loops hoist: read it from `f`.
@@ -2248,6 +2332,139 @@ impl LirOptimization for LoopInvariantCodeMotion {
                 insert_inst(f, pre, position, inst);
             }
             changed = true;
+        }
+        changed
+    }
+
+    fn invalidates_cfg(&self) -> bool { true }
+}
+
+// ============================================================================
+// LoopScalarPromotion
+// ============================================================================
+
+/// Memory a loop writes through a loop-invariant `writable` address (a fixed
+/// VM slot) lives in a variable while the loop runs: one load in the
+/// preheader, a store on every edge leaving the loop, SSA in between, and no
+/// load or store per iteration. Every access in the loop that may overlap the
+/// location must be that exact access, and every call in the loop must leave
+/// its region untouched. An exit taken before the loop wrote the location
+/// stores back the value it already holds, which `writable` memory allows
+/// (nothing observes it but the function's calls). LLVM cannot do this: it
+/// cannot prove that no other thread sees the memory.
+struct LoopScalarPromotion;
+
+/// A promotable location: (address, offset, type, flags of its accesses).
+type Promotion = (Value, i32, Type, MemFlagsData);
+
+/// The locations of `lp` to promote.
+fn promotions(f: &Function, memory: &MemoryModel, lp: &Loop, blocks: &[Option<Block>]) -> Vec<Promotion> {
+    let mut accesses: Vec<(Location, Type, MemFlagsData, bool)> = Vec::new();
+    let mut calls: Vec<Inst> = Vec::new();
+    for &block in &lp.blocks {
+        for &inst in &f.blocks[block.index()].insts {
+            let data = &f.insts[inst.index()].data;
+            match data {
+                InstData::Load { ty, flags, .. } => accesses.push((access_location(f, data).unwrap(), *ty, *flags, false)),
+                InstData::Store { flags, value, .. } => {
+                    accesses.push((access_location(f, data).unwrap(), f.value_type(*value), *flags, true));
+                }
+                _ if clobbers_memory(f, data) => calls.push(inst),
+                _ => {}
+            }
+        }
+    }
+    let mut found: Vec<Promotion> = Vec::new();
+    for &(location, ty, flags, store) in &accesses {
+        let (addr, offset, _, region) = location;
+        if !store || !flags.writable || !flags.trusted || region.is_none() { continue; }
+        if found.iter().any(|&(a, o, t, _)| (a, o, t) == (addr, offset, ty)) { continue; }
+        if blocks[addr.index()].is_some_and(|block| lp.contains(block)) { continue; }
+        let exact = |&(other, other_ty, other_flags, _): &(Location, Type, MemFlagsData, bool)| {
+            !memory.may_alias(other, location)
+                || (other.0 == addr && other.1 == offset && other_ty == ty && other_flags.writable && !other_flags.invariant)
+        };
+        if !accesses.iter().all(exact) { continue; }
+        if !calls.iter().all(|&call| f.call_leaves_region(call, region)) { continue; }
+        found.push((addr, offset, ty, flags));
+    }
+    found
+}
+
+impl LirOptimization for LoopScalarPromotion {
+    fn run(&self, f: &mut Function, analyses: &mut Analyses) -> bool {
+        let mut changed = false;
+        // One loop per round: promotion adds blocks (preheaders, exit
+        // stores), and the stores it leaves in an enclosing loop may be
+        // promoted there next.
+        loop {
+            let cfg = analyses.cfg(f);
+            let blocks = def_blocks(f, cfg);
+            let memory = MemoryModel::new(f, cfg);
+            let Some((lp, found)) = natural_loops(cfg).into_iter()
+                .find_map(|lp| { let found = promotions(f, &memory, &lp, &blocks); (!found.is_empty()).then_some((lp, found)) })
+            else { break };
+            let preds = cfg.preds.clone();
+            let Some((pre, _)) = preheader(f, cfg, &lp, true) else { break };
+            changed = true;
+            // Edges leaving the loop: (source, successor slot, target).
+            let mut exits: Vec<(Block, usize, Block)> = Vec::new();
+            for &block in &lp.blocks {
+                for (slot, edge) in f.insts[terminator(f, block).index()].data.edges().iter().enumerate() {
+                    if !lp.contains(edge.block) { exits.push((block, slot, edge.block)); }
+                }
+            }
+            // Where each exit stores: the target itself when only the loop
+            // enters it, else a new block on the edge.
+            let mut landings: Vec<Block> = Vec::new();
+            for &(source, slot, target) in &exits {
+                let only_loop = preds[target.index()].iter().all(|&pred| lp.contains(pred));
+                if only_loop {
+                    if !landings.contains(&target) { landings.push(target); }
+                    continue;
+                }
+                let landing = Block(f.blocks.len() as u32);
+                f.blocks.push(BlockData { cold: f.blocks[target.index()].cold, ..BlockData::default() });
+                let last = terminator(f, source);
+                let edge = &mut f.insts[last.index()].data.edges_mut()[slot];
+                let dest = Edge { block: target, args: std::mem::take(&mut edge.args) };
+                edge.block = landing;
+                let (jump, _) = new_inst(f, landing, InstData::Jump { dest }, &[]);
+                insert_inst(f, landing, 0, jump);
+                landings.push(landing);
+            }
+            for (addr, offset, ty, flags) in found {
+                let flags = flags.with_invariant(false);
+                f.variables.push(ty);
+                let var = Variable(f.variables.len() as u32 - 1);
+                let initial = insert_before_terminator(f, pre, InstData::Load { ty, flags, addr, offset }, ty);
+                let (def, _) = new_inst(f, pre, InstData::DefVar { var, value: initial }, &[]);
+                let position = f.blocks[pre.index()].insts.len() - 1;
+                insert_inst(f, pre, position, def);
+                for &block in &lp.blocks {
+                    for index in 0..f.blocks[block.index()].insts.len() {
+                        let inst = f.blocks[block.index()].insts[index];
+                        let node = &mut f.insts[inst.index()];
+                        let same = |a: Value, o: i32| a == addr && o == offset;
+                        node.data = match node.data {
+                            InstData::Load { ty: load_ty, addr: a, offset: o, .. } if same(a, o) && load_ty == ty => InstData::UseVar { var },
+                            InstData::Store { value, addr: a, offset: o, .. } if same(a, o) => InstData::DefVar { var, value },
+                            ref other => other.clone(),
+                        };
+                    }
+                }
+                for &landing in &landings {
+                    let (read, results) = new_inst(f, landing, InstData::UseVar { var }, &[ty]);
+                    let (store, _) = new_inst(f, landing, InstData::Store { flags, value: results[0], addr, offset }, &[]);
+                    insert_inst(f, landing, 0, store);
+                    insert_inst(f, landing, 0, read);
+                }
+            }
+            analyses.invalidate();
+        }
+        if changed {
+            SsaConstruction.run(f, analyses);
+            analyses.invalidate();
         }
         changed
     }
@@ -2529,7 +2746,7 @@ struct MemEntry {
 impl LirOptimization for MemoryForwarding {
     fn run(&self, f: &mut Function, analyses: &mut Analyses) -> bool {
         let cfg = analyses.cfg(f);
-        let slots = stack_slot_bases(f, cfg);
+        let slots = MemoryModel::new(f, cfg);
         let f_ref = &*f;
         let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
         let mut dead: Vec<Inst> = Vec::new();
@@ -2558,7 +2775,7 @@ impl LirOptimization for MemoryForwarding {
                         }
                         // Anything this load may observe has been read.
                         for entry in &mut state {
-                            if may_alias(&slots, key, (entry.base, entry.offset, entry.size, entry.region)) {
+                            if slots.may_alias(key, (entry.base, entry.offset, entry.size, entry.region)) {
                                 entry.pending_store = None;
                             }
                         }
@@ -2578,11 +2795,11 @@ impl LirOptimization for MemoryForwarding {
                             // Overwritten before anything could read it.
                             dead.push(previous);
                         }
-                        state.retain(|e| !may_alias(&slots, key, (e.base, e.offset, e.size, e.region)));
+                        state.retain(|e| !slots.may_alias(key, (e.base, e.offset, e.size, e.region)));
                         state.push(MemEntry { base, offset: *offset, size: ty.bytes(), ty, region: flags.alias_region,
                             value, pending_store: flags.trusted.then_some(inst) });
                     }
-                    InstData::Call { func, .. } if !f_ref.ext_funcs[func.index()].pure => state.clear(),
+                    other if clobbers_memory(f_ref, other) => state.retain(|entry| f_ref.call_leaves_region(inst, entry.region)),
                     _ => {}
                 }
             }
@@ -2648,7 +2865,7 @@ impl LirOptimization for GuardFolding {
         }, |_, mark| facts.borrow_mut().rollback(mark));
         let changed = !decided_branches.is_empty() || !decided_values.is_empty();
         for (inst, truth) in decided_values {
-            f.insts[inst.index()].data = InstData::Iconst { ty: types::I8, imm: i64::from(truth) };
+            rewrite_inst(f, inst, InstData::Iconst { ty: types::I8, imm: i64::from(truth) });
         }
         for (inst, truth) in decided_branches {
             if let Some(data) = decided_branch(f, inst, truth) { f.insts[inst.index()].data = data; }
@@ -2933,6 +3150,39 @@ mod tests {
     }
 
     #[test]
+    fn division_by_an_exact_power_of_two_becomes_a_multiplication() {
+        for exponent in -1000..=1000 {
+            let divisor = 2.0_f64.powi(exponent);
+            for signed in [divisor, -divisor] {
+                let Some(reciprocal) = exact_power_of_two_reciprocal(signed) else {
+                    assert!(!(1.0 / signed).is_normal(), "{signed:?}");
+                    continue;
+                };
+                for numerator in [-0.0, 0.0, -3.0, 3.25, f64::MIN_POSITIVE, f64::from_bits(1), f64::MAX, f64::NEG_INFINITY, f64::INFINITY] {
+                    assert_eq!((numerator / signed).to_bits(), (numerator * reciprocal).to_bits(), "{numerator:?} / {signed:?}");
+                }
+            }
+        }
+        for not_a_power in [0.0, -0.0, 3.0, -6.0, f64::INFINITY, f64::NAN, f64::from_bits(1)] {
+            assert!(exact_power_of_two_reciprocal(not_a_power).is_none());
+        }
+        let mut func = Function::new("f", host(&[types::F64], &[types::F64]));
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let x = b.block_params(entry)[0];
+        let four = b.ins().f64const(4.0);
+        let quarter = b.ins().fdiv(x, four);
+        let three = b.ins().f64const(3.0);
+        let third = b.ins().fdiv(quarter, three);
+        b.ins().return_(&[third]);
+        run(&[&InstCombine, &AggressiveDeadCode], &mut func);
+        assert_eq!(count(&func, |d| matches!(d, InstData::FloatBin { op: FloatBinOp::Fdiv, .. })), 1, "{func}");
+        assert_eq!(count(&func, |d| matches!(d, InstData::F64const { bits } if f64::from_bits(*bits) == 0.25)), 1, "{func}");
+    }
+
+    #[test]
     fn sccp_propagates_constants_through_parameters_and_drops_dead_edges() {
         // The branch on a constant leaves only one edge into J: p is 5, q is
         // 6, the comparison on p is true and L is never reached.
@@ -3140,6 +3390,75 @@ mod tests {
         func
     }
 
+    /// `entry(n, p) → header(i)`: reads the writable slot at `p`; when
+    /// `i == 7` leaves to a cold side exit; otherwise adds `i`, stores it back
+    /// (after `between`, which may emit a call) and loops while `i + 1 < n`.
+    fn slot_loop(writable: bool, between: impl FnOnce(&mut FunctionBuilder)) -> Function {
+        let mut func = Function::new("f", host(&[types::I64, types::I64], &[types::I64]));
+        let region = func.declare_alias_region(None);
+        let flags = MemFlagsData::trusted().with_alias_region(Some(region)).with_writable(writable);
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        let (header, side, body, exit) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
+        b.set_cold_block(side);
+        let i = b.append_block_param(header, types::I64);
+        b.switch_to_block(entry);
+        let args = b.block_params(entry).to_vec();
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins().jump(header, &[BlockArg::Value(zero)]);
+        b.switch_to_block(header);
+        let current = b.ins().load(types::I64, flags, args[1], 0);
+        let seven = b.ins().icmp_imm(IntCC::Equal, i, 7);
+        b.ins().brif(seven, side, &[], body, &[]);
+        b.switch_to_block(side);
+        b.ins().return_(&[current]);
+        b.switch_to_block(body);
+        let sum = b.ins().iadd(current, i);
+        between(&mut b);
+        b.ins().store(flags, sum, args[1], 0);
+        let next = b.ins().iadd_imm(i, 1);
+        let more = b.ins().icmp(IntCC::SignedLessThan, next, args[0]);
+        b.ins().brif(more, header, &[BlockArg::Value(next)], exit, &[]);
+        b.switch_to_block(exit);
+        b.ins().return_(&[sum]);
+        func
+    }
+
+    #[test]
+    fn loop_scalar_promotion_keeps_a_writable_slot_in_ssa_and_stores_on_exits() {
+        let mut func = slot_loop(true, |_| {});
+        run(&[&LoopScalarPromotion], &mut func);
+        let cfg = Cfg::new(&func);
+        let loops = natural_loops(&cfg);
+        let [lp] = loops.as_slice() else { panic!("one loop: {func}") };
+        let accesses_in_loop = lp.blocks.iter().flat_map(|block| &func.blocks[block.index()].insts)
+            .filter(|inst| matches!(func.insts[inst.index()].data, InstData::Load { .. } | InstData::Store { .. }))
+            .count();
+        assert_eq!(accesses_in_loop, 0, "{func}");
+        assert_eq!(count(&func, |d| matches!(d, InstData::Load { .. })), 1, "one load, in the preheader: {func}");
+        assert_eq!(count(&func, |d| matches!(d, InstData::Store { .. })), 2, "a store on each exit: {func}");
+        assert_eq!(count(&func, |d| matches!(d, InstData::UseVar { .. } | InstData::DefVar { .. })), 0, "SSA: {func}");
+    }
+
+    #[test]
+    fn loop_scalar_promotion_needs_writable_memory_untouched_by_calls() {
+        let mut plain = slot_loop(false, |_| {});
+        run(&[&LoopScalarPromotion], &mut plain);
+        assert_eq!(count(&plain, |d| matches!(d, InstData::Store { .. })), 1, "{plain}");
+        let mut called = slot_loop(true, |b| {
+            let callee = b.import_function(ExtFuncData {
+                name: "effect".to_owned(),
+                signature: host(&[], &[]),
+                target: FuncTarget::Address(0x1000),
+                pure: false,
+            });
+            b.ins().call(callee, &[]);
+        });
+        run(&[&LoopScalarPromotion], &mut called);
+        assert_eq!(count(&called, |d| matches!(d, InstData::Store { .. })), 1, "{called}");
+    }
+
     #[test]
     fn licm_hoists_invariant_code_to_the_preheader() {
         let mut func = counted_loop(&[types::I64, types::I64], |b, i, args| {
@@ -3167,6 +3486,32 @@ mod tests {
         run(&[&Reassociation, &AggressiveDeadCode], &mut func);
         assert_eq!(count(&func, |d| matches!(d, InstData::IntBinImm { op: IntBinOp::Iadd, imm: 3, .. })), 1, "{func}");
         assert_eq!(count(&func, |d| matches!(d, InstData::IntBinImm { .. } | InstData::IntBin { .. })), 2, "{func}");
+    }
+
+    #[test]
+    fn no_signed_wrap_marks_survive_only_the_same_operation() {
+        // x + iconst 3 (marked) becomes x + 3 and stays marked; (y + 1) + 2
+        // (outer marked) becomes y + 3, which the mark says nothing about.
+        let mut func = Function::new("f", host(&[types::I32, types::I32], &[types::I32]));
+        let mut b = FunctionBuilder::new(&mut func);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let (x, y) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let three = b.ins().iconst(types::I32, 3);
+        let stepped = b.ins().iadd(x, three);
+        let inner = b.ins().iadd_imm(y, 1);
+        let outer = b.ins().iadd_imm(inner, 2);
+        let sum = b.ins().isub(stepped, outer);
+        b.ins().return_(&[sum]);
+        func.no_signed_wrap.extend([stepped, outer]);
+        run(&[&InstCombine, &Reassociation, &AggressiveDeadCode], &mut func);
+        assert!(matches!(
+            func.insts.iter().find(|node| node.results.first() == Some(&stepped)).map(|node| &node.data),
+            Some(InstData::IntBinImm { op: IntBinOp::Iadd, imm: 3, .. })
+        ), "{func}");
+        assert!(func.no_signed_wrap.contains(&stepped), "{func}");
+        assert!(!func.no_signed_wrap.contains(&outer), "{func}");
     }
 
     #[test]

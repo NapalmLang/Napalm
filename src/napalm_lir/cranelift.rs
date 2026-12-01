@@ -4,8 +4,8 @@
 //! (variables go through Cranelift's own SSA construction).
 
 use super::{
-    Block, CallConv, ConvOp, ExtFuncData, FloatBinOp, FloatCC, FloatUnOp, FuncRef, Function, InstData, IntBinOp,
-    IntCC, MemFlagsData, Signature, Type, Value, types,
+    Block, CallConv, ConvOp, DivOp, ExtFuncData, FloatBinOp, FloatCC, FloatUnOp, FuncRef, Function, InstData, IntBinOp,
+    IntCC, MemFlagsData, OverflowOp, Signature, Type, Value, types,
 };
 use cranelift::codegen::ir::{self as clir, BlockArg as ClBlockArg};
 use cranelift::frontend::{FunctionBuilder as ClBuilder, Variable as ClVariable};
@@ -74,7 +74,10 @@ struct Replay<'a, 'b, R> {
     variables: Vec<ClVariable>,
     slots: Vec<clir::StackSlot>,
     funcs: Vec<Option<clir::FuncRef>>,
+    sigs: Vec<Option<clir::SigRef>>,
     regions: HashMap<u32, clir::AliasRegion>,
+    /// The module's default calling convention (`CallConv::Host`).
+    host: cranelift::codegen::isa::CallConv,
 }
 
 impl<R: FnMut(FuncRef, &ExtFuncData, &mut ClBuilder<'_>) -> clir::FuncRef> Replay<'_, '_, R> {
@@ -88,7 +91,9 @@ impl<R: FnMut(FuncRef, &ExtFuncData, &mut ClBuilder<'_>) -> clir::FuncRef> Repla
         } else {
             cranelift::prelude::MemFlagsData::new()
         };
-        let Some(region) = flags.alias_region else { return base };
+        // Cranelift's regions are flat: a region's outermost ancestor is
+        // disjoint from every other root.
+        let Some(region) = flags.alias_region.map(|region| self.lir.alias_root(region)) else { return base };
         let b = &mut *self.b;
         let handle = *self.regions.entry(region).or_insert_with(|| {
             b.func.dfg.alias_regions.insert(clir::AliasRegionData {
@@ -107,6 +112,16 @@ impl<R: FnMut(FuncRef, &ExtFuncData, &mut ClBuilder<'_>) -> clir::FuncRef> Repla
         let resolved = (self.resolve)(func, data, self.b);
         self.funcs[func.index()] = Some(resolved);
         resolved
+    }
+
+    fn sig(&mut self, sig: super::SigRef) -> clir::SigRef {
+        if let Some(existing) = self.sigs[sig.index()] {
+            return existing;
+        }
+        let signature = cl_signature(&self.lir.signatures[sig.index()], self.host);
+        let imported = self.b.import_signature(signature);
+        self.sigs[sig.index()] = Some(imported);
+        imported
     }
 
     fn block_args(&self, args: &[Value]) -> Vec<ClBlockArg> {
@@ -182,6 +197,29 @@ impl<R: FnMut(FuncRef, &ExtFuncData, &mut ClBuilder<'_>) -> clir::FuncRef> Repla
                     FloatBinOp::Fdiv => ins.fdiv(lhs, rhs),
                     FloatBinOp::Fmin => ins.fmin(lhs, rhs),
                     FloatBinOp::Fmax => ins.fmax(lhs, rhs),
+                    FloatBinOp::Fcopysign => ins.fcopysign(lhs, rhs),
+                };
+                define(self, value);
+            }
+            InstData::IntOverflow { op, lhs, rhs } => {
+                let (lhs, rhs) = (self.v(*lhs), self.v(*rhs));
+                let ins = self.b.ins();
+                let (value, overflow) = match op {
+                    OverflowOp::Sadd => ins.sadd_overflow(lhs, rhs),
+                    OverflowOp::Ssub => ins.ssub_overflow(lhs, rhs),
+                    OverflowOp::Smul => ins.smul_overflow(lhs, rhs),
+                };
+                self.values[results[0].index()] = Some(value);
+                self.values[results[1].index()] = Some(overflow);
+            }
+            InstData::IntDiv { op, lhs, rhs } => {
+                let (lhs, rhs) = (self.v(*lhs), self.v(*rhs));
+                let ins = self.b.ins();
+                let value = match op {
+                    DivOp::Sdiv => ins.sdiv(lhs, rhs),
+                    DivOp::Udiv => ins.udiv(lhs, rhs),
+                    DivOp::Srem => ins.srem(lhs, rhs),
+                    DivOp::Urem => ins.urem(lhs, rhs),
                 };
                 define(self, value);
             }
@@ -221,6 +259,8 @@ impl<R: FnMut(FuncRef, &ExtFuncData, &mut ClBuilder<'_>) -> clir::FuncRef> Repla
                     ConvOp::FcvtFromSint => ins.fcvt_from_sint(ty, arg),
                     ConvOp::FcvtFromUint => ins.fcvt_from_uint(ty, arg),
                     ConvOp::FcvtToSintSat => ins.fcvt_to_sint_sat(ty, arg),
+                    ConvOp::FcvtToSint => ins.fcvt_to_sint(ty, arg),
+                    ConvOp::FcvtToUint => ins.fcvt_to_uint(ty, arg),
                 };
                 define(self, value);
             }
@@ -249,6 +289,18 @@ impl<R: FnMut(FuncRef, &ExtFuncData, &mut ClBuilder<'_>) -> clir::FuncRef> Repla
                     self.values[result.index()] = Some(value);
                 }
             }
+            InstData::CallIndirect { sig, callee, args } => {
+                let sig = self.sig(*sig);
+                let callee = self.v(*callee);
+                let args: Vec<ClValue> = args.iter().map(|&arg| self.v(arg)).collect();
+                let call = self.b.ins().call_indirect(sig, callee, &args);
+                let returned: Vec<ClValue> = self.b.inst_results(call).to_vec();
+                for (&result, value) in results.iter().zip(returned) {
+                    self.values[result.index()] = Some(value);
+                }
+            }
+            // Facts for optimizers; Cranelift has no use for them.
+            InstData::Assume { .. } | InstData::AssumeDereferenceable { .. } => {}
             InstData::UseVar { var } => {
                 let value = self.b.use_var(self.variables[var.index()]);
                 define(self, value);
@@ -278,11 +330,13 @@ impl<R: FnMut(FuncRef, &ExtFuncData, &mut ClBuilder<'_>) -> clir::FuncRef> Repla
 
 /// Emit `lir` into `b`, whose function signature must already match the
 /// LIR signature (see `cl_signature`). `resolve` maps each external function
-/// the first time it is called (declare it in the module and the function).
-/// Seals every block; the caller finalizes.
+/// the first time it is called (declare it in the module and the function);
+/// `host` is the module's default calling convention. Seals every block; the
+/// caller finalizes.
 pub fn emit(
     lir: &Function,
     b: &mut ClBuilder<'_>,
+    host: cranelift::codegen::isa::CallConv,
     resolve: impl FnMut(FuncRef, &ExtFuncData, &mut ClBuilder<'_>) -> clir::FuncRef,
 ) {
     debug_assert!(lir.verify().is_ok(), "invalid LIR: {:?}", lir.verify());
@@ -293,7 +347,9 @@ pub fn emit(
         variables: Vec::with_capacity(lir.variables.len()),
         slots: Vec::with_capacity(lir.stack_slots.len()),
         funcs: vec![None; lir.ext_funcs.len()],
+        sigs: vec![None; lir.signatures.len()],
         regions: HashMap::new(),
+        host,
         resolve,
         b,
     };

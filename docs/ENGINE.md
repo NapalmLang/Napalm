@@ -387,7 +387,18 @@ of helper calls, `NAPALM_WFJIT_OPT=0` skips the IR optimizer and
     - **Native bodies gain.** fib -6 to -15%, inlined methods (`walk`) about -30%.
     - **Deferred requests.** While a trace runs, the tracer holds its JIT outside the VM, so the request is deferred until it is back.
   - **Service lifetime.** Resetting the trace JIT (method rebinding) hands its LLVM workers to the new one, together with the ticket counter: their engines own whole-function code that outlives the reset.
-  - **Still trace-specific.** Traces still lower to LLVM text with their own emitter (`napalm_tracing_jit/llvm.rs`), and its memory classes, PGO weights and invariant-load metadata are not available to LIR yet. Moving traces onto LIR is the next stage.
+  - **Traces use the same LIR.** One lowering serves both trace tiers; see "One trace lowering for both tiers" in section 7. LIR carries everything the old trace-specific LLVM emitter produced:
+    - memory classes (alias regions → TBAA) and invariant loads;
+    - PGO entry counts and branch weights;
+    - scopes for memory a call never touches;
+    - pointer-parameter facts;
+    - `Assume` facts (`llvm.assume`, with dereferenceability as an operand bundle);
+    - no-signed-wrap marks (`nsw`), which a pass that rewrites the operation drops;
+    - alias scopes per access (`!alias.scope`/`!noalias`);
+    - `inbounds` GEPs for trusted accesses into objects;
+    - opt-in FMA contraction.
+
+    The LLVM backend also turns `base + index` address sums into GEPs from the base, so alias analysis sees the arithmetic.
 - **Object allocation and sinking.**
   - **`NewObject` from SSA operands.** Small literals (`NewObjectWithProperties`, `NewObjectEmpty`, `NewObjectShape`, `NewInterfaceOrTypeObject` without a contract) and `new C()` allocate through `WfInst::NewObject`, using the layout the VM described when the IR was built.
   - **Constructors are inlined.** Stores into a fresh object of the same build are not effects for the replay rule (an op replay simply allocates again). This lets constructors run inside natively recursive functions too. A constructor frame is never rebuilt, because the interpreter cannot re-enter it through its `new C()` op, so inlining declines when that would be needed. If the constructor cannot be inlined, the root runs the whole op through the generic call path.
@@ -597,6 +608,28 @@ Generated code uses a small JIT-visible heap sidecar rather than depending on th
 Some uncommon non-GC operations can use synchronized **leaf** runtime helpers. These commit the required architectural state but preserve unrelated SSA/native values. A small per-trace leaf budget prevents mixed traces from turning into native-to-Rust trampoline loops.
 
 Full GC/frame-changing runtime calls remain hard synchronization epochs.
+
+### One trace lowering for both tiers
+
+`napalm_tracing_jit/lower.rs` (`trace_lir`) lowers a trace, or a trace-tree region, to one LIR function.
+
+**Cranelift tier.** It replays that LIR without the LIR passes. Trace IR optimization and Cranelift's egraph already cover straight-line traces, and the passes made short scripts 50-60% slower to start. `NAPALM_LIR_TRACE_OPT=1` runs them.
+
+**LLVM tier.** It runs the full LIR pipeline and the LIR LLVM backend. Its lowering (`for_llvm`) adds what only LLVM uses:
+
+- **Assumptions.** After shape, constant-index, list-index and bounds guards, plus dereferenceability of every sidecar entry.
+- **Speculative identity guards.** When two invariant heap objects are both accessed in one access family (same kind and slot), with a write involved and at least three accesses in all, a guard checks that they differ. The access's own side exit is taken if they are the same object. The guard proves them distinct; at most 8 per epoch; `NAPALM_LLVM_NOALIAS_GUARDS=0` disables them.
+- **FMA contraction.** `NAPALM_LLVM_ALLOW_FMA=1` enables it.
+
+**Shared by both tiers:**
+
+- **Identity proofs.** An executed reference-inequality guard proves two objects distinct, as does a speculative guard. The proof puts later accesses through each object in disjoint alias scopes, and lets a store through one keep the forwarded loads of the other. Proofs are dropped at every runtime/GC epoch, and never made in regions (members re-enter with new entry values).
+- **Forwarded heap loads.** A store kills only the locations it may overlap: same kind and physical slot, through an object not proven distinct.
+- **Shape guard hoisting.** In an epoch-free loop, the shape guard of a shaped-Map load that opens the body moves to the preheader.
+- **PIC loads with one slot.** When every shape of a polymorphic Map load uses the same slot, the load uses that slot's alias region and forwarding.
+- **`nsw` marks.** Trace IR's proven no-signed-wrap operations carry them.
+
+**Not ported:** the old emitter's lifetime markers. LIR keeps loop state in SSA values instead of stack slots, so there is nothing to mark.
 
 ### Cranelift configuration and verification
 

@@ -603,16 +603,61 @@ pub fn verify_dominance(f: &Function) -> Result<(), String> {
     Ok(())
 }
 
+/// Replace the operation of `inst` in place. Its results lose any
+/// no-signed-wrap mark: the proof was about the old operation (e.g.
+/// `(a + 1) + 2` without signed wrap says nothing about `a + 3`).
+/// The mark survives the same operation with a constant operand written as
+/// an immediate (`x + iconst c` -> `x + c`).
+pub fn rewrite_inst(f: &mut Function, inst: Inst, data: InstData) {
+    let marked = f.insts[inst.index()].results.first().is_some_and(|result| f.no_signed_wrap.contains(result));
+    if marked && !same_arithmetic(f, &f.insts[inst.index()].data, &data) {
+        let result = f.insts[inst.index()].results[0];
+        f.no_signed_wrap.remove(&result);
+    }
+    f.insts[inst.index()].data = data;
+}
+
+/// `new` computes `old`'s operation on the same operands (an operand
+/// constant may become the immediate, either side of a commutative op).
+fn same_arithmetic(f: &Function, old: &InstData, new: &InstData) -> bool {
+    if old == new { return true; }
+    let constant = |value: Value| f.insts.iter().find(|node| node.results.first() == Some(&value)).and_then(|node| match node.data {
+        InstData::Iconst { imm, .. } => Some(imm),
+        _ => None,
+    });
+    match (old, new) {
+        (InstData::IntBin { op, lhs, rhs }, InstData::IntBinImm { op: new_op, lhs: new_lhs, imm }) if op == new_op => {
+            let ty = f.value_type(*new_lhs);
+            let same_const = |value: Value| constant(value).is_some_and(|c| normalize(ty, c) == normalize(ty, *imm));
+            (lhs == new_lhs && same_const(*rhs))
+                || (matches!(op, IntBinOp::Iadd | IntBinOp::Imul) && rhs == new_lhs && same_const(*lhs))
+        }
+        _ => false,
+    }
+}
+
 /// Instructions without side effects whose result may be dropped when unused.
 pub fn removable(f: &Function, data: &InstData) -> bool {
     match data {
         InstData::Iconst { .. } | InstData::F64const { .. } | InstData::IntBin { .. } | InstData::IntBinImm { .. }
         | InstData::Ineg { .. } | InstData::Icmp { .. } | InstData::IcmpImm { .. } | InstData::FloatBin { .. }
         | InstData::FloatUn { .. } | InstData::Fcmp { .. } | InstData::Select { .. } | InstData::Conv { .. }
-        | InstData::StackAddr { .. } | InstData::UseVar { .. } => true,
+        | InstData::StackAddr { .. } | InstData::UseVar { .. } | InstData::IntOverflow { .. } => true,
+        // Undefined on a zero divisor, which the front end guards: an unused
+        // division may go.
+        InstData::IntDiv { .. } => true,
         // A trusted load never traps; an untrusted one may (keep it).
         InstData::Load { flags, .. } => flags.trusted,
         InstData::Call { func, .. } => f.ext_funcs[func.index()].pure,
+        _ => false,
+    }
+}
+
+/// May read or write any memory: an impure or indirect call.
+pub fn clobbers_memory(f: &Function, data: &InstData) -> bool {
+    match data {
+        InstData::Call { func, .. } => !f.ext_funcs[func.index()].pure,
+        InstData::CallIndirect { .. } => true,
         _ => false,
     }
 }
@@ -624,33 +669,53 @@ pub fn removable(f: &Function, data: &InstData) -> bool {
 /// A memory access: base address value, byte offset, size and alias region.
 pub type Location = (Value, i32, u32, Option<u32>);
 
-/// Base values that are the start of a stack slot (`stack_addr ss, 0`).
-pub fn stack_slot_bases(f: &Function, cfg: &Cfg) -> HashMap<Value, super::StackSlot> {
-    let mut slots = HashMap::new();
-    for &block in &cfg.rpo {
-        for &inst in &f.blocks[block.index()].insts {
-            if let InstData::StackAddr { slot, offset: 0 } = f.insts[inst.index()].data {
-                slots.insert(f.insts[inst.index()].results[0], slot);
+/// What decides whether two accesses may overlap: the stack slot each base
+/// starts (`stack_addr ss, 0`) and the alias region hierarchy.
+pub struct MemoryModel {
+    slots: HashMap<Value, super::StackSlot>,
+    parents: Vec<Option<u32>>,
+}
+
+impl MemoryModel {
+    pub fn new(f: &Function, cfg: &Cfg) -> Self {
+        let mut slots = HashMap::new();
+        for &block in &cfg.rpo {
+            for &inst in &f.blocks[block.index()].insts {
+                if let InstData::StackAddr { slot, offset: 0 } = f.insts[inst.index()].data {
+                    slots.insert(f.insts[inst.index()].results[0], slot);
+                }
+            }
+        }
+        Self { slots, parents: f.alias_parents.clone() }
+    }
+
+    /// inner is outer or one of its descendants.
+    pub fn contains(&self, outer: u32, mut inner: u32) -> bool {
+        loop {
+            if inner == outer { return true; }
+            match self.parents.get(inner as usize).copied().flatten() {
+                Some(parent) => inner = parent,
+                None => return false,
             }
         }
     }
-    slots
-}
 
-/// Two accesses may overlap unless their alias regions differ, they use the
-/// same base with disjoint byte ranges, or their bases are different stack
-/// slots.
-pub fn may_alias(slots: &HashMap<Value, super::StackSlot>, a: Location, b: Location) -> bool {
-    if let (Some(ra), Some(rb)) = (a.3, b.3)
-        && ra != rb
-    {
-        return false;
+    /// Two accesses may overlap unless their alias regions are disjoint
+    /// (neither contains the other), they use the same base with disjoint
+    /// byte ranges, or their bases are different stack slots.
+    pub fn may_alias(&self, a: Location, b: Location) -> bool {
+        if let (Some(ra), Some(rb)) = (a.3, b.3)
+            && !self.contains(ra, rb)
+            && !self.contains(rb, ra)
+        {
+            return false;
+        }
+        if a.0 == b.0 {
+            let (a_end, b_end) = (i64::from(a.1) + i64::from(a.2), i64::from(b.1) + i64::from(b.2));
+            return i64::from(a.1) < b_end && i64::from(b.1) < a_end;
+        }
+        !matches!((self.slots.get(&a.0), self.slots.get(&b.0)), (Some(sa), Some(sb)) if sa != sb)
     }
-    if a.0 == b.0 {
-        let (a_end, b_end) = (i64::from(a.1) + i64::from(a.2), i64::from(b.1) + i64::from(b.2));
-        return i64::from(a.1) < b_end && i64::from(b.1) < a_end;
-    }
-    !matches!((slots.get(&a.0), slots.get(&b.0)), (Some(sa), Some(sb)) if sa != sb)
 }
 
 /// The location an access instruction reads or writes.
@@ -662,22 +727,22 @@ pub fn access_location(f: &Function, data: &InstData) -> Option<Location> {
     }
 }
 
-/// What a loop may write: whether it calls an impure function, and the
-/// locations it stores to.
+/// What a loop may write: the regions each memory-clobbering call leaves
+/// untouched (empty: it may touch anything), and the locations it stores to.
 pub struct LoopMemory {
-    pub calls: bool,
+    pub calls: Vec<Vec<u32>>,
     pub stores: Vec<Location>,
 }
 
 impl LoopMemory {
     pub fn new(f: &Function, lp: &Loop) -> Self {
-        let mut memory = Self { calls: false, stores: Vec::new() };
+        let mut memory = Self { calls: Vec::new(), stores: Vec::new() };
         for &block in &lp.blocks {
             for &inst in &f.blocks[block.index()].insts {
                 let data = &f.insts[inst.index()].data;
                 match data {
-                    InstData::Call { func, .. } if !f.ext_funcs[func.index()].pure => memory.calls = true,
                     InstData::Store { .. } => memory.stores.push(access_location(f, data).unwrap()),
+                    _ if clobbers_memory(f, data) => memory.calls.push(f.call_untouched.get(&inst).cloned().unwrap_or_default()),
                     _ => {}
                 }
             }
@@ -686,8 +751,9 @@ impl LoopMemory {
     }
 
     /// Nothing in the loop may write `location`.
-    pub fn preserves(&self, slots: &HashMap<Value, super::StackSlot>, location: Location) -> bool {
-        !self.calls && self.stores.iter().all(|&store| !may_alias(slots, store, location))
+    pub fn preserves(&self, memory: &MemoryModel, location: Location) -> bool {
+        let untouched = |regions: &Vec<u32>| location.3.is_some_and(|region| regions.iter().any(|&outer| memory.contains(outer, region)));
+        self.calls.iter().all(untouched) && self.stores.iter().all(|&store| !memory.may_alias(store, location))
     }
 }
 

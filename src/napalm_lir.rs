@@ -101,6 +101,7 @@ entity!(Inst, "inst");
 entity!(Variable, "var");
 entity!(StackSlot, "ss");
 entity!(FuncRef, "fn");
+entity!(SigRef, "sig");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntCC {
@@ -131,19 +132,36 @@ pub enum FloatCC {
 
 /// Memory access flags. `trusted` accesses are naturally aligned and never
 /// trap. An alias region (`with_alias_region`) promises that the address is
-/// only ever accessed with that region (or untagged accesses, which alias
-/// everything): backends may treat different regions as disjoint.
+/// only ever accessed with that region, one of its ancestors (see
+/// `Function::alias_parents`) or untagged accesses (which alias everything):
+/// backends may treat regions where neither contains the other as disjoint.
+/// An `invariant` load reads memory that never changes while the function
+/// runs. A `writable` access is to memory that may be read and written
+/// wherever its address value is available, and that nothing observes while
+/// the function runs except the calls it makes (a fixed VM slot of the single
+/// mutator thread): optimizers may move its loads and stores, and store back
+/// a value it holds, anywhere between those calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct MemFlagsData {
     pub trusted: bool,
     pub alias_region: Option<u32>,
+    pub invariant: bool,
+    pub writable: bool,
 }
 
 impl MemFlagsData {
     pub fn new() -> Self { Self::default() }
-    pub fn trusted() -> Self { Self { trusted: true, alias_region: None } }
+    pub fn trusted() -> Self { Self { trusted: true, ..Self::default() } }
     pub fn with_alias_region(mut self, region: Option<u32>) -> Self {
         self.alias_region = region;
+        self
+    }
+    pub fn with_invariant(mut self, invariant: bool) -> Self {
+        self.invariant = invariant;
+        self
+    }
+    pub fn with_writable(mut self, writable: bool) -> Self {
+        self.writable = writable;
         self
     }
 }
@@ -188,11 +206,24 @@ impl Signature {
     }
 }
 
+/// Parameter `index` is a non-null pointer aligned to `align` bytes whose
+/// first `dereferenceable` bytes can always be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerParam {
+    pub index: usize,
+    pub align: u32,
+    pub dereferenceable: u32,
+}
+
 /// What a `FuncRef` calls.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FuncTarget {
     /// A host function at a fixed address (runtime helper).
     Address(usize),
+    /// A host function at a fixed address that the LLVM tier also resolves
+    /// by the function's `name` (registered with `LLVMAddSymbol`): LLVM sees
+    /// a declaration, so function attributes (`speculatable`) apply.
+    Symbol(usize),
     /// Another function of the same compilation unit, by name.
     Local(String),
 }
@@ -204,8 +235,9 @@ pub struct ExtFuncData {
     pub name: String,
     pub signature: Signature,
     pub target: FuncTarget,
-    /// Reads no memory the caller can observe and has no side effects
-    /// (backends may CSE or hoist calls to it).
+    /// Reads no memory the caller can observe, has no side effects, is
+    /// defined for every argument and always returns (backends may CSE,
+    /// hoist or speculate calls to it). Pure math helpers.
     pub pure: bool,
 }
 
@@ -252,6 +284,26 @@ pub enum FloatBinOp {
     Fdiv,
     Fmin,
     Fmax,
+    /// The magnitude of `lhs` with the sign of `rhs`.
+    Fcopysign,
+}
+
+/// Signed arithmetic that also reports overflow: results `(value, I8 flag)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OverflowOp {
+    Sadd,
+    Ssub,
+    Smul,
+}
+
+/// Integer division and remainder. A zero divisor (and `MIN / -1` for the
+/// signed forms) is undefined behavior: front ends guard it first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DivOp {
+    Sdiv,
+    Udiv,
+    Srem,
+    Urem,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -281,6 +333,16 @@ pub enum ConvOp {
     FcvtFromUint,
     /// F64 to signed integer, saturating (NaN becomes 0).
     FcvtToSintSat,
+    /// F64 to signed integer; undefined for NaN or out-of-range values
+    /// (front ends range-check first).
+    FcvtToSint,
+    /// F64 to unsigned integer; undefined for NaN or out-of-range values.
+    FcvtToUint,
+}
+
+impl ConvOp {
+    /// Undefined on some inputs: must not run speculatively.
+    pub fn may_be_undefined(self) -> bool { matches!(self, ConvOp::FcvtToSint | ConvOp::FcvtToUint) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -304,10 +366,21 @@ pub enum InstData {
     Fcmp { cc: FloatCC, lhs: Value, rhs: Value },
     Select { condition: Value, if_true: Value, if_false: Value },
     Conv { op: ConvOp, ty: Type, arg: Value },
+    /// Results: the wrapped value and an `I8` overflow flag.
+    IntOverflow { op: OverflowOp, lhs: Value, rhs: Value },
+    IntDiv { op: DivOp, lhs: Value, rhs: Value },
     Load { ty: Type, flags: MemFlagsData, addr: Value, offset: i32 },
     Store { flags: MemFlagsData, value: Value, addr: Value, offset: i32 },
     StackAddr { slot: StackSlot, offset: i32 },
     Call { func: FuncRef, args: Vec<Value> },
+    /// Call the code at address `callee` with signature `sig`; never pure.
+    CallIndirect { sig: SigRef, callee: Value, args: Vec<Value> },
+    /// `condition` is non-zero here (the front end proved it, e.g. on the
+    /// passing side of a guard). Optimizers may rely on it; no code.
+    Assume { condition: Value },
+    /// The `bytes` bytes at `addr` are readable and `addr` is aligned to
+    /// `align` from here on (loads through it may run speculatively).
+    AssumeDereferenceable { addr: Value, bytes: u32, align: u32 },
     /// Read a variable (resolved to SSA by the backends).
     UseVar { var: Variable },
     /// Write a variable.
@@ -327,13 +400,21 @@ impl InstData {
         match self {
             InstData::Iconst { .. } | InstData::F64const { .. } | InstData::StackAddr { .. } | InstData::UseVar { .. } => vec![],
             InstData::IntBin { lhs, rhs, .. } | InstData::Icmp { lhs, rhs, .. }
-            | InstData::FloatBin { lhs, rhs, .. } | InstData::Fcmp { lhs, rhs, .. } => vec![*lhs, *rhs],
+            | InstData::FloatBin { lhs, rhs, .. } | InstData::Fcmp { lhs, rhs, .. }
+            | InstData::IntOverflow { lhs, rhs, .. } | InstData::IntDiv { lhs, rhs, .. } => vec![*lhs, *rhs],
             InstData::IntBinImm { lhs, .. } | InstData::IcmpImm { lhs, .. } => vec![*lhs],
             InstData::Ineg { arg } | InstData::FloatUn { arg, .. } | InstData::Conv { arg, .. } => vec![*arg],
             InstData::Select { condition, if_true, if_false } => vec![*condition, *if_true, *if_false],
             InstData::Load { addr, .. } => vec![*addr],
             InstData::Store { value, addr, .. } => vec![*value, *addr],
             InstData::Call { args, .. } => args.clone(),
+            InstData::CallIndirect { callee, args, .. } => {
+                let mut all = vec![*callee];
+                all.extend_from_slice(args);
+                all
+            }
+            InstData::Assume { condition } => vec![*condition],
+            InstData::AssumeDereferenceable { addr, .. } => vec![*addr],
             InstData::DefVar { value, .. } => vec![*value],
             InstData::Jump { dest } => dest.args.clone(),
             InstData::Brif { condition, then, otherwise } => {
@@ -368,13 +449,20 @@ impl InstData {
         match self {
             InstData::Iconst { .. } | InstData::F64const { .. } | InstData::StackAddr { .. } | InstData::UseVar { .. } => {}
             InstData::IntBin { lhs, rhs, .. } | InstData::Icmp { lhs, rhs, .. }
-            | InstData::FloatBin { lhs, rhs, .. } | InstData::Fcmp { lhs, rhs, .. } => { visit(lhs); visit(rhs); }
+            | InstData::FloatBin { lhs, rhs, .. } | InstData::Fcmp { lhs, rhs, .. }
+            | InstData::IntOverflow { lhs, rhs, .. } | InstData::IntDiv { lhs, rhs, .. } => { visit(lhs); visit(rhs); }
             InstData::IntBinImm { lhs, .. } | InstData::IcmpImm { lhs, .. } => visit(lhs),
             InstData::Ineg { arg } | InstData::FloatUn { arg, .. } | InstData::Conv { arg, .. } => visit(arg),
             InstData::Select { condition, if_true, if_false } => { visit(condition); visit(if_true); visit(if_false); }
             InstData::Load { addr, .. } => visit(addr),
             InstData::Store { value, addr, .. } => { visit(value); visit(addr); }
             InstData::Call { args, .. } => args.iter_mut().for_each(visit),
+            InstData::CallIndirect { callee, args, .. } => {
+                visit(callee);
+                args.iter_mut().for_each(visit);
+            }
+            InstData::Assume { condition } => visit(condition),
+            InstData::AssumeDereferenceable { addr, .. } => visit(addr),
             InstData::DefVar { value, .. } => visit(value),
             InstData::Jump { dest } => dest.args.iter_mut().for_each(visit),
             InstData::Brif { condition, then, otherwise } => {
@@ -414,6 +502,39 @@ pub struct Function {
     pub variables: Vec<Type>,
     pub stack_slots: Vec<StackSlotData>,
     pub ext_funcs: Vec<ExtFuncData>,
+    /// Signatures of indirect calls.
+    pub signatures: Vec<Signature>,
+    /// Parent of each alias region declared with `declare_alias_region` (a
+    /// region beyond the table, or with no parent, is a root).
+    pub alias_parents: Vec<Option<u32>>,
+    /// Measured (then, else) counts of some `brif`s (profile-guided layout
+    /// and loop estimates); others are weighted by their cold successors.
+    pub branch_weights: std::collections::HashMap<Inst, (u32, u32)>,
+    /// Measured number of calls, when profiled.
+    pub entry_count: Option<u64>,
+    /// Alias regions (with their descendants) some calls never read or
+    /// write, by call instruction (e.g. a GC write barrier and the VM's own
+    /// buffers).
+    pub call_untouched: std::collections::HashMap<Inst, Vec<u32>>,
+    /// Integer `+`, `-`, `*` results the front end proved never to overflow
+    /// as signed values. A pass that rewrites such an instruction into
+    /// anything but the same operation drops the mark.
+    pub no_signed_wrap: std::collections::HashSet<Value>,
+    /// Alias scopes: the domain of each scope (`declare_alias_scope`).
+    pub alias_scopes: Vec<u32>,
+    /// Number of alias-scope domains (`declare_alias_scope_domain`).
+    pub alias_scope_domains: u32,
+    /// Memory accesses in some scopes and disjoint from others, by access:
+    /// (scopes the access is in, scopes it never aliases).
+    pub access_scopes: std::collections::HashMap<Inst, (Vec<u32>, Vec<u32>)>,
+    /// Floating-point `a * b + c` may contract into a fused multiply-add
+    /// (different rounding: opt-in).
+    pub allow_fp_contract: bool,
+    /// Optimize for speed over size (a hot path such as a trace).
+    pub hot: bool,
+    /// Parameters known to be valid, aligned pointers: loads through them may
+    /// run speculatively.
+    pub pointer_params: Vec<PointerParam>,
     /// The entry block (the first block that received the function params).
     pub entry: Option<Block>,
 }
@@ -429,8 +550,91 @@ impl Function {
             variables: Vec::new(),
             stack_slots: Vec::new(),
             ext_funcs: Vec::new(),
+            signatures: Vec::new(),
+            alias_parents: Vec::new(),
+            branch_weights: Default::default(),
+            entry_count: None,
+            call_untouched: Default::default(),
+            no_signed_wrap: Default::default(),
+            alias_scopes: Vec::new(),
+            alias_scope_domains: 0,
+            access_scopes: Default::default(),
+            allow_fp_contract: false,
+            hot: false,
+            pointer_params: Vec::new(),
             entry: None,
         }
+    }
+
+    /// Record measured counts of the `brif` `inst` (scaled into 32 bits).
+    pub fn set_branch_weights(&mut self, inst: Inst, then_count: u64, else_count: u64) {
+        let scale = (then_count.max(else_count) >> 31) + 1;
+        self.branch_weights.insert(inst, ((then_count / scale) as u32, (else_count / scale) as u32));
+    }
+
+    /// A new alias region nested in `parent` (accesses of the parent may
+    /// alias it; sibling regions are disjoint).
+    pub fn declare_alias_region(&mut self, parent: Option<u32>) -> u32 {
+        self.alias_parents.push(parent);
+        self.alias_parents.len() as u32 - 1
+    }
+
+    pub fn alias_parent(&self, region: u32) -> Option<u32> {
+        self.alias_parents.get(region as usize).copied().flatten()
+    }
+
+    /// The outermost ancestor of `region` (itself when it has no parent).
+    pub fn alias_root(&self, mut region: u32) -> u32 {
+        while let Some(parent) = self.alias_parent(region) { region = parent; }
+        region
+    }
+
+    /// A new alias-scope domain (scopes of one domain describe one proof).
+    pub fn declare_alias_scope_domain(&mut self) -> u32 {
+        self.alias_scope_domains += 1;
+        self.alias_scope_domains - 1
+    }
+
+    /// A new alias scope in `domain`.
+    pub fn declare_alias_scope(&mut self, domain: u32) -> u32 {
+        self.alias_scopes.push(domain);
+        self.alias_scopes.len() as u32 - 1
+    }
+
+    /// The call `inst` never touches memory in `region` (it is inside one of
+    /// the call's untouched regions).
+    pub fn call_leaves_region(&self, inst: Inst, region: Option<u32>) -> bool {
+        let (Some(untouched), Some(region)) = (self.call_untouched.get(&inst), region) else { return false };
+        untouched.iter().any(|&outer| {
+            let mut current = region;
+            loop {
+                if current == outer { return true; }
+                match self.alias_parent(current) {
+                    Some(parent) => current = parent,
+                    None => return false,
+                }
+            }
+        })
+    }
+
+    /// Accesses in regions `a` and `b` may overlap: one contains the other.
+    pub fn alias_regions_overlap(&self, a: u32, b: u32) -> bool {
+        let contains = |outer: u32, mut inner: u32| loop {
+            if inner == outer { return true; }
+            match self.alias_parent(inner) {
+                Some(parent) => inner = parent,
+                None => return false,
+            }
+        };
+        contains(a, b) || contains(b, a)
+    }
+
+    pub fn import_signature(&mut self, signature: Signature) -> SigRef {
+        if let Some(index) = self.signatures.iter().position(|existing| *existing == signature) {
+            return SigRef(index as u32);
+        }
+        self.signatures.push(signature);
+        SigRef(self.signatures.len() as u32 - 1)
     }
 
     pub fn import_function(&mut self, data: ExtFuncData) -> FuncRef {
@@ -589,6 +793,13 @@ impl<'a> FunctionBuilder<'a> {
 
     pub fn import_function(&mut self, data: ExtFuncData) -> FuncRef { self.func.import_function(data) }
 
+    pub fn import_signature(&mut self, signature: Signature) -> SigRef { self.func.import_signature(signature) }
+
+    pub fn declare_alias_region(&mut self, parent: Option<u32>) -> u32 { self.func.declare_alias_region(parent) }
+
+    /// The most recently emitted instruction.
+    pub fn last_inst(&self) -> Option<Inst> { self.func.insts.len().checked_sub(1).map(|index| Inst(index as u32)) }
+
     pub fn ins(&mut self) -> InstBuilder<'_, 'a> { InstBuilder { b: self } }
 
     fn push(&mut self, data: InstData, result_types: &[Type]) -> Inst {
@@ -678,6 +889,31 @@ impl InstBuilder<'_, '_> {
         let ty = self.ty(arg);
         self.b.push_value(InstData::Ineg { arg }, ty)
     }
+    pub fn bnot(self, arg: Value) -> Value { self.int_bin_imm(IntBinOp::Bxor, arg, -1) }
+
+    fn overflow(self, op: OverflowOp, lhs: Value, rhs: Value) -> (Value, Value) {
+        let ty = self.ty(lhs);
+        let inst = self.b.push(InstData::IntOverflow { op, lhs, rhs }, &[ty, types::I8]);
+        let results = &self.b.func.insts[inst.index()].results;
+        (results[0], results[1])
+    }
+    pub fn sadd_overflow(self, lhs: Value, rhs: Value) -> (Value, Value) { self.overflow(OverflowOp::Sadd, lhs, rhs) }
+    pub fn ssub_overflow(self, lhs: Value, rhs: Value) -> (Value, Value) { self.overflow(OverflowOp::Ssub, lhs, rhs) }
+    pub fn smul_overflow(self, lhs: Value, rhs: Value) -> (Value, Value) { self.overflow(OverflowOp::Smul, lhs, rhs) }
+
+    fn div(self, op: DivOp, lhs: Value, rhs: Value) -> Value {
+        let ty = self.ty(lhs);
+        self.b.push_value(InstData::IntDiv { op, lhs, rhs }, ty)
+    }
+    pub fn sdiv(self, lhs: Value, rhs: Value) -> Value { self.div(DivOp::Sdiv, lhs, rhs) }
+    pub fn udiv(self, lhs: Value, rhs: Value) -> Value { self.div(DivOp::Udiv, lhs, rhs) }
+    pub fn srem(self, lhs: Value, rhs: Value) -> Value { self.div(DivOp::Srem, lhs, rhs) }
+    pub fn urem(self, lhs: Value, rhs: Value) -> Value { self.div(DivOp::Urem, lhs, rhs) }
+    pub fn udiv_imm(self, lhs: Value, imm: i64) -> Value {
+        let ty = self.ty(lhs);
+        let divisor = self.b.push_value(InstData::Iconst { ty, imm }, ty);
+        self.b.push_value(InstData::IntDiv { op: DivOp::Udiv, lhs, rhs: divisor }, ty)
+    }
 
     pub fn icmp(self, cc: IntCC, lhs: Value, rhs: Value) -> Value {
         self.b.push_value(InstData::Icmp { cc, lhs, rhs }, types::I8)
@@ -685,6 +921,10 @@ impl InstBuilder<'_, '_> {
     pub fn icmp_imm(self, cc: IntCC, lhs: Value, imm: i64) -> Value {
         self.b.push_value(InstData::IcmpImm { cc, lhs, imm }, types::I8)
     }
+    /// Napalm's Cranelift fork names the signed- and unsigned-immediate
+    /// comparisons apart; LIR immediates are sign-normalized either way.
+    pub fn icmp_imm_s(self, cc: IntCC, lhs: Value, imm: i64) -> Value { self.icmp_imm(cc, lhs, imm) }
+    pub fn icmp_imm_u(self, cc: IntCC, lhs: Value, imm: i64) -> Value { self.icmp_imm(cc, lhs, imm) }
 
     pub fn fadd(self, lhs: Value, rhs: Value) -> Value { self.float_bin(FloatBinOp::Fadd, lhs, rhs) }
     pub fn fsub(self, lhs: Value, rhs: Value) -> Value { self.float_bin(FloatBinOp::Fsub, lhs, rhs) }
@@ -692,6 +932,7 @@ impl InstBuilder<'_, '_> {
     pub fn fdiv(self, lhs: Value, rhs: Value) -> Value { self.float_bin(FloatBinOp::Fdiv, lhs, rhs) }
     pub fn fmin(self, lhs: Value, rhs: Value) -> Value { self.float_bin(FloatBinOp::Fmin, lhs, rhs) }
     pub fn fmax(self, lhs: Value, rhs: Value) -> Value { self.float_bin(FloatBinOp::Fmax, lhs, rhs) }
+    pub fn fcopysign(self, lhs: Value, rhs: Value) -> Value { self.float_bin(FloatBinOp::Fcopysign, lhs, rhs) }
     pub fn fneg(self, arg: Value) -> Value { self.float_un(FloatUnOp::Fneg, arg) }
     pub fn fabs(self, arg: Value) -> Value { self.float_un(FloatUnOp::Fabs, arg) }
     pub fn floor(self, arg: Value) -> Value { self.float_un(FloatUnOp::Floor, arg) }
@@ -716,6 +957,8 @@ impl InstBuilder<'_, '_> {
     pub fn fcvt_from_sint(self, ty: Type, arg: Value) -> Value { self.conv(ConvOp::FcvtFromSint, ty, arg) }
     pub fn fcvt_from_uint(self, ty: Type, arg: Value) -> Value { self.conv(ConvOp::FcvtFromUint, ty, arg) }
     pub fn fcvt_to_sint_sat(self, ty: Type, arg: Value) -> Value { self.conv(ConvOp::FcvtToSintSat, ty, arg) }
+    pub fn fcvt_to_sint(self, ty: Type, arg: Value) -> Value { self.conv(ConvOp::FcvtToSint, ty, arg) }
+    pub fn fcvt_to_uint(self, ty: Type, arg: Value) -> Value { self.conv(ConvOp::FcvtToUint, ty, arg) }
 
     pub fn load(self, ty: Type, flags: MemFlagsData, addr: Value, offset: i32) -> Value {
         self.b.push_value(InstData::Load { ty, flags, addr, offset }, ty)
@@ -730,6 +973,16 @@ impl InstBuilder<'_, '_> {
     pub fn call(self, func: FuncRef, args: &[Value]) -> Inst {
         let returns = self.b.func.ext_funcs[func.index()].signature.returns.clone();
         self.b.push(InstData::Call { func, args: args.to_vec() }, &returns)
+    }
+    pub fn assume(self, condition: Value) -> Inst {
+        self.b.push(InstData::Assume { condition }, &[])
+    }
+    pub fn assume_dereferenceable(self, addr: Value, bytes: u32, align: u32) -> Inst {
+        self.b.push(InstData::AssumeDereferenceable { addr, bytes, align }, &[])
+    }
+    pub fn call_indirect(self, sig: SigRef, callee: Value, args: &[Value]) -> Inst {
+        let returns = self.b.func.signatures[sig.index()].returns.clone();
+        self.b.push(InstData::CallIndirect { sig, callee, args: args.to_vec() }, &returns)
     }
 
     pub fn jump(self, block: Block, args: &[BlockArg]) -> Inst {

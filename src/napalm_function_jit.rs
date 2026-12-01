@@ -288,28 +288,7 @@ fn wf_lir_unit(ir: &wf_ir::WfFunction, fast_alloc: Option<GcFastAllocationInfo>,
     WfLirUnit { body: optimized_lir(body), entry: optimized_lir(entry) }
 }
 
-/// Run the LIR pipeline; a function the pipeline left invalid (a pass bug)
-/// is used unoptimized instead, and reported under `NAPALM_JIT_EVENTS`.
-fn optimized_lir(function: lir::Function) -> lir::Function {
-    let dump = std::env::var_os("NAPALM_LIR_DUMP").is_some();
-    if dump { eprintln!("[napalm-lir] before optimization:\n{function}"); }
-    let mut optimized = function.clone();
-    match lir::optimizing::optimize(&mut optimized) {
-        Ok(()) => {
-            if dump { eprintln!("[napalm-lir] after optimization:\n{optimized}"); }
-            optimized
-        }
-        Err(error) => {
-            // Validation runs (`NAPALM_LIR_VERIFY=1`) must not hide pass bugs.
-            assert!(std::env::var_os("NAPALM_LIR_VERIFY").is_none(), "LIR optimization failed: {error}");
-            if std::env::var_os("NAPALM_JIT_EVENTS").is_some() {
-                eprintln!("[napalm-lir] optimization of {} failed, using it unoptimized: {error}", function.name);
-            }
-            debug_assert!(false, "LIR optimization failed: {error}");
-            function
-        }
-    }
-}
+fn optimized_lir(function: lir::Function) -> lir::Function { lir::optimizing::optimized(function) }
 
 /// Host-ABI entry trampoline `(vm, regs) -> i64`: the interpreter-built frame
 /// holds the arguments at their entry registers; the chain depth starts at
@@ -734,7 +713,7 @@ impl WfCodegen {
             let target_config = self.module.target_config();
             let (module, helpers) = (&mut self.module, &self.helpers);
             let mut b = FunctionBuilder::new(&mut self.context.func, &mut self.function_context);
-            lir::cranelift::emit(function, &mut b, |_, data, b| {
+            lir::cranelift::emit(function, &mut b, target_config.default_call_conv, |_, data, b| {
                 let callee = match &data.target {
                     lir::FuncTarget::Local(name) if name == WF_BODY_SYMBOL => body_id,
                     _ => *helpers.get(data.name.as_str())

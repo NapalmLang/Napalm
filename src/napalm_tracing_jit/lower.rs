@@ -88,7 +88,7 @@ pub(crate) struct CraneliftLoweringState<'a, 'p> {
     factory_probe_signature: SigRef,
     factory_commit_signature: SigRef,
     heap_barrier_signature: SigRef,
-    /// `TraceActivation::list_push`: (runtime, list, value) -> status.
+    /// `TraceActivation::list_push`: (runtime, list, value, entry, object) -> status.
     list_push_signature: SigRef,
     /// `TraceActivation::new_object`: (runtime, tag, id, count, values) -> object.
     new_object_signature: SigRef,
@@ -364,6 +364,9 @@ pub(crate) fn collect_vm_bindings(
         }
         for write in &exit.absolute_writes {
             add(VmBindingKind::ValueAddress, write.address);
+            if let SnapshotValue::Constant(TraceConstant::StableTagged(word)) = write.value {
+                add(VmBindingKind::StableTagged, word);
+            }
         }
     }
 
@@ -777,7 +780,7 @@ pub(crate) fn trace_lir(
         let factory_probe_signature = builder.import_signature(host(&[i64_, i32_, i32_], &[i32_]));
         let factory_commit_signature = builder.import_signature(host(&[i64_, i32_, i32_, i32_, i64_], &[i32_]));
         let heap_barrier_signature = builder.import_signature(host(&[i64_, i64_, i64_], &[]));
-        let list_push_signature = builder.import_signature(host(&[i64_, i64_, i64_], &[i32_]));
+        let list_push_signature = builder.import_signature(host(&[i64_, i64_, i64_, i64_, i64_], &[i32_]));
         let new_object_signature = builder.import_signature(host(&[i64_, i32_, i64_, i32_, i64_], &[i64_]));
         // Pure math (libm-style, no observable state), registered with LLVM
         // by name (`llvm_symbol_table`).
@@ -2226,7 +2229,12 @@ impl CraneliftLoweringState<'_, '_> {
         exit: SideExitId,
     ) -> Result<Value, TracingJitError> {
         let number = self.guard_numeric(tagged, exit)?;
+        self.f64_to_uint32(number, exit)
+    }
 
+    /// `number` as a UInt32, exiting unless it is an exact integer in
+    /// [0, 2^32) (-0 converts to 0, as ToUInt32 does).
+    fn f64_to_uint32(&mut self, number: Value, exit: SideExitId) -> Result<Value, TracingJitError> {
         let zero = self.builder.ins().f64const(f64::from_bits(0.0f64.to_bits()));
         let max = self.builder.ins().f64const(f64::from_bits((u32::MAX as f64).to_bits()));
         let ge_zero = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, number, zero);
@@ -2343,6 +2351,28 @@ impl CraneliftLoweringState<'_, '_> {
         &mut self,
         plan: &CompiledExitPlan,
     ) -> Result<(), TracingJitError> {
+        // An exit stub ends in a return or a jump to another member: it
+        // dominates nothing that follows. A value first lowered while
+        // materializing it (an entry value only its snapshot names, e.g. the
+        // next typed region entry, reached from the previous entry's guard)
+        // must not stay cached for the hot path.
+        let saved_values = self.values.to_vec();
+        let saved_addresses = self.heap_addresses.to_vec();
+        let result = self.materialize_exit_stub(plan);
+        let lowered_here = saved_values.iter().zip(self.values.iter()).any(|(before, after)| before.is_none() && after.is_some());
+        self.values.copy_from_slice(&saved_values);
+        self.heap_addresses.copy_from_slice(&saved_addresses);
+        // In a region that value is typically a typed entry read inside the
+        // previous entry's guard path; lowering it again on the hot path is
+        // correct SSA, but typed region links are not yet proven correct for
+        // that shape: keep such regions out (the traces still run alone).
+        if lowered_here && self.region.is_some() {
+            return Err(self.error("region exit stub needs an entry value the member has not lowered yet"));
+        }
+        result
+    }
+
+    fn materialize_exit_stub(&mut self, plan: &CompiledExitPlan) -> Result<(), TracingJitError> {
         if !plan.native_linkable {
             return self.materialize_side_exit(plan);
         }
@@ -2553,16 +2583,33 @@ impl CraneliftLoweringState<'_, '_> {
     /// Store the module variables the loop kept in phis back to their VM
     /// slots. Exit blocks are cold: the slot address is read from the current
     /// relocation table, never from (or into) the binding cache.
+    /// Sunk objects and runtime-owned constants are left to Rust.
     fn store_absolute_writes(&mut self, plan: &CompiledExitPlan) -> Result<(), TracingJitError> {
-        for &(address, index) in &plan.absolute_writes {
-            let dynamic = plan
-                .dynamic_values
-                .get(index as usize)
-                .copied()
-                .ok_or_else(|| self.error("side-exit dynamic value index out of bounds"))?;
-            let source_rep = self.value_rep(dynamic.value)?;
-            let value = self.lower_value(dynamic.value)?;
-            let word = self.materialize_exit_word(value, source_rep, TraceRep::Tagged)?;
+        for &(address, source) in &plan.absolute_writes {
+            let word = match source {
+                ExitWriteSource::Dynamic(index) => {
+                    let dynamic = plan
+                        .dynamic_values
+                        .get(index as usize)
+                        .copied()
+                        .ok_or_else(|| self.error("side-exit dynamic value index out of bounds"))?;
+                    let source_rep = self.value_rep(dynamic.value)?;
+                    let value = self.lower_value(dynamic.value)?;
+                    self.materialize_exit_word(value, source_rep, TraceRep::Tagged)?
+                }
+                ExitWriteSource::Constant(constant) => {
+                    let source_rep = match constant {
+                        TraceConstant::Int32(_) => TraceRep::Int32,
+                        TraceConstant::F64Bits(_) => TraceRep::F64,
+                        TraceConstant::Null | TraceConstant::Bool(_) | TraceConstant::NumBits(_)
+                        | TraceConstant::StableTagged(_) => TraceRep::Tagged,
+                        TraceConstant::String(_) | TraceConstant::BuiltinClass(_) => continue,
+                    };
+                    let value = self.lower_constant(constant)?;
+                    self.materialize_exit_word(value, source_rep, TraceRep::Tagged)?
+                }
+                ExitWriteSource::Virtual(_) => continue,
+            };
             let pointer = self.vm_binding_word_uncached(VmBindingKind::ValueAddress, address)?;
             let flags = self.absolute_mem(address);
             self.builder.ins().store(flags, word, pointer, 0);
@@ -4718,6 +4765,20 @@ impl CraneliftLoweringState<'_, '_> {
                 self.cache_value(one_result(node)?, number);
             }
 
+            F64ToUInt32 { value, exit } => {
+                let number = self.lower_value(*value)?;
+                let result = self.f64_to_uint32(number, *exit)?;
+                self.cache_value(one_result(node)?, result);
+            }
+
+            Int32ToUInt32 { value, exit } => {
+                let integer = self.lower_value(*value)?;
+                let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, integer, 0);
+                self.emit_side_exit(*exit, negative)?;
+                // Same bits: a non-negative Int32 is that UInt32.
+                self.cache_value(one_result(node)?, integer);
+            }
+
             F64ToInt32 { value, exit } => {
                 let number = self.lower_value(*value)?;
 
@@ -5039,14 +5100,15 @@ impl CraneliftLoweringState<'_, '_> {
             HeapListPush { list, value, exit } => {
                 let tagged_list = self.lower_value(*list)?;
                 let tagged_value = self.lower_value(*value)?;
-                // Plain-List proof (shared Lists publish an invalid kind).
-                self.heap_entry_for_value(*list, TraceHeapKind::List, *exit)?;
+                // Plain-List proof (shared Lists publish an invalid kind); the
+                // helper gets the resolved entry and object (no handle lookups).
+                let (entry, owner_address) = self.heap_entry_for_value(*list, TraceHeapKind::List, *exit)?;
                 let callee = self.list_push_callee();
                 let runtime = self.runtime_context();
                 let call = self.builder.ins().call_indirect(
                     self.list_push_signature,
                     callee,
-                    &[runtime, tagged_list, tagged_value],
+                    &[runtime, tagged_list, tagged_value, entry, owner_address],
                 );
                 let status = self.builder.inst_results(call)[0];
                 // Nonzero: nothing happened; the exit replays the Invoke.

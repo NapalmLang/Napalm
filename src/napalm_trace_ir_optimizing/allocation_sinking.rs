@@ -83,6 +83,8 @@ struct SinkPlan {
     /// Field state at the end of the body (the carried phis' backedges).
     end_state: Vec<TraceValueId>,
     carried: Option<Carried>,
+    /// Unread loop phis whose backedge is the object: removed with it.
+    dead_phis: Vec<TraceValueId>,
 }
 
 /// `field` as a value of representation `rep`, if no conversion is needed
@@ -110,10 +112,14 @@ fn is_constant(trace: &Trace, value: TraceValueId) -> bool {
     )
 }
 
+/// The exit writes the object to a register or a VM slot (a promoted module
+/// variable).
 fn names(trace: &Trace, exit: &SideExit, tagged: &HashSet<TraceValueId>) -> bool {
-    exit.frames.iter().flat_map(|frame| &frame.writes).any(|write| {
-        matches!(write.value, SnapshotValue::Value(value) if tagged.contains(&trace.canonical_value(value)))
-    })
+    let named = |value: &SnapshotValue| {
+        matches!(*value, SnapshotValue::Value(value) if tagged.contains(&trace.canonical_value(value)))
+    };
+    exit.frames.iter().flat_map(|frame| &frame.writes).any(|write| named(&write.value))
+        || exit.absolute_writes.iter().any(|write| named(&write.value))
 }
 
 /// Exits some remaining node (or the loop itself) can still take.
@@ -259,13 +265,20 @@ fn analyze(trace: &Trace, alloc: usize, body: &[usize]) -> Option<SinkPlan> {
         }
     }
 
-    // A loop phi may carry the object into the next iteration.
+    // A loop phi may carry the object into the next iteration. Phis nothing
+    // reads (a scratch register the recorder made loop-carried; dead code
+    // elimination only runs at the end) go away with the object.
     let mut carried_phi = None;
+    let mut dead_phis = Vec::new();
     for phi in &trace.loop_phis {
         if tagged.contains(&canonical(phi.initial)) {
             return None;
         }
         if phi.backedge.is_some_and(|value| tagged.contains(&canonical(value))) {
+            if !phi_is_read(trace, phi.value) {
+                dead_phis.push(phi.value);
+                continue;
+            }
             if carried_phi.is_some() || phi.rep != TraceRep::Tagged {
                 return None;
             }
@@ -316,6 +329,25 @@ fn analyze(trace: &Trace, alloc: usize, body: &[usize]) -> Option<SinkPlan> {
         dead_exits,
         end_state: state,
         carried,
+        dead_phis,
+    })
+}
+
+/// Something reads loop phi `phi`: a node, an exit, the terminator or another
+/// phi.
+fn phi_is_read(trace: &Trace, phi: TraceValueId) -> bool {
+    let phi = trace.canonical_value(phi);
+    let is_phi = |value: TraceValueId| trace.canonical_value(value) == phi;
+    let mut read = false;
+    for node in &trace.nodes {
+        node.kind.clone().visit_operands(|value| read |= is_phi(*value));
+    }
+    for exit in &trace.exits {
+        exit.for_each_value(|value| read |= is_phi(value));
+    }
+    read || trace.loop_phis.iter().any(|other| {
+        trace.canonical_value(other.value) != phi
+            && (is_phi(other.initial) || other.backedge.is_some_and(is_phi))
     })
 }
 
@@ -428,11 +460,12 @@ fn replace_writes(trace: &mut Trace, exit: usize, tagged: &HashSet<TraceValueId>
     let canonical: Vec<TraceValueId> = (0..trace.values.len())
         .map(|index| trace.canonical_value(TraceValueId(index as u32)))
         .collect();
-    for frame in &mut trace.exits[exit].frames {
-        for write in &mut frame.writes {
-            if matches!(write.value, SnapshotValue::Value(value) if tagged.contains(&canonical[value.0 as usize])) {
-                write.value = replacement;
-            }
+    let exit = &mut trace.exits[exit];
+    let values = exit.frames.iter_mut().flat_map(|frame| frame.writes.iter_mut().map(|write| &mut write.value))
+        .chain(exit.absolute_writes.iter_mut().map(|write| &mut write.value));
+    for value in values {
+        if matches!(*value, SnapshotValue::Value(named) if tagged.contains(&canonical[named.0 as usize])) {
+            *value = replacement;
         }
     }
 }
@@ -470,6 +503,9 @@ fn apply(trace: &mut Trace, alloc: usize, plan: SinkPlan) {
         trace.nodes[node].kind = TraceInst::Nop;
     }
     trace.nodes[alloc].kind = TraceInst::Nop;
+    trace.loop_phis.retain(|phi| !plan.dead_phis.contains(&phi.value));
+    let mut removed_phis = plan.dead_phis.clone();
+    removed_phis.extend(plan.carried.as_ref().map(|carried| carried.phi));
     for (result, value) in plan.loads {
         alias_value(trace, result, value);
     }
@@ -538,6 +574,20 @@ fn apply(trace: &mut Trace, alloc: usize, plan: SinkPlan) {
                 let initial = entry.initial;
                 trace.loop_phis.remove(position);
                 alias_value(trace, phi, initial);
+            }
+        }
+    }
+    // As in DeadCodeElimination: a dead alias of a removed phi (a forwarded
+    // read of the carried object) must not keep declaring it.
+    let removed: Vec<TraceValueId> = removed_phis.iter().map(|&phi| trace.canonical_value(phi)).collect();
+    if !removed.is_empty() {
+        let canonical: Vec<TraceValueId> = (0..trace.values.len())
+            .map(|index| trace.canonical_value(TraceValueId(index as u32)))
+            .collect();
+        for node in &mut trace.nodes {
+            if matches!(node.kind, TraceInst::Nop) {
+                node.results.retain(|value| !(removed.contains(&canonical[value.0 as usize])
+                    && matches!(trace.values[value.0 as usize].origin, TraceValueOrigin::Alias(_))));
             }
         }
     }

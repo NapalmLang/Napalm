@@ -264,3 +264,107 @@ fn napalm_jit_loop_variables_feeding_each_other_keep_tagged_backedges() {
     assert_eq!(source_result(&vm), source_result(&baseline));
     assert!(vm.jit_stats().unwrap().native_iterations > 1000, "{:?}", vm.jit_stats());
 }
+
+/// Native `list.push` (resolved sidecar entry and object, no handle lookups):
+/// growth, heap values under collection pressure (young-value barrier), and
+/// a List with a contract (checked path, same error as the interpreter).
+#[test]
+fn napalm_jit_native_list_push_matches_the_interpreter() {
+    for source in [
+        "function build() { const xs = []; for (let i = 0; i < 30000; i++) { xs.push(i * 2); }
+                            let s = 0; for (const x of xs) { s += x; } return s + xs.length; }
+         const result = build();",
+        "class P { constructor(v) { this.v = v; } }
+         const keep = [];
+         function build() { for (let i = 0; i < 40000; i++) { keep.push(new P(i)); keep.push('s' + (i % 7)); }
+                            let s = 0; for (let i = 0; i < keep.length; i += 2) { s += keep[i].v; } return s + keep.length; }
+         const result = build();",
+    ] {
+        let (program, entry, manifest) = compile_typescript_module(source);
+        let mut baseline = source_vm(&program, &manifest);
+        baseline.set_jit_options(None);
+        baseline.run_module(entry).unwrap();
+        let mut vm = source_vm(&program, &manifest);
+        vm.run_module(entry).unwrap();
+        assert_eq!(source_result(&vm), source_result(&baseline), "{source}");
+        assert!(vm.jit_stats().unwrap().native_iterations > 1000, "{source}");
+    }
+    let contracted = "const xs: number[] = [];
+                      function fill(bad) { for (let i = 0; i < 5000; i++) { xs.push(i < 4000 ? i : bad); } return xs.length; }
+                      const result = fill('not a number');";
+    let (program, entry, manifest) = compile_typescript_module(contracted);
+    let mut baseline = source_vm(&program, &manifest);
+    baseline.set_jit_options(None);
+    let expected = baseline.run_module(entry).expect_err("the contract rejects the string");
+    let mut vm = source_vm(&program, &manifest);
+    let error = vm.run_module(entry).expect_err("the contract rejects the string natively too");
+    assert_eq!(error.message, expected.message);
+}
+
+/// An object carried in a module variable (`acc = new V(...)`, `acc =
+/// acc.add(u)` at top level) is scalar-replaced like a register's: exits
+/// mid-iteration materialize it into the variable, the first iteration hands
+/// back the very object the loop was entered with, and code after the loop
+/// sees an ordinary object.
+#[test]
+fn napalm_jit_objects_carried_in_module_variables_match_the_interpreter() {
+    for source in [
+        "class V { constructor(x, y) { this.x = x; this.y = y; } add(o) { return new V(this.x + o.x, this.y + o.y); } }
+         let acc = new V(0, 0); const u = new V(1, 2);
+         for (let i = 0; i < 20000; i++) { acc = acc.add(u); }
+         const result = acc.x * 1000 + acc.y;",
+        // A branch taken once leaves mid-iteration, after the new object.
+        "class V { constructor(x, y) { this.x = x; this.y = y; } }
+         let acc = new V(0, 0); let seen = null;
+         for (let i = 0; i < 20000; i++) { acc = new V(acc.x + 1, i); if (i == 15000) { seen = acc; } }
+         const result = acc.x + seen.y * 2;",
+        // Identity of the entry object survives a first-iteration exit.
+        "class V { constructor(x) { this.x = x; } }
+         const start = new V(5); let acc = start; let same = 0;
+         for (let r = 0; r < 300; r++) {
+             acc = start;
+             for (let i = 0; i < 50; i++) { if (i == 0 && acc === start) { same++; } acc = new V(acc.x + 1); }
+         }
+         const result = acc.x + same;",
+    ] {
+        let (program, entry, manifest) = compile_typescript_module(source);
+        let mut baseline = source_vm(&program, &manifest);
+        baseline.set_jit_options(None);
+        baseline.run_module(entry).unwrap();
+        let mut vm = source_vm(&program, &manifest);
+        vm.run_module(entry).unwrap();
+        assert_eq!(source_result(&vm), source_result(&baseline), "{source}");
+        let stats = vm.jit_stats().unwrap();
+        assert!(stats.native_iterations > 1000, "{source}\n{stats:?}");
+    }
+}
+
+/// A Num loop counter used by bitwise operators and `%` becomes an Int32
+/// induction variable (`F64ToUInt32` / `Int32ToUInt32`). Negative values
+/// leave through the bitwise check (the interpreter applies ToInt32) and `%`
+/// keeps its f64 sign rules (-0).
+#[test]
+fn napalm_jit_integer_counters_with_bitwise_and_remainder_match_the_interpreter() {
+    for (source, native) in [
+        ("function run() { let s = 0; for (let i = 0; i < 20000; i++) { s += (i % 7) * 0.5 - (i & 3); } return s; }
+         const result = run();", true),
+        ("let s = 0; for (let i = 0; i < 20000; i++) { s += (i % 7) * 0.5 - (i & 3); }
+         const result = s;", true),
+        // Starts negative: the bitwise view exits until i >= 0.
+        ("function run() { let s = 0; for (let i = -300; i < 6000; i++) { s += (i | 1) + (i & 6) + (i % 5); } return s; }
+         const result = run();", true),
+        // -7 % 7 is -0: 1 / (-0) is -Infinity. Always negative: the bitwise
+        // view exits every time (the interpreter applies ToInt32).
+        ("function run() { let s = 0; for (let i = -6000; i < 0; i++) { const r = i % 7; s += (1 / (r == 0 ? r : 1)) > 0 ? 1 : 2; s += i & 1; } return s; }
+         const result = run();", false),
+    ] {
+        let (program, entry, manifest) = compile_typescript_module(source);
+        let mut baseline = source_vm(&program, &manifest);
+        baseline.set_jit_options(None);
+        baseline.run_module(entry).unwrap();
+        let mut vm = source_vm(&program, &manifest);
+        vm.run_module(entry).unwrap();
+        assert_eq!(source_result(&vm), source_result(&baseline), "{source}");
+        if native { assert!(vm.jit_stats().unwrap().native_iterations > 1000, "{source}"); }
+    }
+}

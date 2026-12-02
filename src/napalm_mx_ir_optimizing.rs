@@ -78,7 +78,7 @@ impl QueryOptimization for QueryOptimizationBundle {
         let mut properties = PropertyAnalysis::default();
 
         // Phase 1: expression and local relational fixed point.
-        for _ in 0..3 {
+        for _ in 0..2 {
             let mut round = false;
             round |= expressions.optimize_query(query, catalog);
             round |= cse.optimize_query(query, catalog);
@@ -98,7 +98,7 @@ impl QueryOptimization for QueryOptimizationBundle {
         // down and shrink rows before access selection. Join-derived constraints are
         // intentionally exposed while children are still logical TableScan/Filter
         // trees so the ordinary access-path selector can consume them later.
-        for _ in 0..3 {
+        for _ in 0..2 {
             let mut round = false;
             round |= outer_join.optimize_query(query, catalog);
             round |= pushdown.optimize_query(query, catalog);
@@ -144,7 +144,7 @@ impl QueryOptimization for QueryOptimizationBundle {
 
         // Phase 4: exploit physical order/cardinality, fuse scan pipelines, prune
         // decoded fields aggressively and lower joins/writes.
-        for _ in 0..3 {
+        for _ in 0..2 {
             let mut round = false;
             round |= properties.optimize_query(query, catalog);
             round |= scan_fusion.optimize_query(query, catalog);

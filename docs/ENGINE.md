@@ -552,7 +552,7 @@ The current Trace optimizer includes a broad set of loop/speculation passes, inc
 
 - canonicalization and copy cleanup;
 - box/guard cancellation;
-- loop representation promotion (`f64`, signed `i32`, unsigned `u32` loop phis);
+- loop representation promotion (`f64`, signed `i32`, unsigned `u32` loop phis). A Num counter used by bitwise operators also unboxes: `GuardUInt32` becomes `F64ToUInt32` (the check without the tag test). Integer induction speculation then counts that use as integer evidence, so `i` becomes an `i32` phi and `F64ToUInt32(Int32ToF64(i))` folds to `Int32ToUInt32(i)` (exit if negative). `numeric` (`(i % 7) * 0.5 - (i & 3)`): 85 → 31 ms;
 - sparse conditional constant propagation (SCCP);
 - induction-variable simplification;
 - class/type propagation;
@@ -588,7 +588,7 @@ Conditions:
 
 The object-creating super-instructions (`NewObjectWithProperties`, `NewObjectEmpty`, `NewObjectShape`, `NewInterfaceOrTypeObject` without a structural contract) and the `NewClassInstance` shell are recorded as `TraceInst::NewObject`. Literals and `new C()` inside inlined bodies are recorded the same way; their constructor is inlined against the fresh instance. There is no runtime boundary, so surrounding SSA values and loop phis survive. The supported objects are shaped Maps and class instances with at most 4 inline slots.
 
-Native code allocates only through the TLAB fast path, via the non-safepointing `TraceActivation::new_object` helper. When the TLAB is exhausted, the node's side exit replays the allocating bytecode in the interpreter.
+Native code allocates through the non-safepointing `TraceActivation::new_object` helper. It bumps the TLAB and refills it from the space without a safepoint. Only when the heap needs a collection (or handle IDs run out) does the node's side exit replay the allocating bytecode in the interpreter.
 
 `AllocationSinking` (escape analysis plus scalar replacement over the linear trace body) removes every `NewObject` whose uses are limited to:
 
@@ -603,7 +603,17 @@ Exits that still need a sunk object list it in `SideExit::virtuals`, with its fi
 
 A loop-carried instance (`acc = acc.add(v)`) becomes one phi per field. The initial field values are loaded once in the preheader, after a class guard on the entry object. This requires that the body writes no other instance fields and makes no runtime calls. A flag phi marks the first iteration, and exits taken during it hand back the entry object itself instead of a copy, so identity is preserved.
 
-Not sunk yet: objects stored into other objects, objects written to module variables (`StoreAbsoluteValue`), and nested sunk objects.
+Module variables work too:
+
+- `AbsoluteSlotPromotion` runs first and turns a module variable into a loop phi.
+- An object carried in a module variable is then sunk like one carried in a register.
+- Exits materialize it into the variable's slot (`SideExit::absolute_writes` may hold a `Virtual`, stored by Rust after allocation).
+- Unread phis that also carry the object (a scratch register the recorder made loop-carried) are removed with it.
+- Return registers (`RET0/RET1`) are pruned from exit snapshots unless the resume point is a `MoveFromRet` that reads them. No GC map marks them live, so their value never survives past the instructions right after the call.
+
+Measured: top-level `acc = acc.add(u)` (`methods`) 169 → 13 ms (Node 22 ms); `acc = new V(...)` (`alloc_only`) 167 → 12 ms.
+
+Not sunk yet: objects stored into other objects, and nested sunk objects.
 
 `NAPALM_TRACE_ALLOC=0` disables trace allocation (A/B measurements). `NAPALM_JIT_STATS` reports `sunk_allocations` and `materialized_objects`.
 
@@ -614,6 +624,7 @@ Selected hot heap operations lower directly to Cranelift instead of invoking the
 - instance-field load/store;
 - captured-cell load/store;
 - List length/get/set;
+- `list.push`: the helper receives the List's sidecar entry and object address, already proven by the kind guard. It pushes, applies the young-value barrier and updates the sidecar's `data`/`len` without any handle lookup. Only a List with contracts takes the checked path. Push loops: 50 → 28 ms (Node 20 ms). A fully native push would need a `#[repr(C)]` element buffer instead of `Vec<Value>`.
 - Map length;
 - String length;
 - read/write barrier interactions where legal.
@@ -645,6 +656,7 @@ Full GC/frame-changing runtime calls remain hard synchronization epochs.
 - **Shape guard hoisting.** In an epoch-free loop, the shape guard of a shaped-Map load that opens the body moves to the preheader.
 - **PIC loads with one slot.** When every shape of a polymorphic Map load uses the same slot, the load uses that slot's alias region and forwarding.
 - **`nsw` marks.** Trace IR's proven no-signed-wrap operations carry them.
+- **Exit stubs never seed the value cache.** A stub ends in a return or a jump to another member, so it dominates nothing after it. Values first lowered while materializing one are dropped from the cache afterwards. In a region, such a value is a typed entry read inside the previous entry's guard path, and the region is rejected for now: the traces run alone. The typed-link path for that shape loops at run time once compiled (pending fix). Before this, the stub's value leaked into the hot path: invalid SSA that the Cranelift verifier rejects, and that crashed the egraph pass without the verifier (sync compilation).
 
 **Not ported:** the old emitter's lifetime markers. LIR keeps loop state in SSA values instead of stack slots, so there is nothing to mark.
 

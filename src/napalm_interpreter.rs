@@ -22117,7 +22117,47 @@ unsafe extern "C" fn trace_heap_write_barrier(runtime: *mut std::ffi::c_void, ob
 /// changed when the baseline Invoke must run instead: not a List, a shared
 /// List (mutated under its VM mutex by the interpreter only), or a contract
 /// violation (the Invoke reports it).
-unsafe extern "C" fn trace_list_push(runtime: *mut std::ffi::c_void, list: u64, item: u64) -> u32 {
+/// `TraceActivation::list_push`. The trace proved a plain, unshared List and
+/// passes its sidecar entry and current object address (valid until the next
+/// safepoint; none happens here): one push, the young-value barrier and the
+/// sidecar's `data`/`len`, with no handle resolution. A List with contracts
+/// takes the checked path.
+unsafe extern "C" fn trace_list_push(
+    runtime: *mut std::ffi::c_void,
+    list: u64,
+    item: u64,
+    entry: usize,
+    owner: usize,
+) -> u32 {
+    // SAFETY: the trace passes this VM's sidecar entry of `list`.
+    let entry = unsafe { &*(entry as *const HandleEntry) };
+    if entry.has_contract.load(Ordering::Relaxed) != 0 {
+        return unsafe { trace_list_push_checked(runtime, list, item) };
+    }
+    let vm = unsafe { &mut *(runtime as *mut Interpreter<'_>) };
+    let item = Value::from_word(RegisterWord(item));
+    // SAFETY: the current address of a live List of this VM (see above).
+    let owner = unsafe { GcObject::from_address(owner) };
+    if item.is_heap() {
+        vm.heap.remember_store(owner, item);
+    }
+    let HeapObject::List(elements) = (unsafe { &mut managed_object_mut(owner).object }) else {
+        return 1;
+    };
+    let capacity = elements.capacity();
+    elements.push(item);
+    let (data, len, grown) = (elements.as_ptr() as usize, elements.len(), elements.capacity());
+    if grown != capacity {
+        unsafe { vm.heap.mutator.set_external_bytes(owner, grown * std::mem::size_of::<Value>()) };
+    }
+    entry.data.store(data, Ordering::Relaxed);
+    entry.len.store(len, Ordering::Relaxed);
+    0
+}
+
+/// The fully checked native `list.push`: shared/kind checks, structural
+/// contracts, barrier and sidecar refresh through the handle table.
+unsafe fn trace_list_push_checked(runtime: *mut std::ffi::c_void, list: u64, item: u64) -> u32 {
     let vm = unsafe { &mut *(runtime as *mut Interpreter<'_>) };
     let list = Value::from_word(RegisterWord(list));
     let item = Value::from_word(RegisterWord(item));

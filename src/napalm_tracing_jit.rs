@@ -207,7 +207,7 @@ unsafe extern "C" fn test_factory_probe(_: *mut TraceActivation, _: u32, _: u32)
 unsafe extern "C" fn test_factory_commit(_: *mut TraceActivation, _: u32, _: u32, _: u32, _: u64) -> u32 { 1 }
 /// Test harness `list_push`: always declines (the trace takes its exit).
 #[cfg(test)]
-unsafe extern "C" fn test_list_push(_: *mut c_void, _: u64, _: u64) -> u32 { 1 }
+unsafe extern "C" fn test_list_push(_: *mut c_void, _: u64, _: u64, _: usize, _: usize) -> u32 { 1 }
 
 
 // =============================================================================
@@ -455,8 +455,10 @@ pub struct TraceActivation {
     pub factory_probe: NativeFactoryProbeFn,
     pub factory_commit: NativeFactoryCommitFn,
     /// `list.push(value)` without a runtime boundary (see `TraceInst::HeapListPush`).
-    /// Returns 0 once pushed; nonzero, with nothing changed, when the push needs
-    /// the baseline Invoke (not a plain List, contract violation, shared list).
+    /// The trace passes the List's sidecar entry and current object address,
+    /// both proven in this epoch (plain, unshared List). Returns 0 once pushed;
+    /// nonzero, with nothing changed, when the push needs the baseline Invoke
+    /// (contract violation).
     pub list_push: NativeListPushFn,
     /// `TraceInst::NewObject`: allocate from the TLAB without a safepoint.
     /// Arguments: runtime, kind tag (0 shaped Map, 1 instance), relocated
@@ -551,8 +553,9 @@ pub type NativeDispatcherFn = unsafe extern "C" fn(*mut TraceActivation) -> u32;
 pub type RuntimeTraceFn = unsafe extern "C" fn(*mut TraceActivation, u32, u32, u32) -> u32;
 pub type NativeFactoryProbeFn = unsafe extern "C" fn(*mut TraceActivation, u32, u32) -> u32;
 pub type NativeFactoryCommitFn = unsafe extern "C" fn(*mut TraceActivation, u32, u32, u32, u64) -> u32;
-/// `(runtime, list word, value word) -> status`, see `TraceActivation::list_push`.
-pub type NativeListPushFn = unsafe extern "C" fn(*mut c_void, u64, u64) -> u32;
+/// `(runtime, list word, value word, sidecar entry, list object address) ->
+/// status`, see `TraceActivation::list_push`.
+pub type NativeListPushFn = unsafe extern "C" fn(*mut c_void, u64, u64, usize, usize) -> u32;
 pub type NativeNewObjectFn = unsafe extern "C" fn(*mut c_void, u32, u64, u32, *const u64) -> u64;
 
 /// `TraceActivation::new_object` kind tags.
@@ -7246,19 +7249,20 @@ fn prune_dead_snapshot_writes(program: &BytecodeProgram, trace: &mut Trace) {
     let mut pruned = 0usize;
     for exit in &mut trace.exits {
         let ExitTarget::Interpreter(location) = exit.target else { continue; };
-        let Some(live) = program
-            .function(location.function)
-            .and_then(|function| function.chunk.live_registers_at(location.pc))
-        else {
+        let Some(function) = program.function(location.function) else { continue };
+        let Some(live) = function.chunk.live_registers_at(location.pc) else {
             // Missing metadata must be conservative: preserve the whole snapshot.
             continue;
         };
+        // Only the resumed frame's return registers can be judged here.
+        let single_frame = exit.frames.len() == 1;
 
         for frame in &mut exit.frames {
             let before = frame.writes.len();
             frame.writes.retain(|write| match write.slot {
                 FrameSlot::General(reg) => live.general_is_live(reg),
-                // ARG/RET/special banks do not currently have SSA-allocation
+                FrameSlot::Return(reg) if single_frame => return_register_read_at(&function.chunk.code, location.pc, reg),
+                // ARG/special banks do not currently have SSA-allocation
                 // liveness metadata. Keep them conservatively.
                 FrameSlot::Argument(_) | FrameSlot::Return(_) | FrameSlot::Special(_) => true,
             });
@@ -7266,6 +7270,29 @@ fn prune_dead_snapshot_writes(program: &BytecodeProgram, trace: &mut Trace) {
         }
     }
     trace.stats.pruned_snapshot_writes = trace.stats.pruned_snapshot_writes.saturating_add(pruned);
+}
+
+/// Whether resuming at `pc` may read return register `reg`. Return registers
+/// only carry a call's result to the `MoveFromRet` instructions right after
+/// it: no GC map ever marks them live, so their value cannot survive to any
+/// later instruction. They are live at `pc` only within that run of
+/// `MoveFromRet`s.
+fn return_register_read_at(code: &[crate::napalm_bytecode::Word], pc: BytecodePc, reg: ReturnReg) -> bool {
+    let mut at = pc.0 as usize;
+    while let Some(&word) = code.get(at) {
+        if word.opcode() != Some(Opcode::MoveFromRet) {
+            return false;
+        }
+        if word.b() == reg.0 {
+            return true;
+        }
+        match crate::napalm_bytecode::instruction_word_len(word) {
+            Ok(len) => at += len,
+            // Undecodable: stay conservative.
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 enum RecordOutcome {
@@ -7388,9 +7415,11 @@ struct CompiledExitPlan {
     /// Words stored for sunk-object materialization: (index into
     /// `TraceActivation::exit_virtual_words`, source).
     virtual_words: Vec<(u16, ExitVirtualWord)>,
-    /// VM value slots the exit writes: (absolute address, `dynamic_values`
-    /// index of the tagged word). Native exit code stores them.
-    absolute_writes: Vec<(u64, u16)>,
+    /// VM value slots the exit writes, as tagged words: (absolute address,
+    /// source). Native exit code stores dynamic values and reconstructible
+    /// constants; Rust stores sunk objects (after materializing them) and
+    /// runtime-owned constants.
+    absolute_writes: Vec<(u64, ExitWriteSource)>,
     /// Runtime-owned String/BuiltinClass constants cannot be reconstructed by
     /// generated code, so exits containing them keep manager-level stitching.
     /// Neither can sunk objects: allocating them needs the VM.
@@ -7458,13 +7487,12 @@ impl CompiledExitPlan {
 
         let mut absolute_writes = Vec::with_capacity(exit.absolute_writes.len());
         for write in &exit.absolute_writes {
-            let SnapshotValue::Value(value) = write.value else {
-                return Err(TracingJitError::CraneliftLowering {
-                    trace: trace.id,
-                    message: "side exit writes a VM slot from a non-SSA value".to_owned(),
-                });
+            let source = match write.value {
+                SnapshotValue::Constant(constant) => ExitWriteSource::Constant(constant),
+                SnapshotValue::Value(value) => ExitWriteSource::Dynamic(dynamic(value, TraceRep::Tagged)?),
+                SnapshotValue::Virtual(index) => ExitWriteSource::Virtual(index),
             };
-            absolute_writes.push((write.address, dynamic(value, TraceRep::Tagged)?));
+            absolute_writes.push((write.address, source));
         }
 
         if virtual_word_count(&exit.virtuals) > TRACE_EXIT_VIRTUAL_WORDS {
@@ -7486,12 +7514,10 @@ impl CompiledExitPlan {
             }
         }
 
-        let native_linkable = exit.virtuals.is_empty() && writes.iter().all(|write| {
-            !matches!(
-                write.source,
-                ExitWriteSource::Constant(TraceConstant::String(_) | TraceConstant::BuiltinClass(_))
-            )
-        });
+        let native_linkable = exit.virtuals.is_empty()
+            && writes.iter().map(|write| write.source).chain(absolute_writes.iter().map(|&(_, source)| source)).all(|source| {
+                !matches!(source, ExitWriteSource::Constant(TraceConstant::String(_) | TraceConstant::BuiltinClass(_)))
+            });
 
         Ok(Self {
             id: exit.id,
@@ -7675,6 +7701,17 @@ impl CompiledTrace {
     #[inline]
     fn code_ptr(&self) -> *const u8 {
         self.code_ptr
+    }
+
+    /// Store `word` into the VM value slot recorded at absolute `address`,
+    /// through this worker's relocation word (the slot's local address).
+    fn write_absolute(&self, address: u64, word: RegisterWord) -> bool {
+        let key = VmBindingKey::new(VmBindingKind::ValueAddress, address);
+        let Some(slot) = self.vm_binding_keys.iter().position(|binding| *binding == key) else { return false };
+        let pointer = self.vm_bindings[slot] as *mut u64;
+        // SAFETY: a ValueAddress binding is a lifetime-stable VM value slot.
+        unsafe { pointer.write(word.0) };
+        true
     }
 }
 
@@ -9822,12 +9859,22 @@ impl TracingJit {
                     }
                 }
             }
+            for write in &mut exit.absolute_writes {
+                if let SnapshotValue::Constant(constant) = &mut write.value {
+                    localize_constant(constant);
+                }
+            }
         }
 
         let mut exits = code.exits.clone();
         for plan in &mut exits {
             for write in &mut plan.writes {
                 if let ExitWriteSource::Constant(constant) = &mut write.source {
+                    localize_constant(constant);
+                }
+            }
+            for (_, source) in &mut plan.absolute_writes {
+                if let ExitWriteSource::Constant(constant) = source {
                     localize_constant(constant);
                 }
             }
@@ -11002,6 +11049,15 @@ impl TracingJit {
                     .trace_write_slot(write.slot, value)
                     .map_err(runtime_error)?;
             }
+            // Module variables kept in phis: native code stored the rest.
+            for &(address, source) in &plan.absolute_writes {
+                if let ExitWriteSource::Constant(constant @ (TraceConstant::String(_) | TraceConstant::BuiltinClass(_))) = source {
+                    let value = runtime.trace_materialize_constant(constant).map_err(runtime_error)?;
+                    if !compiled.write_absolute(address, value) {
+                        return Err(TracingJitError::InvalidSideExit { trace: trace_id, exit: activation.exit_id });
+                    }
+                }
+            }
 
             // Sunk allocations last: every other frame write is in place, so
             // the frame is an exact root set while the objects are allocated.
@@ -11057,6 +11113,17 @@ impl TracingJit {
                             exit: activation.exit_id,
                         })?;
                         runtime.trace_write_slot(write.slot, word).map_err(runtime_error)?;
+                    }
+                }
+                for &(address, source) in &plan.absolute_writes {
+                    if let ExitWriteSource::Virtual(index) = source {
+                        let word = *materialized.get(index as usize).ok_or_else(|| TracingJitError::InvalidSideExit {
+                            trace: trace_id,
+                            exit: activation.exit_id,
+                        })?;
+                        if !compiled.write_absolute(address, word) {
+                            return Err(TracingJitError::InvalidSideExit { trace: trace_id, exit: activation.exit_id });
+                        }
                     }
                 }
                 self.stats.materialized_objects = self.stats.materialized_objects.saturating_add(objects.len() as u64);

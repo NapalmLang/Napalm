@@ -54,10 +54,12 @@ fn passes(promote_loop_representations: bool) -> TraceOptimize {
         .with_pass(ConversionSimplification)
         // Remove non-escaping trace allocations before the loop and memory
         // passes, which then see their fields as plain SSA values.
-        .with_pass(AllocationSinking)
-        // After sinking, so an object stored in a module variable still
-        // escapes there; the last canonicalization unboxes the new phis.
+        // Module variables first become loop phis, so allocation sinking sees
+        // an object carried in one (`acc = acc.add(v)` at top level) like a
+        // register's; exits materialize it into the slot. The last
+        // canonicalization unboxes the new numeric phis.
         .with_pass(AbsoluteSlotPromotion)
+        .with_pass(AllocationSinking)
         // Integer IV speculation needs the folded + 1.0 step, so it runs after
         // constant propagation and before the induction/range passes.
         .with_pass(TraceCanonicalization {
@@ -549,16 +551,42 @@ impl TraceCanonicalization {
                         }
                         _ => {}
                     },
-                    TraceInst::GuardUInt32 { value, .. } => {
-                        if let Some((_, TraceInst::BoxUInt32 { value: raw })) =
-                            Self::producer(trace, value)
-                        {
+                    TraceInst::GuardUInt32 { value, exit } => match Self::producer(trace, value) {
+                        Some((_, TraceInst::BoxUInt32 { value: raw })) => {
                             alias_value(trace, result, raw);
                             trace.nodes[index].kind = TraceInst::Nop;
                             trace.stats.eliminated_guards += 1;
                             changed = true;
                         }
-                    }
+                        // As for Int32: the raw f64's exact UInt32 conversion.
+                        Some((_, TraceInst::BoxF64 { value: raw })) => {
+                            trace.nodes[index].kind = TraceInst::F64ToUInt32 { value: raw, exit };
+                            trace.stats.peephole_simplified += 1;
+                            changed = true;
+                        }
+                        Some((_, TraceInst::BoxInt32 { value: raw })) => {
+                            trace.nodes[index].kind = TraceInst::Int32ToUInt32 { value: raw, exit };
+                            trace.stats.peephole_simplified += 1;
+                            changed = true;
+                        }
+                        _ => {}
+                    },
+                    // An Int32 viewed as f64 converts back exactly: only its
+                    // sign decides (an integer IV used by a bitwise operator).
+                    TraceInst::F64ToUInt32 { value, exit } => match Self::producer(trace, value) {
+                        Some((_, TraceInst::Int32ToF64 { value: raw })) => {
+                            trace.nodes[index].kind = TraceInst::Int32ToUInt32 { value: raw, exit };
+                            trace.stats.peephole_simplified += 1;
+                            changed = true;
+                        }
+                        Some((_, TraceInst::UInt32ToF64 { value: raw })) => {
+                            alias_value(trace, result, raw);
+                            trace.nodes[index].kind = TraceInst::Nop;
+                            trace.stats.eliminated_guards += 1;
+                            changed = true;
+                        }
+                        _ => {}
+                    },
                     TraceInst::BoxF64 { value } => {
                         if let Some((_, TraceInst::GuardF64 { value: tagged, .. })) =
                             Self::producer(trace, value)
@@ -772,7 +800,9 @@ impl TraceCanonicalization {
                     (TraceInst::GuardInt32 { value, .. }, TraceRep::Int32) => {
                         trace.canonical_value(*value) == phi.value
                     }
-                    (TraceInst::GuardUInt32 { value, .. }, TraceRep::UInt32) => {
+                    // A Num loop variable also used by a bitwise operator
+                    // (`i & 3`): F64ToUInt32 replaces the guard below.
+                    (TraceInst::GuardUInt32 { value, .. }, TraceRep::UInt32 | TraceRep::F64) => {
                         trace.canonical_value(*value) == phi.value
                     }
                     _ => false,
@@ -855,12 +885,16 @@ impl TraceCanonicalization {
                 // Integer view of the now-raw F64 phi: same exit, same checks
                 // minus the (already proven) Num tag test.
                 if candidate.rep == TraceRep::F64 {
-                    if let TraceInst::GuardInt32 { value, exit } = kind {
-                        if trace.canonical_value(value) == candidate.phi_value {
-                            trace.nodes[index].kind =
-                                TraceInst::F64ToInt32 { value: candidate.phi_value, exit };
+                    match kind {
+                        TraceInst::GuardInt32 { value, exit } if trace.canonical_value(value) == candidate.phi_value => {
+                            trace.nodes[index].kind = TraceInst::F64ToInt32 { value: candidate.phi_value, exit };
                             trace.stats.peephole_simplified += 1;
                         }
+                        TraceInst::GuardUInt32 { value, exit } if trace.canonical_value(value) == candidate.phi_value => {
+                            trace.nodes[index].kind = TraceInst::F64ToUInt32 { value: candidate.phi_value, exit };
+                            trace.stats.peephole_simplified += 1;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1173,6 +1207,13 @@ impl TraceCanonicalization {
                     TraceInst::F64ToInt32 { .. } => {
                         integer_uses += 1;
                         true
+                    }
+                    // `i & 3`: the recording also saw an exact integer. It reads
+                    // `Int32ToF64(P)` like any f64 use; canonicalization then
+                    // folds `F64ToUInt32(Int32ToF64(P))` to `Int32ToUInt32(P)`.
+                    TraceInst::F64ToUInt32 { .. } => {
+                        integer_uses += 1;
+                        false
                     }
                     TraceInst::BoxF64 { .. } => true,
                     TraceInst::F64Compare { lhs, rhs, .. } => [*lhs, *rhs]

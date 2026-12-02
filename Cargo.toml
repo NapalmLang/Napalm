@@ -17,7 +17,7 @@ logos = "0.16.1" # Create ridiculously fast and easy tokenizers
 smallvec = { version = "1.16.6", features = ["serde"] } # Fast hash map
 serde = { version = "1.0.229", features = ["derive"] } # Serialization and deserialization framework for Rust
 serde_json = "1.0.154" # Canonical HIR snapshots for the --build fixed point
-ahash = "0.8.13" # Portable fallback for the runtime hasher
+ahash = "0.8.15" # Portable fallback for the runtime hasher
 hashbrown = "0.17.2" # Fast hash map
 papaya = "0.2.5" # Concurrent hash map
 smallbox = "0.8.9" # Small Box<T> optimization
@@ -25,6 +25,8 @@ smallbox = "0.8.9" # Small Box<T> optimization
 compact_str = "0.10.0" # String drop-in replacement
 bytes = "1.12.2" # Utilities for working with byte buffers
 string-interner = "0.20.0" # String interning for efficient string handling
+crop = "0.4.3" # A fast rope string implementation
+lazily = "0.64.0" # Lazy reactive primitives
 parking_lot = "0.13.0" # Concurrency primitives
 #trc = "1.2.4" # Alternative to Arc with one non-atomic counter per thread and another general atomic-counter for all threads
 #archery = "1.2.1" # Faster Arc
@@ -32,13 +34,13 @@ parking_lot = "0.13.0" # Concurrency primitives
 rclite = "0.4.2" # Optimized Rc for memory usage
 chrono = "0.4.45" # Date and time library for Rust
 mimalloc = { version = "0.1.52", features = ["extended"] } # Faster general purpose memory allocator
-tar = "0.4.46" # Archive manipulation library for Rust
 # vfs = "0.13.0" # Virtual file system abstraction for Rust
-zstd = { version = "0.14.4", features = ["zstdmt"] } # .burning compression
+tar = "0.4.46" # Archive manipulation library for Rust
+zstd = { version = "0.14.5", features = ["zstdmt"] } # .burning compression
 postcard = { version = "1.2.0", features = ["use-std"] } # Binary .burning metadata/bootstrap encoding
 regexr = { version = "0.6.2", features = ["full"] } # Regular expressions with native compilation enabled
 
-libffi = "5.2.0" # Native C calls
+libffi = "5.3.0" # Native C calls
 libloading = "0.9.1" # Dynamic library loading
 http-body-util = "0.1.5"
 crossbeam-deque = "0.8.8" # Work-stealing deque for concurrent task scheduling
@@ -46,7 +48,7 @@ crossbeam-deque = "0.8.8" # Work-stealing deque for concurrent task scheduling
 bumpalo = { version = "3.20.4", features = ["collections"] } # Memory allocator similar to arena allocator
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy", "gzip", "brotli", "deflate", "zstd"] } # HTTP client for Rust
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "net", "sync"] } # Asynchronous runtime for Rust
-hyper = { version = "1.12.0", features = ["server", "http1"] }
+hyper = { version = "1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 simd-json = { version = "0.19.0", default-features = false, features = ["runtime-detection", "swar-number-parsing", "big-int-as-float"] } # Fast JSON parsing using SIMD
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "functions"] } # Embedded SQL backend
@@ -59,7 +61,7 @@ small_map = { path = "./crates/small_map" } # Small map optimization
 # Windows: the official LLVM release libraries use the static CRT (/MT) plus
 # rpmalloc, which cannot be linked into a /MD Rust binary. build.rs links the
 # LLVM-C.dll C-API instead and copies it next to the executables.
-llvm-sys = { version = "231.0.2", optional = true } # Low-level bindings to LLVM C AP
+llvm-sys = { version = "231.0.3", optional = true } # Low-level bindings to LLVM C AP
 # Napalm uses initialize_native(), which is independent of Inkwell's target-*
 # features. Its default target-all bindings reference backends absent from the
 # Windows LLVM-C.dll and cause unresolved symbols in unoptimized debug builds.

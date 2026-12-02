@@ -262,6 +262,11 @@ pub enum TraceInst {
     Select { condition: TraceValueId, if_true: TraceValueId, if_false: TraceValueId },
     BoxInt32 { value: TraceValueId }, BoxUInt32 { value: TraceValueId }, BoxF64 { value: TraceValueId },
     Int32ToF64 { value: TraceValueId }, UInt32ToF64 { value: TraceValueId }, F64ToInt32 { value: TraceValueId, exit: SideExitId },
+    /// `value` (F64) as a UInt32: exits unless it is an exact integer in
+    /// [0, 2^32) (-0 converts to 0). `GuardUInt32` minus the tag test.
+    F64ToUInt32 { value: TraceValueId, exit: SideExitId },
+    /// `value` (Int32) as a UInt32 with the same bits: exits when negative.
+    Int32ToUInt32 { value: TraceValueId, exit: SideExitId },
     TaggedToHeapHandle { value: TraceValueId, exit: SideExitId },
     /// Prove heap tag, liveness and semantic heap kind once and return the stable
     /// TraceHeapEntry pointer. The moving object address is deliberately *not* the
@@ -364,7 +369,7 @@ impl TraceInst {
             | GuardFalsey { value, .. } | GuardNotNull { value, .. } | GuardF64 { value, .. }
             | GuardInt32 { value, .. } | GuardUInt32 { value, .. } | GuardType { value, .. } | GuardClass { value, .. } | IntUnary { value, .. }
             | F64Unary { value, .. } | F64Math { value, .. } | IsNull { value } | BoxInt32 { value } | BoxUInt32 { value } | BoxF64 { value }
-            | Int32ToF64 { value } | UInt32ToF64 { value } | F64ToInt32 { value, .. } | TaggedToHeapHandle { value, .. } | GuardHeapObject { value, .. } | GuardNoContract { value, .. }
+            | Int32ToF64 { value } | UInt32ToF64 { value } | F64ToInt32 { value, .. } | F64ToUInt32 { value, .. } | Int32ToUInt32 { value, .. } | TaggedToHeapHandle { value, .. } | GuardHeapObject { value, .. } | GuardNoContract { value, .. }
             | ReadBarrier { value }
             | StoreAbsoluteValue { value, .. }
             | HeapLoadField { object: value, .. }
@@ -421,7 +426,7 @@ impl TraceInst {
             GuardMethodEpoch { exit, .. } | GuardTruthy { exit, .. } | GuardFalsey { exit, .. } | GuardNotNull { exit, .. }
             | GuardF64 { exit, .. } | GuardInt32 { exit, .. } | GuardUInt32 { exit, .. } | GuardType { exit, .. } | GuardClass { exit, .. }
             | GuardBounds { exit, .. } | GuardSwitch { exit, .. } | GuardEq { exit, .. }
-            | IntBinaryChecked { exit, .. } | F64ToInt32 { exit, .. } | TaggedToHeapHandle { exit, .. } | GuardHeapObject { exit, .. } | GuardNoContract { exit, .. }
+            | IntBinaryChecked { exit, .. } | F64ToInt32 { exit, .. } | F64ToUInt32 { exit, .. } | Int32ToUInt32 { exit, .. } | TaggedToHeapHandle { exit, .. } | GuardHeapObject { exit, .. } | GuardNoContract { exit, .. }
             | HeapLoadField { exit, .. } | HeapStoreField { exit, .. }
             | HeapLoadCell { exit, .. } | HeapStoreCell { exit, .. }
             | GuardClosure { exit, .. } | ClosureCapture { exit, .. }
@@ -448,7 +453,7 @@ impl TraceInst {
             | Self::GuardHeapObject { .. } | Self::IsInstanceObserved { .. }
             | Self::GuardClosure { .. }
             // A pure range/exactness check of an f64 (no memory, no effect).
-            | Self::F64ToInt32 { .. }
+            | Self::F64ToInt32 { .. } | Self::F64ToUInt32 { .. } | Self::Int32ToUInt32 { .. }
             // Pure integer arithmetic whose only failure mode is its exit.
             | Self::IntBinaryChecked { .. })
     }
@@ -478,6 +483,7 @@ impl TraceInst {
             | HeapMapLen { exit, .. } | HeapMapGetShaped { exit, .. } | HeapMapGetPic { exit, .. }
             | HeapStringLen { exit, .. } | HeapStringAsciiCodePointAt { exit, .. }
             | HeapStringCodePointAt { exit, .. } | F64ToInt32 { exit, .. }
+            | F64ToUInt32 { exit, .. } | Int32ToUInt32 { exit, .. }
             | IntBinaryChecked { exit, .. } | NewObject { exit, .. } => *exit = new,
             _ => panic!("instruction does not support entry exit replacement"),
         }
@@ -515,7 +521,8 @@ pub enum FrameDisposition { Existing { depth_from_top: u32 } }
 pub struct FrameSnapshot { pub disposition: FrameDisposition, pub writes: Vec<SnapshotWrite> }
 /// A VM value slot an exit writes (`StoreAbsoluteValue` semantics, as a
 /// tagged word): the state of a module variable the loop keeps in a phi
-/// (`AbsoluteSlotPromotion`). Always a `SnapshotValue::Value`.
+/// (`AbsoluteSlotPromotion`). A sunk object (`SnapshotValue::Virtual`) is
+/// materialized first, like a frame write's.
 #[derive(Clone, Debug)]
 pub struct AbsoluteWrite {
     pub address: u64,
@@ -1269,7 +1276,8 @@ pub fn verify_trace(t: &Trace) -> Result<(), Vec<String>> {
                 SnapshotValue::Virtual(index) => (index as usize) < exit.virtuals.len(),
                 _ => true,
             };
-            let writes_ok = exit.frames.iter().flat_map(|frame| &frame.writes).all(|write| virtual_ok(&write.value));
+            let writes_ok = exit.frames.iter().flat_map(|frame| &frame.writes).all(|write| virtual_ok(&write.value))
+                && exit.absolute_writes.iter().all(|write| virtual_ok(&write.value));
             let objects_ok = exit.virtuals.iter().all(|object| {
                 object.fields.len() == object.kind.slots()
                     && object.kind.slots() <= TRACE_OBJECT_MAX_SLOTS
@@ -1280,9 +1288,6 @@ pub fn verify_trace(t: &Trace) -> Result<(), Vec<String>> {
             });
             if !writes_ok || !objects_ok {
                 errors.push(format!("exit {id:?} has an invalid virtual object"));
-            }
-            if !exit.absolute_writes.iter().all(|write| matches!(write.value, SnapshotValue::Value(_))) {
-                errors.push(format!("exit {id:?} writes a VM slot from a non-SSA value"));
             }
         } else { errors.push(format!("unknown exit {id:?}")); }
     };

@@ -55,6 +55,9 @@ fn passes(promote_loop_representations: bool) -> TraceOptimize {
         // Remove non-escaping trace allocations before the loop and memory
         // passes, which then see their fields as plain SSA values.
         .with_pass(AllocationSinking)
+        // After sinking, so an object stored in a module variable still
+        // escapes there; the last canonicalization unboxes the new phis.
+        .with_pass(AbsoluteSlotPromotion)
         // Integer IV speculation needs the folded + 1.0 step, so it runs after
         // constant propagation and before the induction/range passes.
         .with_pass(TraceCanonicalization {
@@ -358,7 +361,7 @@ impl TraceOptimization for PartialRedundancyElimination {
                         // The existing entry guard already executes before the
                         // loop. Reuse its exit only when it needs no body state.
                         valid &= trace.exits.get(exit.0 as usize).is_some_and(|exit| {
-                            exit.frames.iter().all(|frame| frame.writes.is_empty())
+                            exit.writes_nothing()
                         });
                         if !guarded_inputs
                             .iter()
@@ -652,7 +655,7 @@ impl TraceCanonicalization {
                         writes: Vec::new(),
                     }],
                     linked_trace: None,
-                    virtuals: Vec::new(),
+                    virtuals: Vec::new(), absolute_writes: Vec::new(),
                 });
                 let id = TraceValueId(trace.values.len() as u32);
                 trace.values.push(TraceValue {
@@ -733,7 +736,15 @@ impl TraceCanonicalization {
 
             // Every hot-path use of the tagged phi must be the matching unbox
             // guard. Snapshot uses are fine: they remember target_rep=Tagged and
-            // are re-boxed only when the side exit is actually taken.
+            // are re-boxed only when the side exit is actually taken. Another
+            // phi's backedge is not (`a = b` in a loop: a's next value must
+            // stay a tagged word).
+            let feeds_phi = trace.loop_phis.iter().enumerate().any(|(other, entry)| {
+                other != phi_index && entry.backedge.is_some_and(|value| trace.canonical_value(value) == phi.value)
+            });
+            if feeds_phi {
+                continue;
+            }
             let mut compatible = true;
             for node in &trace.nodes {
                 let mut saw = false;
@@ -797,7 +808,7 @@ impl TraceCanonicalization {
                     writes: Vec::new(),
                 }],
                 linked_trace: None,
-                virtuals: Vec::new(),
+                virtuals: Vec::new(), absolute_writes: Vec::new(),
             });
 
             {
@@ -878,6 +889,15 @@ impl TraceCanonicalization {
                         }
                     }
                 }
+                // VM slots hold tagged words: native exit code boxes the raw
+                // value on that cold path.
+                for write in &mut exit.absolute_writes {
+                    if let SnapshotValue::Value(value) = write.value {
+                        if canonical_values[value.0 as usize] == candidate.boxed_backedge {
+                            write.value = SnapshotValue::Value(candidate.raw_backedge);
+                        }
+                    }
+                }
             }
 
             match candidate.rep {
@@ -950,7 +970,7 @@ impl TraceCanonicalization {
                     writes: Vec::new(),
                 }],
                 linked_trace: None,
-                virtuals: Vec::new(),
+                virtuals: Vec::new(), absolute_writes: Vec::new(),
             });
             exit
         }
@@ -1503,6 +1523,15 @@ impl TraceCanonicalization {
                     eliminated_boxes += 1;
                 }
                 node.kind = TraceInst::Nop;
+            }
+        }
+        // As in DeadCodeElimination: a dead alias (a forwarded load of the box
+        // just removed) must not keep declaring a value whose producer no
+        // longer runs.
+        for node in &mut trace.nodes {
+            if matches!(node.kind, TraceInst::Nop) {
+                node.results.retain(|value| is_used(canonical_values[value.0 as usize])
+                    || !matches!(trace.values[value.0 as usize].origin, TraceValueOrigin::Alias(_)));
             }
         }
         trace.stats.eliminated_boxes += eliminated_boxes;

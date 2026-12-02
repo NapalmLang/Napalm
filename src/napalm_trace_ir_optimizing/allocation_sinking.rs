@@ -483,7 +483,7 @@ fn apply(trace: &mut Trace, alloc: usize, plan: SinkPlan) {
             target: ExitTarget::Interpreter(trace.anchor.location),
             frames: vec![FrameSnapshot { disposition: FrameDisposition::Existing { depth_from_top: 0 }, writes: Vec::new() }],
             linked_trace: None,
-            virtuals: Vec::new(),
+            virtuals: Vec::new(), absolute_writes: Vec::new(),
         });
         let guarded = push_preheader(
             trace,

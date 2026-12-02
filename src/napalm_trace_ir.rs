@@ -513,6 +513,15 @@ pub struct SnapshotWrite {
 pub enum FrameDisposition { Existing { depth_from_top: u32 } }
 #[derive(Clone, Debug)]
 pub struct FrameSnapshot { pub disposition: FrameDisposition, pub writes: Vec<SnapshotWrite> }
+/// A VM value slot an exit writes (`StoreAbsoluteValue` semantics, as a
+/// tagged word): the state of a module variable the loop keeps in a phi
+/// (`AbsoluteSlotPromotion`). Always a `SnapshotValue::Value`.
+#[derive(Clone, Debug)]
+pub struct AbsoluteWrite {
+    pub address: u64,
+    pub value: SnapshotValue,
+}
+
 #[derive(Clone, Debug)]
 pub struct SideExit {
     pub id: SideExitId,
@@ -522,15 +531,21 @@ pub struct SideExit {
     /// Sunk allocations referenced (through `SnapshotValue::Virtual`) by this
     /// exit's writes. Empty for almost every exit.
     pub virtuals: Vec<TraceVirtualObject>,
+    /// Absolute VM slots written on exit (promoted module variables).
+    pub absolute_writes: Vec<AbsoluteWrite>,
 }
 
 impl SideExit {
-    /// Every SSA value the exit reads: frame writes and virtual-object fields.
+    /// Every SSA value the exit reads: frame writes, absolute writes and
+    /// virtual-object fields.
     pub fn for_each_value(&self, mut f: impl FnMut(TraceValueId)) {
         for frame in &self.frames {
             for write in &frame.writes {
                 if let SnapshotValue::Value(value) = write.value { f(value); }
             }
+        }
+        for write in &self.absolute_writes {
+            if let SnapshotValue::Value(value) = write.value { f(value); }
         }
         for object in &self.virtuals {
             for field in object.values() {
@@ -545,11 +560,20 @@ impl SideExit {
                 if let SnapshotValue::Value(value) = &mut write.value { f(value); }
             }
         }
+        for write in &mut self.absolute_writes {
+            if let SnapshotValue::Value(value) = &mut write.value { f(value); }
+        }
         for object in &mut self.virtuals {
             for field in object.values_mut() {
                 if let SnapshotValue::Value(value) = field { f(value); }
             }
         }
+    }
+
+    /// The exit changes no architectural state: resuming through it leaves
+    /// registers and VM slots exactly as they were.
+    pub fn writes_nothing(&self) -> bool {
+        self.frames.iter().all(|frame| frame.writes.is_empty()) && self.absolute_writes.is_empty()
     }
 }
 #[derive(Clone, Debug)]
@@ -597,6 +621,8 @@ pub struct TraceStats {
     pub devirtualized_calls: usize,
     /// Trace allocations removed by allocation sinking (`AllocationSinking`).
     pub sunk_allocations: usize,
+    /// Module variables a loop keeps in a phi (`AbsoluteSlotPromotion`).
+    pub promoted_absolute_slots: usize,
     /// InvokeSpread sites specialized to an observed argument-list arity and
     /// successfully inlined as ordinary bytecode calls.
     pub spread_inlined_calls: usize,
@@ -857,7 +883,7 @@ impl TraceBuilder {
         let id = SideExitId(self.trace.exits.len() as u32);
         self.trace.exits.push(SideExit { id, target: ExitTarget::Interpreter(TraceLocation::new(self.source.function, pc)),
             frames: vec![FrameSnapshot { disposition: FrameDisposition::Existing { depth_from_top: 0 }, writes }], linked_trace: None,
-            virtuals: Vec::new() }); id
+            virtuals: Vec::new(), absolute_writes: Vec::new() }); id
     }
     /// Install a watchdog exit at the logical loop header. The snapshot is taken
     /// after recording the iteration, so it contains exactly the values that a
@@ -888,7 +914,7 @@ impl TraceBuilder {
                 writes,
             }],
             linked_trace: None,
-            virtuals: Vec::new(),
+            virtuals: Vec::new(), absolute_writes: Vec::new(),
         });
         self.trace.native_budget_exit = Some(id);
         id
@@ -1255,6 +1281,9 @@ pub fn verify_trace(t: &Trace) -> Result<(), Vec<String>> {
             if !writes_ok || !objects_ok {
                 errors.push(format!("exit {id:?} has an invalid virtual object"));
             }
+            if !exit.absolute_writes.iter().all(|write| matches!(write.value, SnapshotValue::Value(_))) {
+                errors.push(format!("exit {id:?} writes a VM slot from a non-SSA value"));
+            }
         } else { errors.push(format!("unknown exit {id:?}")); }
     };
     // Entry guards and snapshots cannot depend on loop-body values or phis.
@@ -1287,7 +1316,10 @@ pub fn verify_trace(t: &Trace) -> Result<(), Vec<String>> {
                             errors.push("aliased result still has a live producer".into());
                         }
                         if !is_available(*target, available) {
-                            errors.push("aliased result targets unavailable value".into());
+                            errors.push(format!(
+                                "aliased result targets unavailable value (node {index}, {result:?} -> {:?})",
+                                t.canonical_value(*target)
+                            ));
                         }
                     }
                     _ => errors.push("result has wrong producer".into()),
@@ -1305,9 +1337,12 @@ pub fn verify_trace(t: &Trace) -> Result<(), Vec<String>> {
         let entry_guard = (node.kind.is_entry_guard() || node.kind.is_heap_read()) && node.kind.exit().is_some_and(|id| {
             t.exits.get(id.0 as usize).is_some_and(|exit|
                 matches!(exit.target, ExitTarget::Interpreter(location) if location == t.anchor.location)
-                && exit.frames.iter().all(|frame| frame.writes.is_empty()))
+                && exit.writes_nothing())
         });
-        if !node.kind.is_speculatable() && !entry_guard && !matches!(node.kind, TraceInst::Nop) {
+        // A VM slot read never traps (the slot lives as long as the VM); the
+        // preheader reads promoted module variables (`AbsoluteSlotPromotion`).
+        let slot_read = matches!(node.kind, TraceInst::LoadAbsoluteValue { .. });
+        if !node.kind.is_speculatable() && !entry_guard && !slot_read && !matches!(node.kind, TraceInst::Nop) {
             errors.push("preheader operation may have effects or trap".into());
         }
         check_node(id, &mut available, &mut errors);

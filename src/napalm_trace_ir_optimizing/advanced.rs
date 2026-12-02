@@ -371,7 +371,7 @@ fn anchor_exit(trace: &mut Trace) -> SideExitId {
     let id = SideExitId(trace.exits.len() as u32);
     trace.exits.push(SideExit { id, target: ExitTarget::Interpreter(trace.anchor.location),
         frames: vec![FrameSnapshot { disposition: FrameDisposition::Existing { depth_from_top: 0 }, writes: vec![] }], linked_trace: None,
-        virtuals: Vec::new() });
+        virtuals: Vec::new(), absolute_writes: Vec::new() });
     id
 }
 
@@ -750,7 +750,7 @@ fn preheader_induction_value(trace: &mut Trace, phi: usize, offset: i32, source:
             initial
         }
         Some(exit) => {
-            if !trace.exits.get(exit.0 as usize).is_some_and(|exit| exit.frames.iter().all(|frame| frame.writes.is_empty())) {
+            if !trace.exits.get(exit.0 as usize).is_some_and(|exit| exit.writes_nothing()) {
                 return None;
             }
             let existing = trace.values.iter().find(|value| value.rep == TraceRep::Int32

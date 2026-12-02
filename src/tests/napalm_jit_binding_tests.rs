@@ -199,3 +199,68 @@ fn napalm_jit_primitive_bindings_replay_type_errors_after_warmup() {
         }
     }
 }
+
+
+/// Module variables a loop reads and writes live in loop phis
+/// (`AbsoluteSlotPromotion`); every way out of the loop (a side exit
+/// mid-iteration, a `break`, the end) must leave their slots exactly as the
+/// interpreter would.
+#[test]
+fn napalm_jit_module_variables_in_loop_phis_match_the_interpreter() {
+    for (source, promoted) in [
+        // A branch taken once mid-loop leaves through a side exit after `s`
+        // was updated in that iteration.
+        ("let s = 0; let t = 0;
+          for (let i = 0; i < 20000; i++) { s += i * 0.5; if (i == 15000) { t = s; } }
+          const result = s + t * 3;", true),
+        // `break` leaves with the value just stored.
+        ("let s = 1; let n = 0;
+          while (true) { s = s * 1.0001 + 1; n++; if (s > 5000) { break; } }
+          const result = s + n;", true),
+        // Two variables feeding each other: one's new value is the other's
+        // value at the top of the iteration.
+        ("let a = 1; let b = 2;
+          for (let i = 0; i < 10000; i++) { const t = a; a = b; b = t + (i & 3); }
+          const result = a * 3 + b;", true),
+        // A call in the body may read the variable: nothing is promoted.
+        ("let s = 0;
+          function peek() { return s; }
+          for (let i = 0; i < 5000; i++) { s += 1; if (peek() < 0) { s = 0; } }
+          const result = s;", false),
+    ] {
+        let (program, entry, manifest) = compile_typescript_module(source);
+        let mut baseline = source_vm(&program, &manifest);
+        baseline.set_jit_options(None);
+        baseline.run_module(entry).unwrap();
+        let expected = source_result(&baseline);
+        let mut vm = source_vm(&program, &manifest);
+        vm.run_module(entry).unwrap();
+        assert_eq!(source_result(&vm), expected, "{source}");
+        let stats = vm.jit_stats().unwrap();
+        assert!(stats.native_iterations > 1000, "{source}\n{stats:?}");
+        if promoted {
+            assert!(stats.promoted_absolute_slots >= 1, "{source}\n{stats:?}");
+        }
+    }
+}
+
+/// Loop variables that feed each other (`t = a; a = b; b = t + ...`): one
+/// phi's backedge is the other phi, so that phi must stay a tagged word. Once
+/// failed with "trace verification failed: invalid loop phi backedge".
+#[test]
+fn napalm_jit_loop_variables_feeding_each_other_keep_tagged_backedges() {
+    let source = "function swap() {
+                      let a = 1; let b = 2;
+                      for (let i = 0; i < 10000; i++) { const t = a; a = b; b = t + (i & 3); }
+                      return a * 3 + b;
+                  }
+                  const result = swap();";
+    let (program, entry, manifest) = compile_typescript_module(source);
+    let mut baseline = source_vm(&program, &manifest);
+    baseline.set_jit_options(None);
+    baseline.run_module(entry).unwrap();
+    let mut vm = source_vm(&program, &manifest);
+    vm.run_module(entry).unwrap();
+    assert_eq!(source_result(&vm), source_result(&baseline));
+    assert!(vm.jit_stats().unwrap().native_iterations > 1000, "{:?}", vm.jit_stats());
+}

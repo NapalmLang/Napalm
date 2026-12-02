@@ -1286,6 +1286,8 @@ pub struct TracingJitStats {
     pub inlined_calls: u64,
     /// Trace allocations removed by allocation sinking.
     pub sunk_allocations: u64,
+    /// Module variables loops keep in phis (`AbsoluteSlotPromotion`).
+    pub promoted_absolute_slots: u64,
     pub devirtualized_calls: u64,
     pub spread_inlined_calls: u64,
     pub spread_direct_calls: u64,
@@ -7386,6 +7388,9 @@ struct CompiledExitPlan {
     /// Words stored for sunk-object materialization: (index into
     /// `TraceActivation::exit_virtual_words`, source).
     virtual_words: Vec<(u16, ExitVirtualWord)>,
+    /// VM value slots the exit writes: (absolute address, `dynamic_values`
+    /// index of the tagged word). Native exit code stores them.
+    absolute_writes: Vec<(u64, u16)>,
     /// Runtime-owned String/BuiltinClass constants cannot be reconstructed by
     /// generated code, so exits containing them keep manager-level stitching.
     /// Neither can sunk objects: allocating them needs the VM.
@@ -7451,6 +7456,17 @@ impl CompiledExitPlan {
             });
         }
 
+        let mut absolute_writes = Vec::with_capacity(exit.absolute_writes.len());
+        for write in &exit.absolute_writes {
+            let SnapshotValue::Value(value) = write.value else {
+                return Err(TracingJitError::CraneliftLowering {
+                    trace: trace.id,
+                    message: "side exit writes a VM slot from a non-SSA value".to_owned(),
+                });
+            };
+            absolute_writes.push((write.address, dynamic(value, TraceRep::Tagged)?));
+        }
+
         if virtual_word_count(&exit.virtuals) > TRACE_EXIT_VIRTUAL_WORDS {
             return Err(TracingJitError::CraneliftLowering {
                 trace: trace.id,
@@ -7483,6 +7499,7 @@ impl CompiledExitPlan {
             writes,
             dynamic_values,
             virtual_words,
+            absolute_writes,
             native_linkable,
         })
     }
@@ -10004,6 +10021,7 @@ impl TracingJit {
                 self.stats.recorded_bytecodes += trace.stats.recorded_bytecodes as u64;
                 self.stats.inlined_calls += trace.stats.inlined_calls as u64;
                 self.stats.sunk_allocations += trace.stats.sunk_allocations as u64;
+                self.stats.promoted_absolute_slots += trace.stats.promoted_absolute_slots as u64;
                 self.stats.devirtualized_calls += trace.stats.devirtualized_calls as u64;
                 self.stats.spread_inlined_calls += trace.stats.spread_inlined_calls as u64;
                 self.stats.spread_direct_calls += trace.stats.spread_direct_calls as u64;
@@ -10312,6 +10330,7 @@ impl TracingJit {
         self.stats.recorded_bytecodes += trace.stats.recorded_bytecodes as u64;
         self.stats.inlined_calls += trace.stats.inlined_calls as u64;
         self.stats.sunk_allocations += trace.stats.sunk_allocations as u64;
+        self.stats.promoted_absolute_slots += trace.stats.promoted_absolute_slots as u64;
         self.stats.devirtualized_calls += trace.stats.devirtualized_calls as u64;
         self.stats.spread_inlined_calls += trace.stats.spread_inlined_calls as u64;
         self.stats.spread_direct_calls += trace.stats.spread_direct_calls as u64;
@@ -10703,6 +10722,7 @@ impl TracingJit {
         self.stats.recordings_succeeded = self.stats.recordings_succeeded.saturating_add(1);
         self.stats.inlined_calls += trace.stats.inlined_calls as u64;
         self.stats.sunk_allocations += trace.stats.sunk_allocations as u64;
+        self.stats.promoted_absolute_slots += trace.stats.promoted_absolute_slots as u64;
         self.stats.devirtualized_calls += trace.stats.devirtualized_calls as u64;
         self.stats.spread_inlined_calls += trace.stats.spread_inlined_calls as u64;
         self.stats.spread_direct_calls += trace.stats.spread_direct_calls as u64;
@@ -11541,7 +11561,7 @@ mod tests {
         }
         let is_entry_exit = |exit: u32| optimized.exits.get(exit as usize).is_some_and(|exit| {
             matches!(exit.target, ExitTarget::Interpreter(location) if location == optimized.anchor.location)
-                && exit.frames.iter().all(|frame| frame.writes.is_empty())
+                && exit.writes_nothing()
         });
         for &bound in &bound_words {
             for input in inputs {

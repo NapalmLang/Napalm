@@ -367,7 +367,7 @@ of helper calls, `NAPALM_WFJIT_OPT=0` skips the IR optimizer and
       - `GlobalDeadStoreElimination`: stores overwritten on every path before any possible read.
       - `GuardFolding` (truth of dominating conditions) and `SparseValueRangePropagation` (integer ranges from definitions and every dominating or edge condition, widened at loop parameters): repeated guards, implied conditions, bounds checks.
       - `SimplifyCfg`, `DeadCode`, `AggressiveDeadCode` (Cytron's ADCE: branches nothing depends on, dead parameter cycles).
-    - **Loop phase (once):** `LoopInvariantCodeMotion` (to preheaders, innermost first; trusted loads only when the loop never writes them), `InductionVariableSimplification` (duplicate induction variables merged; narrow ones whose increments provably never wrap widened to I64), `LoopStrengthReduction` (`iv * c` and `base + iv << k` become induction variables). If it changed anything, the scalar phase runs 2 more rounds.
+    - **Loop phase (once):** `LoopInvariantCodeMotion` (to preheaders, innermost first; trusted loads only when the loop never writes them), `LoopScalarPromotion` (memory a loop writes through an invariant `writable` address, a fixed VM slot, becomes SSA with a preheader load and stores on the exits; LLVM cannot do this because it cannot prove no other thread sees the memory), `InductionVariableSimplification` (duplicate induction variables merged; narrow ones whose increments provably never wrap widened to I64), `LoopStrengthReduction` (`iv * c` and `base + iv << k` become induction variables). If it changed anything, the scalar phase runs 2 more rounds.
     - **Finally:** `ColdPropagation` and compaction.
     - **Validation.** `NAPALM_LIR_OPT=0` skips the pipeline. `NAPALM_LIR_VERIFY=1` checks structure and SSA dominance after every pass, as debug builds do, and aborts on a failure instead of falling back to the unoptimized LIR. `NAPALM_JIT_PASS_EVENTS=1` times each pass. `NAPALM_LIR_DUMP=1` prints every function before and after optimization.
     - **Measured** (2026-11-30, all passes against `NAPALM_LIR_OPT=0`, interleaved medians):
@@ -381,6 +381,7 @@ of helper calls, `NAPALM_WFJIT_OPT=0` skips the IR optimizer and
     - Block params become phis, with split edges where a `brif` targets one block twice.
     - Variables and stack slots become prologue `alloca`s for mem2reg.
     - Cold blocks become unlikely branch weights, and alias regions become TBAA.
+    - Every call is `nounwind` (Rust helpers abort on a panic crossing `extern "C"`). Pure helpers are also `willreturn nofree nosync memory(none)`. The ones LLVM resolves by name (`FuncTarget::Symbol`, the trace math helpers) are declared, so they are also `speculatable`, which a call site cannot be.
     - Internal functions use the System V convention on x86-64, also on Windows: Win64 `fastcc` passes only four arguments in registers and reserves shadow space on each call, which made recursion 5% slower.
   - **LLVM tier for whole functions.** Cranelift compiles first. Bodies without generic helpers (`RuntimeOp`, `CallExplicit`) then carry an entry counter. When it crosses `NAPALM_WFJIT_LLVM_THRESHOLD` (default 5000; `0` right after Cranelift) the body reports itself through a cold call (`napalm_wfjit_llvm_due`). The next interpreter entry queues the same LIR, built without the counter on the worker, on the trace tier's LLVM workers (`LirUnitJob`): one LLVM setup for every tier. The new entry is installed when the result arrives.
     - **Helper-heavy bodies stay on Cranelift.** Their work runs inside opaque calls that LLVM cannot improve. Measured on the LSP parser they ran ~10% slower; the counter alone cost ~6% there.
@@ -563,9 +564,25 @@ The current Trace optimizer includes a broad set of loop/speculation passes, inc
 - load/store PRE;
 - loop-invariant guard hoisting;
 - loop unswitching;
-- dead box/copy cleanup.
+- dead box/copy cleanup;
+- module variables in loop phis (`AbsoluteSlotPromotion`, below).
 
 The optimizer is careful not to move assumptions across full runtime synchronization boundaries where heap/register state may have changed.
+
+**Module variables in loop phis.** A loop that reads and writes a module or static variable (an absolute VM slot) keeps it in a loop phi, as it keeps registers:
+
+- one load in the preheader;
+- its stores become the phi's backedge, and its loads read the current value;
+- every exit of the body writes the value current at that exit back to the slot (`SideExit::absolute_writes`, stored by the native exit code, the native links and region links).
+
+The final representation promotion then unboxes the phi like any Num loop variable. Top-level scripts thus run their loops like functions: `objects` 8.1 → 3.3 ms and `numeric` 92 → 85 ms, the same as their versions with a local variable; `lists` 64 → 53 ms.
+
+Conditions:
+
+- a loop-back trace with no runtime call (one may read or write module state);
+- no store to the slot in the preheader;
+- one value of the slot per exit (an exit shared by guards on both sides of a store has two);
+- no exit taken before the loop starts also serves the body.
 
 ### Trace allocation and allocation sinking
 

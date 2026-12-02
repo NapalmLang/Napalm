@@ -362,6 +362,9 @@ pub(crate) fn collect_vm_bindings(
             let (kind, raw) = object_kind_binding(object.kind);
             add(kind, raw);
         }
+        for write in &exit.absolute_writes {
+            add(VmBindingKind::ValueAddress, write.address);
+        }
     }
 
     for node in &trace.nodes {
@@ -861,7 +864,7 @@ pub(crate) fn trace_lir(
                         let head_entry = id == head;
                         if head_entry {
                             // Guarded once in the prologue, passed by every link.
-                            let prologue_safe = member.exit_plans.get(exit.0 as usize).is_some_and(|plan| plan.writes.is_empty());
+                            let prologue_safe = member.exit_plans.get(exit.0 as usize).is_some_and(|plan| plan.writes.is_empty() && plan.absolute_writes.is_empty());
                             if !prologue_safe || !links_into(id).all(|(trace, plan)| region_pass(trace, plan, slot, rep).is_some()) {
                                 continue;
                             }
@@ -2547,9 +2550,30 @@ impl CraneliftLoweringState<'_, '_> {
         Ok(Some(self.builder.block_params(have)[0]))
     }
 
+    /// Store the module variables the loop kept in phis back to their VM
+    /// slots. Exit blocks are cold: the slot address is read from the current
+    /// relocation table, never from (or into) the binding cache.
+    fn store_absolute_writes(&mut self, plan: &CompiledExitPlan) -> Result<(), TracingJitError> {
+        for &(address, index) in &plan.absolute_writes {
+            let dynamic = plan
+                .dynamic_values
+                .get(index as usize)
+                .copied()
+                .ok_or_else(|| self.error("side-exit dynamic value index out of bounds"))?;
+            let source_rep = self.value_rep(dynamic.value)?;
+            let value = self.lower_value(dynamic.value)?;
+            let word = self.materialize_exit_word(value, source_rep, TraceRep::Tagged)?;
+            let pointer = self.vm_binding_word_uncached(VmBindingKind::ValueAddress, address)?;
+            let flags = self.absolute_mem(address);
+            self.builder.ins().store(flags, word, pointer, 0);
+        }
+        Ok(())
+    }
+
     /// Frame writes that turn this exit's state into the linked child's entry
     /// state (dynamic values and reconstructible constants).
     fn store_link_writes(&mut self, plan: &CompiledExitPlan) -> Result<(), TracingJitError> {
+        self.store_absolute_writes(plan)?;
         for write in &plan.writes {
             let word = match write.source {
                 ExitWriteSource::Dynamic(index) => {
@@ -2776,6 +2800,7 @@ impl CraneliftLoweringState<'_, '_> {
             let word = self.materialize_exit_word(value, source_rep, dynamic.target_rep)?;
             self.store_frame_word(write.slot, word);
         }
+        self.store_absolute_writes(plan)?;
         self.store_exit_virtual_words(plan)?;
 
         let id = self

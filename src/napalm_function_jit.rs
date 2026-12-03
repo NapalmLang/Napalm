@@ -135,7 +135,7 @@ pub(super) struct WholeFunctionJit {
     /// v2 loop iteration counter cells per function (stable across
     /// recompilations, so the tracer handoff happens once per loop).
     wf_loop_counters: crate::napalm_collections::HashMap<u32,
-        std::rc::Rc<std::cell::RefCell<crate::napalm_collections::HashMap<usize, usize>>>>,
+        rclite::Rc<std::cell::RefCell<crate::napalm_collections::HashMap<usize, usize>>>>,
     /// v2 background compiler (started on the first v2 compilation).
     background: Option<WfBackground>,
     /// Body entries after which a function is recompiled by LLVM
@@ -218,7 +218,7 @@ fn import_wf_helper(b: &mut lir::FunctionBuilder<'_>, table: &[(&'static str, us
     let (symbol, address, signature) = table.iter().find(|(symbol, ..)| *symbol == name)
         .unwrap_or_else(|| panic!("unknown whole-function helper {name}"));
     b.import_function(lir::ExtFuncData {
-        name: (*symbol).to_owned(),
+        name: (*symbol).into(),
         signature: signature.clone(),
         target: lir::FuncTarget::Address(*address),
         pure: false,
@@ -249,7 +249,7 @@ fn wf_lir_unit(ir: &wf_ir::WfFunction, fast_alloc: Option<GcFastAllocationInfo>,
     {
         let mut b = lir::FunctionBuilder::new(&mut body);
         let self_ref = b.import_function(lir::ExtFuncData {
-            name: WF_BODY_SYMBOL.to_owned(),
+            name: WF_BODY_SYMBOL.into(),
             signature: body_signature.clone(),
             target: lir::FuncTarget::Local(WF_BODY_SYMBOL.to_owned()),
             pure: false,
@@ -299,7 +299,7 @@ fn wf_lir_entry(ir: &wf_ir::WfFunction, body_signature: &lir::Signature, table: 
     let mut entry = lir::Function::new("napalm_wf_entry", lir::Signature::new(&[I64, I64], &[I64], lir::CallConv::Host));
     let mut b = lir::FunctionBuilder::new(&mut entry);
     let body_ref = b.import_function(lir::ExtFuncData {
-        name: WF_BODY_SYMBOL.to_owned(),
+        name: WF_BODY_SYMBOL.into(),
         signature: body_signature.clone(),
         target: lir::FuncTarget::Local(WF_BODY_SYMBOL.to_owned()),
         pure: false,
@@ -800,7 +800,7 @@ fn wfjit_worker_count() -> usize {
 impl WfBackground {
     fn start() -> Result<Self, String> {
         let (job_tx, job_rx) = std::sync::mpsc::channel::<WfJob>();
-        let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+        let job_rx = std::sync::Arc::new(parking_lot::Mutex::new(job_rx));
         let (done_tx, done_rx) = std::sync::mpsc::channel::<WfDone>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let workers = wfjit_worker_count();
@@ -816,10 +816,7 @@ impl WfBackground {
                     };
                     loop {
                         // Hold the queue only while taking a job.
-                        let job = match job_rx.lock() {
-                            Ok(queue) => queue.recv(),
-                            Err(_) => break,
-                        };
+                        let job = job_rx.lock().recv();
                         let Ok(job) = job else { break };
                         let result = codegen.compile(&job.ir, job.fast_alloc, job.entry_counter)
                             .map(|entry| (entry as usize, codegen.last_clif_insts));
@@ -2216,13 +2213,11 @@ fn count_helper_slow(vm: &Interpreter<'_>, helper: &'static str, op_index: u32) 
         },
         (opcode, _) => format!("{opcode:?}"),
     };
-    if let Ok(mut guard) = HELPER_COUNTS.lock() {
-        *guard.get_or_insert_with(Default::default).entry((helper, label)).or_insert(0) += 1;
-    }
+    *HELPER_COUNTS.lock().get_or_insert_with(Default::default).entry((helper, label)).or_insert(0) += 1;
 }
 
-static HELPER_COUNTS: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, String), u64>>> =
-    std::sync::Mutex::new(None);
+static HELPER_COUNTS: parking_lot::Mutex<Option<crate::napalm_collections::HashMap<(&'static str, String), u64>>> =
+    parking_lot::Mutex::new(None);
 
 #[inline(always)]
 fn helper_counts_enabled() -> bool {
@@ -2233,13 +2228,11 @@ fn helper_counts_enabled() -> bool {
 impl Drop for WholeFunctionJit {
     fn drop(&mut self) {
         if !helper_counts_enabled() { return; }
-        if let Ok(guard) = HELPER_COUNTS.lock() {
-            if let Some(counts) = guard.as_ref() {
-                let mut rows: Vec<_> = counts.iter().collect();
-                rows.sort_by(|a, b| b.1.cmp(a.1));
-                for ((helper, opcode), count) in rows.into_iter().take(30) {
-                    eprintln!("[napalm-wfjit] helper {count:>9} {helper} {opcode}");
-                }
+        if let Some(counts) = HELPER_COUNTS.lock().as_ref() {
+            let mut rows: Vec<_> = counts.iter().collect();
+            rows.sort_by(|a, b| b.1.cmp(a.1));
+            for ((helper, opcode), count) in rows.into_iter().take(30) {
+                eprintln!("[napalm-wfjit] helper {count:>9} {helper} {opcode}");
             }
         }
     }

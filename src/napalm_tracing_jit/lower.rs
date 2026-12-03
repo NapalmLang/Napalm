@@ -167,9 +167,9 @@ pub(crate) struct CraneliftLoweringState<'a, 'p> {
     memory: TraceMemory,
     /// Physical-slot alias regions, shared by every member of the function
     /// (one physical slot must never get two regions).
-    slot_regions: std::rc::Rc<std::cell::RefCell<HashMap<(bool, u32), u32>>>,
+    slot_regions: rclite::Rc<std::cell::RefCell<HashMap<(bool, u32), u32>>>,
     /// Alias region of each absolute VM value slot, shared like slot_regions.
-    absolute_regions: std::rc::Rc<std::cell::RefCell<HashMap<u64, u32>>>,
+    absolute_regions: rclite::Rc<std::cell::RefCell<HashMap<u64, u32>>>,
     /// The member's profile (a guard runs once per entry in the preheader,
     /// once per iteration in the body).
     profile: Option<&'p TraceProfile>,
@@ -789,7 +789,7 @@ pub(crate) fn trace_lir(
             .map(|&(name, address, arity)| {
                 let params = vec![types::F64; arity];
                 let func = builder.import_function(lir::ExtFuncData {
-                    name: name.to_owned(),
+                    name: name.into(),
                     signature: host(&params, &[types::F64]),
                     target: lir::FuncTarget::Symbol(address),
                     pure: true,
@@ -1043,8 +1043,8 @@ pub(crate) struct CraneliftFunctionShared {
     new_object_signature: SigRef,
     scalar_helper_refs: SmallMap16<usize, lir::FuncRef>,
     memory: TraceMemory,
-    slot_regions: std::rc::Rc<std::cell::RefCell<HashMap<(bool, u32), u32>>>,
-    absolute_regions: std::rc::Rc<std::cell::RefCell<HashMap<u64, u32>>>,
+    slot_regions: rclite::Rc<std::cell::RefCell<HashMap<(bool, u32), u32>>>,
+    absolute_regions: rclite::Rc<std::cell::RefCell<HashMap<u64, u32>>>,
     for_llvm: bool,
 }
 

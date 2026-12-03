@@ -626,7 +626,7 @@ fn compile_trace_through_lir(
     };
     let options = TracingJitOptions { native_loop_iteration_budget: job.native_budget, ..TracingJitOptions::default() };
     let mut function = trace_lir(&members, &options, true).map_err(|error| error.to_string())?;
-    function.name = job.symbol.clone();
+    function.name = job.symbol.as_str().into();
     let function = crate::napalm_lir::optimizing::optimized(function);
     let ir = crate::napalm_lir::llvm::emit_module(&[&function], &lir_target(host));
     if job.dump {
@@ -784,7 +784,7 @@ mod tests {
                 profile,
             };
             let mut function = trace_lir(&[member], &TracingJitOptions::default(), true).expect("lowering");
-            function.name = "lir_trace".to_owned();
+            function.name = "lir_trace".into();
             let function = crate::napalm_lir::optimizing::optimized(function);
             crate::napalm_lir::llvm::emit_module(&[&function], &lir_target(host))
         };
@@ -810,7 +810,7 @@ mod tests {
             profile: None,
         };
         let mut function = trace_lir(&[member], &TracingJitOptions::default(), true).expect("lowering");
-        function.name = "proof_trace".to_owned();
+        function.name = "proof_trace".into();
         function
     }
 

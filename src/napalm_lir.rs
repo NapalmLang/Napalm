@@ -27,6 +27,17 @@
 
 use std::fmt;
 
+/// An inline-first list of values: operands, results, edge arguments and
+/// block parameters rarely exceed four, so most need no heap allocation.
+pub type ValueList = smallvec::SmallVec<[Value; 4]>;
+
+// Every instruction, edge and block embeds value lists: one that outgrew a
+// Vec (smallvec without its `union` feature) bloats all LIR memory.
+const _: () = assert!(std::mem::size_of::<ValueList>() == std::mem::size_of::<Vec<Value>>());
+
+/// An inline-first list of values: operands, results, edge arguments and
+/// block parameters rarely exceed four, so most need no heap allocation. type ValueList = smallvec::SmallVec<[Value; 4]>; use smallvec::smallvec as value_list;
+
 pub mod cranelift;
 pub mod llvm;
 /// CFG/dominator analyses and verified pass scheduling.
@@ -232,7 +243,7 @@ pub enum FuncTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtFuncData {
     /// Symbol name (diagnostics, and the import name for Cranelift).
-    pub name: String,
+    pub name: compact_str::CompactString,
     pub signature: Signature,
     pub target: FuncTarget,
     /// Reads no memory the caller can observe, has no side effects, is
@@ -348,7 +359,7 @@ impl ConvOp {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Edge {
     pub block: Block,
-    pub args: Vec<Value>,
+    pub args: ValueList,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -372,9 +383,9 @@ pub enum InstData {
     Load { ty: Type, flags: MemFlagsData, addr: Value, offset: i32 },
     Store { flags: MemFlagsData, value: Value, addr: Value, offset: i32 },
     StackAddr { slot: StackSlot, offset: i32 },
-    Call { func: FuncRef, args: Vec<Value> },
+    Call { func: FuncRef, args: ValueList },
     /// Call the code at address `callee` with signature `sig`; never pure.
-    CallIndirect { sig: SigRef, callee: Value, args: Vec<Value> },
+    CallIndirect { sig: SigRef, callee: Value, args: ValueList },
     /// `condition` is non-zero here (the front end proved it, e.g. on the
     /// passing side of a guard). Optimizers may rely on it; no code.
     Assume { condition: Value },
@@ -387,7 +398,7 @@ pub enum InstData {
     DefVar { var: Variable, value: Value },
     Jump { dest: Edge },
     Brif { condition: Value, then: Edge, otherwise: Edge },
-    Return { values: Vec<Value> },
+    Return { values: ValueList },
 }
 
 impl InstData {
@@ -396,29 +407,29 @@ impl InstData {
     }
 
     /// Value operands, in order.
-    pub fn args(&self) -> Vec<Value> {
+    pub fn args(&self) -> ValueList {
         match self {
-            InstData::Iconst { .. } | InstData::F64const { .. } | InstData::StackAddr { .. } | InstData::UseVar { .. } => vec![],
+            InstData::Iconst { .. } | InstData::F64const { .. } | InstData::StackAddr { .. } | InstData::UseVar { .. } => smallvec::smallvec![],
             InstData::IntBin { lhs, rhs, .. } | InstData::Icmp { lhs, rhs, .. }
             | InstData::FloatBin { lhs, rhs, .. } | InstData::Fcmp { lhs, rhs, .. }
-            | InstData::IntOverflow { lhs, rhs, .. } | InstData::IntDiv { lhs, rhs, .. } => vec![*lhs, *rhs],
-            InstData::IntBinImm { lhs, .. } | InstData::IcmpImm { lhs, .. } => vec![*lhs],
-            InstData::Ineg { arg } | InstData::FloatUn { arg, .. } | InstData::Conv { arg, .. } => vec![*arg],
-            InstData::Select { condition, if_true, if_false } => vec![*condition, *if_true, *if_false],
-            InstData::Load { addr, .. } => vec![*addr],
-            InstData::Store { value, addr, .. } => vec![*value, *addr],
+            | InstData::IntOverflow { lhs, rhs, .. } | InstData::IntDiv { lhs, rhs, .. } => smallvec::smallvec![*lhs, *rhs],
+            InstData::IntBinImm { lhs, .. } | InstData::IcmpImm { lhs, .. } => smallvec::smallvec![*lhs],
+            InstData::Ineg { arg } | InstData::FloatUn { arg, .. } | InstData::Conv { arg, .. } => smallvec::smallvec![*arg],
+            InstData::Select { condition, if_true, if_false } => smallvec::smallvec![*condition, *if_true, *if_false],
+            InstData::Load { addr, .. } => smallvec::smallvec![*addr],
+            InstData::Store { value, addr, .. } => smallvec::smallvec![*value, *addr],
             InstData::Call { args, .. } => args.clone(),
             InstData::CallIndirect { callee, args, .. } => {
-                let mut all = vec![*callee];
+                let mut all: ValueList = smallvec::smallvec![*callee];
                 all.extend_from_slice(args);
                 all
             }
-            InstData::Assume { condition } => vec![*condition],
-            InstData::AssumeDereferenceable { addr, .. } => vec![*addr],
-            InstData::DefVar { value, .. } => vec![*value],
+            InstData::Assume { condition } => smallvec::smallvec![*condition],
+            InstData::AssumeDereferenceable { addr, .. } => smallvec::smallvec![*addr],
+            InstData::DefVar { value, .. } => smallvec::smallvec![*value],
             InstData::Jump { dest } => dest.args.clone(),
             InstData::Brif { condition, then, otherwise } => {
-                let mut args = vec![*condition];
+                let mut args: ValueList = smallvec::smallvec![*condition];
                 args.extend_from_slice(&then.args);
                 args.extend_from_slice(&otherwise.args);
                 args
@@ -428,19 +439,19 @@ impl InstData {
     }
 
     /// Successor edges of a terminator.
-    pub fn edges(&self) -> Vec<&Edge> {
+    pub fn edges(&self) -> smallvec::SmallVec<[&Edge; 2]> {
         match self {
-            InstData::Jump { dest } => vec![dest],
-            InstData::Brif { then, otherwise, .. } => vec![then, otherwise],
-            _ => vec![],
+            InstData::Jump { dest } => smallvec::smallvec![dest],
+            InstData::Brif { then, otherwise, .. } => smallvec::smallvec![then, otherwise],
+            _ => smallvec::smallvec![],
         }
     }
 
-    pub fn edges_mut(&mut self) -> Vec<&mut Edge> {
+    pub fn edges_mut(&mut self) -> smallvec::SmallVec<[&mut Edge; 2]> {
         match self {
-            InstData::Jump { dest } => vec![dest],
-            InstData::Brif { then, otherwise, .. } => vec![then, otherwise],
-            _ => vec![],
+            InstData::Jump { dest } => smallvec::smallvec![dest],
+            InstData::Brif { then, otherwise, .. } => smallvec::smallvec![then, otherwise],
+            _ => smallvec::smallvec![],
         }
     }
 
@@ -477,7 +488,7 @@ impl InstData {
 
 #[derive(Clone, Debug, Default)]
 pub struct BlockData {
-    pub params: Vec<Value>,
+    pub params: ValueList,
     pub insts: Vec<Inst>,
     /// Rarely executed (deoptimization paths): backends lay it out of line
     /// and weight branches into it as unlikely.
@@ -487,14 +498,14 @@ pub struct BlockData {
 #[derive(Clone, Debug)]
 pub struct InstNode {
     pub data: InstData,
-    pub results: Vec<Value>,
+    pub results: ValueList,
     pub block: Block,
 }
 
 /// One LIR function.
 #[derive(Clone, Debug)]
 pub struct Function {
-    pub name: String,
+    pub name: compact_str::CompactString,
     pub signature: Signature,
     pub blocks: Vec<BlockData>,
     pub insts: Vec<InstNode>,
@@ -509,24 +520,24 @@ pub struct Function {
     pub alias_parents: Vec<Option<u32>>,
     /// Measured (then, else) counts of some `brif`s (profile-guided layout
     /// and loop estimates); others are weighted by their cold successors.
-    pub branch_weights: std::collections::HashMap<Inst, (u32, u32)>,
+    pub branch_weights: crate::napalm_collections::HashMap<Inst, (u32, u32)>,
     /// Measured number of calls, when profiled.
     pub entry_count: Option<u64>,
     /// Alias regions (with their descendants) some calls never read or
     /// write, by call instruction (e.g. a GC write barrier and the VM's own
     /// buffers).
-    pub call_untouched: std::collections::HashMap<Inst, Vec<u32>>,
+    pub call_untouched: crate::napalm_collections::HashMap<Inst, Vec<u32>>,
     /// Integer `+`, `-`, `*` results the front end proved never to overflow
     /// as signed values. A pass that rewrites such an instruction into
     /// anything but the same operation drops the mark.
-    pub no_signed_wrap: std::collections::HashSet<Value>,
+    pub no_signed_wrap: crate::napalm_collections::HashSet<Value>,
     /// Alias scopes: the domain of each scope (`declare_alias_scope`).
     pub alias_scopes: Vec<u32>,
     /// Number of alias-scope domains (`declare_alias_scope_domain`).
     pub alias_scope_domains: u32,
     /// Memory accesses in some scopes and disjoint from others, by access:
     /// (scopes the access is in, scopes it never aliases).
-    pub access_scopes: std::collections::HashMap<Inst, (Vec<u32>, Vec<u32>)>,
+    pub access_scopes: crate::napalm_collections::HashMap<Inst, (Vec<u32>, Vec<u32>)>,
     /// Floating-point `a * b + c` may contract into a fused multiply-add
     /// (different rounding: opt-in).
     pub allow_fp_contract: bool,
@@ -540,7 +551,7 @@ pub struct Function {
 }
 
 impl Function {
-    pub fn new(name: impl Into<String>, signature: Signature) -> Self {
+    pub fn new(name: impl Into<compact_str::CompactString>, signature: Signature) -> Self {
         Self {
             name: name.into(),
             signature,
@@ -972,7 +983,7 @@ impl InstBuilder<'_, '_> {
 
     pub fn call(self, func: FuncRef, args: &[Value]) -> Inst {
         let returns = self.b.func.ext_funcs[func.index()].signature.returns.clone();
-        self.b.push(InstData::Call { func, args: args.to_vec() }, &returns)
+        self.b.push(InstData::Call { func, args: ValueList::from_slice(args) }, &returns)
     }
     pub fn assume(self, condition: Value) -> Inst {
         self.b.push(InstData::Assume { condition }, &[])
@@ -982,7 +993,7 @@ impl InstBuilder<'_, '_> {
     }
     pub fn call_indirect(self, sig: SigRef, callee: Value, args: &[Value]) -> Inst {
         let returns = self.b.func.signatures[sig.index()].returns.clone();
-        self.b.push(InstData::CallIndirect { sig, callee, args: args.to_vec() }, &returns)
+        self.b.push(InstData::CallIndirect { sig, callee, args: ValueList::from_slice(args) }, &returns)
     }
 
     pub fn jump(self, block: Block, args: &[BlockArg]) -> Inst {
@@ -992,7 +1003,7 @@ impl InstBuilder<'_, '_> {
         self.b.push(InstData::Brif { condition, then: edge(then, then_args), otherwise: edge(otherwise, otherwise_args) }, &[])
     }
     pub fn return_(self, values: &[Value]) -> Inst {
-        self.b.push(InstData::Return { values: values.to_vec() }, &[])
+        self.b.push(InstData::Return { values: ValueList::from_slice(values) }, &[])
     }
 }
 

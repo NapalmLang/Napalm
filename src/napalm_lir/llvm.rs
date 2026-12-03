@@ -25,8 +25,9 @@
 
 use super::{
     Block, CallConv, ConvOp, DivOp, FloatBinOp, FloatCC, FloatUnOp, FuncTarget, Function, Inst, InstData, IntBinOp, IntCC,
-    MemFlagsData, OverflowOp, Signature, Type, Value, types,
+    MemFlagsData, OverflowOp, Signature, Type, Value, ValueList, types,
 };
+use compact_str::{CompactString, format_compact};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -99,7 +100,7 @@ struct Emitter<'a> {
     /// `branch_weights` metadata ids, by (then, else) counts.
     weights: &'a mut BTreeMap<(u32, u32), u32>,
     /// Entry parameter values of pointer parameters -> parameter index.
-    pointer_values: std::collections::HashMap<Value, usize>,
+    pointer_values: crate::napalm_collections::SmallMap16<Value, usize>,
     /// Each distinct set of regions some calls leave untouched, and its scope.
     call_scopes: Vec<(Vec<u32>, u32)>,
     scopes: &'a mut Scopes,
@@ -248,7 +249,7 @@ impl Emitter<'_> {
 
     /// Emit `data`. `edge_label` maps a (source block, successor index) edge
     /// to the label the branch must target (a split edge block or the block).
-    fn inst(&mut self, inst: Inst, data: &InstData, results: &[Value], edge_label: &dyn Fn(usize) -> String, cold: &dyn Fn(Block) -> bool) {
+    fn inst(&mut self, inst: Inst, data: &InstData, results: &[Value], edge_label: &dyn Fn(usize) -> CompactString, cold: &dyn Fn(Block) -> bool) {
         match data {
             InstData::Iconst { ty: value_ty, imm } => {
                 self.operands[results[0].index()] = Some(int_literal(*value_ty, *imm));
@@ -555,11 +556,11 @@ fn float_cc(cc: FloatCC) -> &'static str {
 
 /// Incoming edges of every block: (predecessor label, argument values).
 struct Edges {
-    incoming: Vec<Vec<(String, Vec<Value>)>>,
+    incoming: Vec<Vec<(CompactString, ValueList)>>,
     /// Per instruction with successors, the label each successor edge targets.
-    labels: std::collections::HashMap<u32, Vec<String>>,
+    labels: crate::napalm_collections::HashMap<u32, smallvec::SmallVec<[CompactString; 2]>>,
     /// Split edge blocks to emit: (label, target block).
-    splits: Vec<(String, Block)>,
+    splits: Vec<(CompactString, Block)>,
 }
 
 fn collect_edges(func: &Function, entry: Block) -> Edges {
@@ -569,23 +570,23 @@ fn collect_edges(func: &Function, entry: Block) -> Edges {
         splits: Vec::new(),
     };
     // The prologue enters the LIR entry block with the function arguments.
-    edges.incoming[entry.index()].push(("prologue".to_owned(), func.blocks[entry.index()].params.clone()));
+    edges.incoming[entry.index()].push((CompactString::const_new("prologue"), func.blocks[entry.index()].params.clone()));
     for (index, block) in func.blocks.iter().enumerate() {
         let Some(&last) = block.insts.last() else { continue };
         let data = &func.insts[last.index()].data;
         let successors = data.edges();
         let duplicate = successors.len() == 2 && successors[0].block == successors[1].block;
-        let mut labels = Vec::with_capacity(successors.len());
+        let mut labels = smallvec::SmallVec::new();
         for (slot, edge) in successors.iter().enumerate() {
-            let source = format!("b{index}");
+            let source = format_compact!("b{index}");
             if duplicate {
-                let split = format!("b{index}_e{slot}");
+                let split = format_compact!("b{index}_e{slot}");
                 edges.incoming[edge.block.index()].push((split.clone(), edge.args.clone()));
                 edges.splits.push((split.clone(), edge.block));
                 labels.push(split);
             } else {
                 edges.incoming[edge.block.index()].push((source, edge.args.clone()));
-                labels.push(format!("b{}", edge.block.0));
+                labels.push(format_compact!("b{}", edge.block.0));
             }
         }
         edges.labels.insert(last.0, labels);
@@ -983,10 +984,10 @@ mod tests {
         let params = b.block_params(entry).to_vec();
         let math = Signature::new(&[types::F64], &[types::F64], CallConv::Host);
         let sin = b.import_function(super::super::ExtFuncData {
-            name: "napalm_jit_sin".to_owned(), signature: math.clone(), target: FuncTarget::Symbol(0x1000), pure: true,
+            name: "napalm_jit_sin".into(), signature: math.clone(), target: FuncTarget::Symbol(0x1000), pure: true,
         });
         let effect = b.import_function(super::super::ExtFuncData {
-            name: "effect".to_owned(), signature: math, target: FuncTarget::Address(0x2000), pure: false,
+            name: "effect".into(), signature: math, target: FuncTarget::Address(0x2000), pure: false,
         });
         let call = b.ins().call(sin, &[params[0]]);
         let sine = b.inst_results(call)[0];

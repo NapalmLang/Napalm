@@ -4,8 +4,8 @@
 //! verified pass scheduling. The passes themselves live in
 //! `napalm_lir_optimizing.rs`.
 
-use super::{Block, BlockData, ConvOp, Edge, Function, Inst, InstData, InstNode, IntBinOp, IntCC, Type, Value, types};
-use std::collections::HashMap;
+use super::{ValueList, Block, BlockData, ConvOp, Edge, Function, Inst, InstData, InstNode, IntBinOp, IntCC, Type, Value, types};
+use crate::napalm_collections::HashMap;
 
 /// A LIR optimization pass. Passes that add or remove CFG edges must say so,
 /// so the cached CFG/dominator analyses are rebuilt.
@@ -406,7 +406,7 @@ pub fn preheader(f: &mut Function, cfg: &Cfg, lp: &Loop, create: bool) -> Option
     let types: Vec<Type> = f.blocks[header.index()].params.iter().map(|&p| f.value_type(p)).collect();
     f.blocks.push(BlockData::default());
     let pre = Block(f.blocks.len() as u32 - 1);
-    let params: Vec<Value> = types.iter().map(|&ty| f.new_value(ty)).collect();
+    let params: ValueList = types.iter().map(|&ty| f.new_value(ty)).collect();
     f.blocks[pre.index()].params = params.clone();
     f.blocks[pre.index()].cold = outside.iter().all(|p| f.blocks[p.index()].cold);
     let (jump, _) = new_inst(f, pre, InstData::Jump { dest: Edge { block: header, args: params } }, &[]);
@@ -482,8 +482,8 @@ pub fn replace_uses(f: &mut Function, aliases: &[Option<Value>]) {
 
 /// Create an instruction node (not yet placed in any block's list) with
 /// fresh result values.
-pub fn new_inst(f: &mut Function, block: Block, data: InstData, result_types: &[Type]) -> (Inst, Vec<Value>) {
-    let results: Vec<Value> = result_types.iter().map(|&ty| f.new_value(ty)).collect();
+pub fn new_inst(f: &mut Function, block: Block, data: InstData, result_types: &[Type]) -> (Inst, ValueList) {
+    let results: ValueList = result_types.iter().map(|&ty| f.new_value(ty)).collect();
     let inst = Inst(f.insts.len() as u32);
     f.insts.push(InstNode { data, results: results.clone(), block });
     (inst, results)
@@ -522,9 +522,9 @@ pub fn push_edge_arg(f: &mut Function, pred: Block, block: Block, value: Value) 
 
 /// The arguments `pred` passes to `block`; `None` when two edges from `pred`
 /// into `block` pass different ones.
-pub fn edge_args(f: &Function, pred: Block, block: Block) -> Option<Vec<Value>> {
+pub fn edge_args(f: &Function, pred: Block, block: Block) -> Option<ValueList> {
     let last = terminator(f, pred);
-    let mut found: Option<Vec<Value>> = None;
+    let mut found: Option<ValueList> = None;
     for edge in f.insts[last.index()].data.edges() {
         if edge.block != block { continue; }
         match &found {
@@ -678,7 +678,7 @@ pub struct MemoryModel {
 
 impl MemoryModel {
     pub fn new(f: &Function, cfg: &Cfg) -> Self {
-        let mut slots = HashMap::new();
+        let mut slots = HashMap::default();
         for &block in &cfg.rpo {
             for &inst in &f.blocks[block.index()].insts {
                 if let InstData::StackAddr { slot, offset: 0 } = f.insts[inst.index()].data {
@@ -1545,7 +1545,7 @@ pub fn demanded_bits(f: &Function, cfg: &Cfg, defs: &[Option<Inst>], known: &[Kn
     let count = f.value_types.len();
     let mut demanded = vec![0u64; count];
     let mut work: Vec<Value> = Vec::new();
-    let mut param_of: HashMap<Value, (Block, usize)> = HashMap::new();
+    let mut param_of: HashMap<Value, (Block, usize)> = HashMap::default();
     for &block in &cfg.rpo {
         if block == entry(f) { continue; }
         for (index, &param) in f.blocks[block.index()].params.iter().enumerate() {

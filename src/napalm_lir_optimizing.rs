@@ -53,7 +53,7 @@
 
 use super::optimizer::*;
 use super::*;
-use std::collections::{HashMap, HashSet};
+use crate::napalm_collections::{HashMap, HashSet};
 
 /// Optimize one LIR function in place.
 pub fn optimize(f: &mut Function) -> Result<(), String> {
@@ -324,7 +324,7 @@ impl LirOptimization for StackScalarReplacement {
         // One pass in reverse postorder (definitions precede their uses):
         // addresses derived from each slot (value -> (slot, byte offset)),
         // the accesses through them, and the slots whose address escapes.
-        let mut derived: HashMap<Value, (usize, i64)> = HashMap::new();
+        let mut derived: HashMap<Value, (usize, i64)> = HashMap::default();
         let mut accesses: Vec<Vec<(Inst, i64, Type)>> = vec![Vec::new(); slot_count];
         let mut escaped = vec![false; slot_count];
         for &block in &cfg.rpo {
@@ -455,7 +455,7 @@ impl LirOptimization for SsaConstruction {
         if !converted.iter().any(|&c| c) { return false; }
 
         // Zero constants for reads before any definition, at the entry.
-        let mut zeros: HashMap<Type, Value> = HashMap::new();
+        let mut zeros: HashMap<Type, Value> = HashMap::default();
         let mut zero = |f: &mut Function, ty: Type| -> Value {
             *zeros.entry(ty).or_insert_with(|| {
                 let data = if ty == types::F64 { InstData::F64const { bits: 0 } } else { InstData::Iconst { ty, imm: 0 } };
@@ -511,7 +511,7 @@ impl LirOptimization for SsaConstruction {
                                 None => zero(f, f.variables[var.index()]),
                             });
                         }
-                        let edge = &mut f.insts[last.index()].data.edges_mut()[slot].args;
+                        let edge = &mut f.insts[last.index()].data.edges_mut().into_iter().nth(slot).expect("edge").args;
                         edge.extend(values);
                     }
                     stack.push(Step::Exit(saved));
@@ -728,8 +728,8 @@ impl LirOptimization for Sccp {
             for &inst in &f.blocks[block.index()].insts {
                 let data = &f.insts[inst.index()].data;
                 let operands = match data {
-                    InstData::Jump { .. } => vec![],
-                    InstData::Brif { condition, .. } => vec![*condition],
+                    InstData::Jump { .. } => ValueList::new(),
+                    InstData::Brif { condition, .. } => smallvec::smallvec![*condition],
                     other => other.args(),
                 };
                 for arg in operands {
@@ -1402,7 +1402,7 @@ impl LirOptimization for AddressCanonicalization {
         let cfg = analyses.cfg(f);
         let defs = defs(f, cfg);
         let entry_block = entry(f);
-        let mut slot_starts: HashMap<StackSlot, Value> = HashMap::new();
+        let mut slot_starts: HashMap<StackSlot, Value> = HashMap::default();
         for &inst in &f.blocks[entry_block.index()].insts {
             if let InstData::StackAddr { slot, offset: 0 } = f.insts[inst.index()].data {
                 slot_starts.entry(slot).or_insert(f.insts[inst.index()].results[0]);
@@ -1491,7 +1491,7 @@ impl LirOptimization for GlobalValueNumbering {
     fn run(&self, f: &mut Function, analyses: &mut Analyses) -> bool {
         let cfg = analyses.cfg(f);
         // Scoped table: an entered block adds keys, leaving it removes them.
-        let table: std::cell::RefCell<HashMap<InstData, Value>> = std::cell::RefCell::new(HashMap::new());
+        let table: std::cell::RefCell<HashMap<InstData, Value>> = std::cell::RefCell::new(HashMap::default());
         let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
         let mut changed = false;
         let resolve = |value: Value, aliases: &[Option<Value>]| aliases[value.index()].unwrap_or(value);
@@ -1547,7 +1547,7 @@ impl LirOptimization for PartialRedundancyElimination {
         let defs = defs(f, cfg);
         let entry_block = entry(f);
         // Where each expression is computed.
-        let mut available: HashMap<InstData, Vec<(Block, Value)>> = HashMap::new();
+        let mut available: HashMap<InstData, Vec<(Block, Value)>> = HashMap::default();
         for &block in &cfg.rpo {
             for &inst in &f.blocks[block.index()].insts {
                 let node = &f.insts[inst.index()];
@@ -1566,7 +1566,7 @@ impl LirOptimization for PartialRedundancyElimination {
             {
                 continue;
             }
-            let Some(mut pred_args): Option<Vec<Vec<Value>>> = preds.iter().map(|&p| edge_args(f, p, block)).collect() else { continue };
+            let Some(mut pred_args): Option<Vec<ValueList>> = preds.iter().map(|&p| edge_args(f, p, block)).collect() else { continue };
             let insts = f.blocks[block.index()].insts.clone();
             for inst in insts {
                 let node = &f.insts[inst.index()];
@@ -2000,7 +2000,7 @@ impl LirOptimization for SimplifyCfg {
         // be left undefined.
         let entry_block = entry(f);
         let uses = use_counts(f, analyses.cfg(f));
-        let forwarding: Vec<Option<(Vec<Value>, Edge)>> = f.blocks.iter().enumerate().map(|(index, data)| {
+        let forwarding: Vec<Option<(ValueList, Edge)>> = f.blocks.iter().enumerate().map(|(index, data)| {
             let block = Block(index as u32);
             if block == entry_block || data.insts.len() != 1 { return None; }
             match &f.insts[data.insts[0].index()].data {
@@ -2021,7 +2021,7 @@ impl LirOptimization for SimplifyCfg {
                 // Follow a bounded chain of forwarding blocks.
                 for _ in 0..8 {
                     let Some((params, dest)) = &forwarding[edge.block.index()] else { break };
-                    let mapped: Vec<Value> = dest.args.iter().map(|arg| {
+                    let mapped: ValueList = dest.args.iter().map(|arg| {
                         params.iter().position(|p| p == arg).map_or(*arg, |i| edge.args[i])
                     }).collect();
                     // A forwarding block may use values defined elsewhere only
@@ -2063,7 +2063,7 @@ impl LirOptimization for SimplifyCfg {
                 let moved = std::mem::take(&mut f.blocks[target.index()].insts);
                 // The emptied target becomes unreachable; give it a terminator
                 // so the function verifies until it is compacted away.
-                let (stub, _) = new_inst(f, target, InstData::Return { values: vec![] }, &[]);
+                let (stub, _) = new_inst(f, target, InstData::Return { values: ValueList::new() }, &[]);
                 f.blocks[target.index()].insts.push(stub);
                 f.blocks[block.index()].insts.pop();
                 for &inst in &moved { f.insts[inst.index()].block = block; }
@@ -2258,7 +2258,7 @@ fn hoistable(f: &Function, cfg: &Cfg, slots: &MemoryModel, lp: &Loop, memory: &L
 fn loop_invariants(f: &Function, cfg: &Cfg, slots: &MemoryModel, lp: &Loop,
                    value_block: &dyn Fn(Value) -> Option<Block>) -> Vec<Inst> {
     let memory = LoopMemory::new(f, lp);
-    let mut invariant: HashSet<Value> = HashSet::new();
+    let mut invariant: HashSet<Value> = HashSet::default();
     let mut order = Vec::new();
     for &block in &lp.blocks {
         if f.blocks[block.index()].cold { continue; }
@@ -2274,7 +2274,7 @@ fn loop_invariants(f: &Function, cfg: &Cfg, slots: &MemoryModel, lp: &Loop,
         }
     }
     let is_constant = |inst: Inst| matches!(f.insts[inst.index()].data, InstData::Iconst { .. } | InstData::F64const { .. });
-    let mut needed: HashSet<Value> = HashSet::new();
+    let mut needed: HashSet<Value> = HashSet::default();
     let mut hoist = Vec::new();
     for &inst in order.iter().rev() {
         if !is_constant(inst) || needed.contains(&f.insts[inst.index()].results[0]) {
@@ -2426,7 +2426,7 @@ impl LirOptimization for LoopScalarPromotion {
                 let landing = Block(f.blocks.len() as u32);
                 f.blocks.push(BlockData { cold: f.blocks[target.index()].cold, ..BlockData::default() });
                 let last = terminator(f, source);
-                let edge = &mut f.insts[last.index()].data.edges_mut()[slot];
+                let edge = f.insts[last.index()].data.edges_mut().into_iter().nth(slot).expect("exit edge");
                 let dest = Edge { block: target, args: std::mem::take(&mut edge.args) };
                 edge.block = landing;
                 let (jump, _) = new_inst(f, landing, InstData::Jump { dest }, &[]);
@@ -2511,7 +2511,7 @@ fn basic_ivs(f: &Function, defs: &[Option<Inst>], lp: &Loop) -> Vec<BasicIv> {
 
 /// The header's predecessors outside the loop with the arguments each passes
 /// (`None` when one passes different ones on two edges).
-fn entry_args(f: &Function, cfg: &Cfg, lp: &Loop) -> Option<Vec<(Block, Vec<Value>)>> {
+fn entry_args(f: &Function, cfg: &Cfg, lp: &Loop) -> Option<Vec<(Block, ValueList)>> {
     cfg.preds[lp.header.index()].iter()
         .filter(|&&p| !lp.contains(p))
         .map(|&p| edge_args(f, p, lp.header).map(|args| (p, args)))
@@ -2521,7 +2521,7 @@ fn entry_args(f: &Function, cfg: &Cfg, lp: &Loop) -> Option<Vec<(Block, Vec<Valu
 /// Adds a header parameter of type `ty` to `lp`: each entry predecessor
 /// passes `init(pred, its args)`, each latch `step(latch, param)`; both build
 /// their value with instructions placed before the predecessor's terminator.
-fn add_loop_param(f: &mut Function, cfg: &Cfg, lp: &Loop, ty: Type, entries: &[(Block, Vec<Value>)],
+fn add_loop_param(f: &mut Function, cfg: &Cfg, lp: &Loop, ty: Type, entries: &[(Block, ValueList)],
                   init: &dyn Fn(&mut Function, Block, &[Value]) -> Value,
                   step: &dyn Fn(&mut Function, Block, Value) -> Value) -> Value {
     let header = lp.header;
@@ -2555,7 +2555,7 @@ impl LirOptimization for InductionVariableSimplification {
         let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
         let mut changed = false;
         // Extensions of each value (for widening).
-        let mut extensions: HashMap<Value, Vec<(Inst, ConvOp)>> = HashMap::new();
+        let mut extensions: HashMap<Value, Vec<(Inst, ConvOp)>> = HashMap::default();
         for &block in &cfg.rpo {
             for &inst in &f.blocks[block.index()].insts {
                 if let InstData::Conv { op: op @ (ConvOp::Sextend | ConvOp::Uextend), ty: types::I64, arg } = f.insts[inst.index()].data {
@@ -2564,7 +2564,7 @@ impl LirOptimization for InductionVariableSimplification {
             }
         }
         // Wrap-freedom of every `iadd_imm` at its definition: (signed, unsigned).
-        let mut no_wrap: HashMap<Value, (bool, bool)> = HashMap::new();
+        let mut no_wrap: HashMap<Value, (bool, bool)> = HashMap::default();
         let wants_ranges = loops.iter().any(|lp| basic_ivs(f, &defs, lp).iter().any(|iv| extensions.contains_key(&iv.param)));
         if wants_ranges && let Some(mut ranges) = ValueRanges::compute(f, cfg, &defs) {
             let fr = &*f;
@@ -2897,7 +2897,7 @@ impl LirOptimization for DeadCode {
         let mut dead = vec![false; f.insts.len()];
         let mut dead_count = 0usize;
         // Block parameter -> (block, index) for parameters of reachable blocks.
-        let mut param_of: HashMap<Value, (Block, usize)> = HashMap::new();
+        let mut param_of: HashMap<Value, (Block, usize)> = HashMap::default();
         for &block in &blocks {
             if block == entry_block { continue; }
             for (index, &param) in f.blocks[block.index()].params.iter().enumerate() {
@@ -3448,7 +3448,7 @@ mod tests {
         assert_eq!(count(&plain, |d| matches!(d, InstData::Store { .. })), 1, "{plain}");
         let mut called = slot_loop(true, |b| {
             let callee = b.import_function(ExtFuncData {
-                name: "effect".to_owned(),
+                name: "effect".into(),
                 signature: host(&[], &[]),
                 target: FuncTarget::Address(0x1000),
                 pure: false,
@@ -3540,7 +3540,7 @@ mod tests {
         assert_eq!(count(&func, |d| matches!(d, InstData::Select { condition, .. } if *condition == x)), 1, "{func}");
         // The swapped branch now leads to `no` (which returns `a`) when outside.
         let _ = (yes, no);
-        let returns_a = |block: Block| matches!(&func.insts[terminator(&func, block).index()].data, InstData::Return { values } if values == &[a]);
+        let returns_a = |block: Block| matches!(&func.insts[terminator(&func, block).index()].data, InstData::Return { values } if values.as_slice() == [a]);
         assert_eq!(count(&func, |d| matches!(d, InstData::Brif { condition, then, .. } if *condition == outside && returns_a(then.block))), 1, "{func}");
     }
 

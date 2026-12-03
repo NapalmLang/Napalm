@@ -10,7 +10,7 @@ use super::{
 use cranelift::codegen::ir::{self as clir, BlockArg as ClBlockArg};
 use cranelift::frontend::{FunctionBuilder as ClBuilder, Variable as ClVariable};
 use cranelift::prelude::{AbiParam, InstBuilder, Value as ClValue};
-use std::collections::HashMap;
+use crate::napalm_collections::HashMap;
 
 pub fn cl_type(ty: Type) -> cranelift::prelude::Type {
     match ty {
@@ -348,7 +348,7 @@ pub fn emit(
         slots: Vec::with_capacity(lir.stack_slots.len()),
         funcs: vec![None; lir.ext_funcs.len()],
         sigs: vec![None; lir.signatures.len()],
-        regions: HashMap::new(),
+        regions: HashMap::default(),
         host,
         resolve,
         b,

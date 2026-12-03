@@ -34,7 +34,7 @@ fn replace_result(trace: &mut Trace, node: usize, value: TraceValueId) {
 /// - a `StoreAbsoluteValue` establishes the exact value at that stable address;
 /// - `Runtime` and `RuntimeCall` invalidate both maps because runtime code may
 ///   mutate registers, globals, module state, or switch the active frame;
-/// - `ReactiveFieldWritten` invalidates the absolute map: it bumps the VM's
+/// - `ReactiveFieldWritten` / `ReactiveNative` invalidate the absolute map: they change the VM's
 ///   reactive hit epoch, which computed-hit fast paths read as an absolute slot;
 /// - heap stores do not alias either namespace.
 #[derive(Default)]
@@ -61,7 +61,7 @@ impl TraceOptimization for ArchitecturalLoadForwarding {
             for node in trace.nodes.iter().filter(|node| !preheader.contains(&node.id)) {
                 match &node.kind {
                     TraceInst::Runtime { .. } | TraceInst::RuntimeCall { .. } => body_barrier = true,
-                    TraceInst::ReactiveFieldWritten { .. } => body_absolute_barrier = true,
+                    TraceInst::ReactiveFieldWritten { .. } | TraceInst::ReactiveNative { .. } => body_absolute_barrier = true,
                     TraceInst::CommitFrameSlot { slot, .. } => { body_slots.insert(*slot); }
                     TraceInst::StoreAbsoluteValue { address, .. } => { body_addresses.insert(*address); }
                     _ => {}
@@ -93,7 +93,7 @@ impl TraceOptimization for ArchitecturalLoadForwarding {
                     frames.clear();
                     absolute.clear();
                 }
-                TraceInst::ReactiveFieldWritten { .. } => absolute.clear(),
+                TraceInst::ReactiveFieldWritten { .. } | TraceInst::ReactiveNative { .. } => absolute.clear(),
                 TraceInst::CommitFrameSlot { slot, value } => {
                     let value = trace.canonical_value(value);
                     frames.retain(|(known_slot, _), _| *known_slot != slot);

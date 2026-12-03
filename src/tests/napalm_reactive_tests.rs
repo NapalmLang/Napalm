@@ -320,6 +320,35 @@ fn reactive_recomputed_computed_inside_a_collector_and_under_a_watcher() {
 }
 
 #[test]
+fn loops_with_a_fixed_trip_count_still_get_a_trace() {
+    // `inner` runs exactly ten iterations per call. Retry thresholds that are
+    // multiples of ten used to start every recording on the final iteration
+    // (which leaves the loop), so the loop never got a trace.
+    let (program, entry, manifest) = compile_typescript_module(r#"
+        let total = 0;
+        function inner() {
+            let i = 0;
+            while (i < 10) { total = total + i; i = i + 1; }
+        }
+        for (let round = 0; round < 3000; round++) { inner(); }
+        var result = total;
+    "#);
+    let mut vm = source_vm(&program, &manifest);
+    vm.set_jit_options(Some(TracingJitOptions { hot_loop_threshold: 10, hot_entry_threshold: 1_000_000, ..Default::default() }));
+    vm.run_module(entry).unwrap();
+    assert_eq!(source_result(&vm), 45.0 * 3000.0);
+    let jit = vm.jit.as_ref().unwrap();
+    assert!(
+        // The only loop outside the module body is `inner`'s.
+        jit.compiled_traces_for_test().any(|trace| {
+            matches!(trace.anchor.kind, crate::napalm_trace_ir::TraceKind::Loop) && trace.anchor.location.function != entry
+        }),
+        "{:?}",
+        vm.jit_stats()
+    );
+}
+
+#[test]
 fn reactive_native_writes_notify_watchers_and_skip_equal_values() {
     // Setter/field writes inside hot loops run natively in reactive VMs; they
     // must still bump the epoch on a change (computed re-validation) and leave

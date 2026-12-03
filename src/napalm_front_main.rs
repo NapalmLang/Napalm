@@ -515,34 +515,28 @@ function __reactiveUpdateHook() {
     }
 }
 
-function __reactiveDrainLoop() {
-    let effect = __Reactive.__effectNext();
-    while (effect != null) {
-        // Read before the run starts collecting dependencies.
-        const id = effect.__id;
-        const fn = effect.__fn;
-        // Refresh the computed values it read first: an effect only runs when
-        // something it read really changed (equal results stop propagation).
-        let state = __Reactive.__effectStart(effect, id);
-        while (state == 2) {
-            __Reactive.__effectRefresh(effect, id);
-            state = __Reactive.__effectStart(effect, id);
-        }
-        if (state == 1) {
-            try {
-                fn();
-            } finally {
-                __Reactive.__effectEnd(effect, id);
-            }
-        }
-        effect = __Reactive.__effectNext();
-    }
+function __reactiveRefresh() {
+    __Reactive.__effectRefresh();
 }
 
 function __reactiveDrain() {
     if (__Reactive.__drainBegin()) {
         try {
-            __reactiveDrainLoop();
+            // Each step answers the function of an effect whose run has
+            // started, or `__reactiveRefresh` when the next effect read a
+            // computed value that must be refreshed first: an effect only runs
+            // when something it read really changed (equal results stop
+            // propagation). Truthiness, not `fn != null`: that is a method
+            // call on the closure.
+            let fn = __Reactive.__effectNext();
+            while (fn) {
+                try {
+                    fn();
+                } finally {
+                    __Reactive.__effectEnd();
+                }
+                fn = __Reactive.__effectNext();
+            }
         } finally {
             __Reactive.__drainEnd();
         }
@@ -587,16 +581,15 @@ class Effect {
         this.__context = context;
         this.__fn = fn;
         this.__disposed = false;
-        const id = __Reactive.__effectCreate(this);
+        const id = __Reactive.__effectCreate(this, fn);
         this.__id = id;
         __reactiveLiveEffects = __reactiveLiveEffects + 1;
         __reactiveUpdateHook();
-        // A first run always starts.
         __Reactive.__effectStart(this, id);
         try {
             fn();
         } finally {
-            __Reactive.__effectEnd(this, id);
+            __Reactive.__effectEnd();
         }
         // Writes of the first run only queued other effects.
         __reactiveDrain();
@@ -622,7 +615,7 @@ class Context {
     constructor() {
         // Effects live as long as their Context (or until disposed).
         this.__effects = [];
-        __Reactive.__reactiveInstall(__reactiveDrain);
+        __Reactive.__reactiveInstall(__reactiveDrain, __reactiveRefresh);
     }
 
     source(value) {

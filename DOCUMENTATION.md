@@ -2479,7 +2479,8 @@ that uses `Context` and does not declare `Context`, `Source`, `Computed`, or
 `Effect` itself. Each such module gets its own copy, so a class-typed
 annotation (`x: Source`) names the copy of that module. Computed values read
 in hot loops are recomputed inside native JIT traces, like class `computed`
-properties.
+properties, and effect runs execute inside the native trace of the drain
+loop, dependency tracking included.
 
 ## 16. Enums
 

@@ -72,6 +72,8 @@ struct InlineEffects {
     cells: Vec<(TraceValueId, TraceValueId)>,
     /// Recording-time word of each buffered cell (parallel to `cells`).
     cell_words: Vec<Option<RegisterWord>>,
+    /// Buffered module-variable writes: (stable slot address, value).
+    module_stores: Vec<(u64, TraceValueId)>,
     /// Identity bases whose exact class (hence field layout and field types)
     /// is guarded inside this inlined region.
     class_guarded: Vec<TraceValueId>,
@@ -207,15 +209,24 @@ impl TraceRecorder<'_> {
         &self, runtime: &R, program: &BytecodeProgram, op: &RecordedOp,
         builder: &mut crate::napalm_trace_ir::TraceBuilder,
     ) -> Result<ExpectedStep, RecordingAbort> {
+        let declined = |why: &str| {
+            if jit_events_enabled() {
+                eprintln!("[napalm-jit] closure call at {:?}:{} declined: {why}", op.location.function, op.location.pc.0);
+            }
+            RecordingAbort::UnsupportedCall
+        };
         if op.opcode != Opcode::Invoke || op.c as usize != op.args.len() {
-            return Err(RecordingAbort::UnsupportedCall);
+            return Err(declined("not a plain call"));
         }
         let closure_word = runtime
             .trace_read_slot(FrameSlot::General(Reg(op.b)))
-            .map_err(|_| RecordingAbort::UnsupportedCall)?;
+            .map_err(|_| declined("subject register unreadable"))?;
         let target = runtime
             .trace_invoke_closure_target(op.location.function, op.x, closure_word)
-            .ok_or(RecordingAbort::UnsupportedCall)?;
+            .ok_or_else(|| declined(&format!(
+                "subject ({:?}) is not a closure call target",
+                runtime.trace_heap_object_kind(closure_word)
+            )))?;
         self.inline_call_impl(runtime, program, op, builder, Some((target, closure_word)), None)
     }
 
@@ -244,18 +255,16 @@ impl TraceRecorder<'_> {
         closure: Option<(FuncId, RegisterWord)>,
         fresh_receiver: Option<u64>,
     ) -> Result<ExpectedStep, RecordingAbort> {
-        // Reactive dependency tracking is intentionally implemented in the baseline
-        // field handlers. Bounded replayable inlining would otherwise turn a
-        // LoadField into a native HeapLoadField and make the dependency invisible.
+        // A dependency collector may be running while recording (an effect or
+        // computed body): inlined reads report to whatever collector runs when
+        // the trace executes (`ReactiveTrackField`, computed reads), so the
+        // same code is valid inside and outside collection.
         let declined = |why: &str| {
             if jit_events_enabled() {
                 eprintln!("[napalm-jit] inline at {:?}:{} declined: {why}", op.location.function, op.location.pc.0);
             }
             RecordingAbort::UnsupportedCall
         };
-        if runtime.trace_reactive_tracking_active() {
-            return Err(declined("a dependency collector is active while recording"));
-        }
         if builder.trace().stats.inlined_calls >= MAX_INLINED_FRAMES_PER_TRACE {
             return Err(declined("inlined frame budget of the trace is spent"));
         }
@@ -320,6 +329,7 @@ impl TraceRecorder<'_> {
             stores: Vec::new(),
             cells: Vec::new(),
             cell_words: Vec::new(),
+            module_stores: Vec::new(),
             class_guarded: Vec::new(),
             fresh: Vec::new(),
             steps: 0,
@@ -474,6 +484,12 @@ impl TraceRecorder<'_> {
             let cell = cells.iter().find(|(known, _)| *known == cell).map(|(_, entry)| *entry).unwrap();
             builder.emit0(TraceInst::HeapStoreCell { cell, value, exit });
         }
+        for (position, &(address, value)) in fx.module_stores.iter().enumerate() {
+            if fx.module_stores[position + 1..].iter().any(|(later, _)| *later == address) {
+                continue; // only the last write to one slot is observable
+            }
+            builder.emit0(TraceInst::StoreAbsoluteValue { address, value });
+        }
     }
 
     /// Ensure the exact class of `object` (observed as `word`) is guarded, so
@@ -542,7 +558,7 @@ impl TraceRecorder<'_> {
             };
             use Opcode::*;
             // Copies keep the recording-time word of their source.
-            let module_slot = if inst.opcode == LoadModuleVar {
+            let module_slot = if matches!(inst.opcode, LoadModuleVar | StoreModuleVar) {
                 runtime.trace_module_slot_address(inst.location)
             } else {
                 None
@@ -697,13 +713,25 @@ impl TraceRecorder<'_> {
                 }
                 LoadModuleVar => {
                     // The value is reloaded natively; anything resolved from the
-                    // observed word (e.g. a nested closure call) is guarded.
-                    let address = module_slot.ok_or(RecordingAbort::UnsupportedCall)?;
-                    builder.emit1(
-                        TraceInst::LoadAbsoluteValue { address: address as u64 },
-                        TraceType::Any,
-                        TraceRep::Tagged,
-                    )
+                    // observed word (e.g. a nested closure call) is guarded. A
+                    // write buffered by this call tree is forwarded.
+                    let address = module_slot.ok_or(RecordingAbort::UnsupportedCall)? as u64;
+                    match fx.module_stores.iter().rev().find(|(stored, _)| *stored == address) {
+                        Some(&(_, value)) => value,
+                        None => builder.emit1(
+                            TraceInst::LoadAbsoluteValue { address },
+                            TraceType::Any,
+                            TraceRep::Tagged,
+                        ),
+                    }
+                }
+                StoreModuleVar => {
+                    // Buffered like field writes: emitted behind every guard.
+                    let address = module_slot.ok_or(RecordingAbort::UnsupportedCall)? as u64;
+                    let value = scalar(&frame, builder, inst.a, TraceRep::Tagged)?;
+                    fx.module_stores.push((address, value));
+                    pc = inst.next_pc;
+                    continue;
                 }
                 MoveFromArg => *frame.args.get(inst.b as usize).ok_or(RecordingAbort::UnsupportedCall)?,
                 MoveFromSpecial if inst.b == 0 => frame.receiver.ok_or(RecordingAbort::UnsupportedCall)?,
@@ -1237,12 +1265,9 @@ impl TraceRecorder<'_> {
         &self, runtime: &R, program: &BytecodeProgram, op: &RecordedOp,
         builder: &mut crate::napalm_trace_ir::TraceBuilder,
     ) -> Result<Option<ExpectedStep>, RecordingAbort> {
-        // A collector running at the call site would have to see this read
-        // (and the body's) while recording; keep the baseline call then.
-        if !runtime.trace_reactive_enabled()
-            || runtime.trace_reactive_tracking_active()
-            || runtime.trace_reactive_computed_helpers().is_none()
-        {
+        // A collector running at the call site sees the read through the
+        // commit (`nested: false`), whenever the trace runs.
+        if !runtime.trace_reactive_enabled() || runtime.trace_reactive_computed_helpers().is_none() {
             return Ok(None);
         }
         let (receiver_reg, target, classes) = match op.opcode {
@@ -1264,7 +1289,11 @@ impl TraceRecorder<'_> {
             return Ok(None);
         }
         let Ok(receiver_word) = runtime.trace_read_slot(FrameSlot::General(receiver_reg)) else { return Ok(None) };
-        if runtime.trace_computed_needs_run(target, receiver_word).is_none() {
+        // Due to run, or current but read while a collector runs (the native
+        // hit path compares against an epoch no instance holds then).
+        if runtime.trace_computed_needs_run(target, receiver_word).is_none()
+            && runtime.trace_computed_current(target, receiver_word).is_none()
+        {
             return Ok(None);
         }
         let checkpoint = builder.clone();
@@ -1304,6 +1333,7 @@ impl TraceRecorder<'_> {
             stores: Vec::new(),
             cells: Vec::new(),
             cell_words: Vec::new(),
+            module_stores: Vec::new(),
             class_guarded: Vec::new(),
             fresh: Vec::new(),
             steps: 0,
@@ -1322,8 +1352,9 @@ impl TraceRecorder<'_> {
             fx.devirtualized += 1;
         }
         let value = self.inline_computed_read(runtime, program, builder, &mut fx, target, callee, receiver, receiver_word)?;
-        // Writes inside recomputed bodies are refused, so nothing is buffered.
-        debug_assert!(fx.stores.is_empty() && fx.cells.is_empty());
+        // Field and cell writes inside recomputed bodies are refused; module
+        // variables (a run counter, say) are buffered like anywhere else.
+        self.flush_inline_effects(builder, &fx, runtime.trace_reactive_enabled());
         self.write_gpr(builder, op.a, value);
         builder.write_slot(FrameSlot::Return(ReturnReg(0)), value);
         builder.trace_mut().stats.inlined_calls += fx.frames;
@@ -1417,6 +1448,20 @@ impl TraceRecorder<'_> {
                 TraceRep::Tagged,
             );
             builder.emit0(TraceInst::GuardEq { lhs: validated, rhs: current, exit });
+            let cached = builder.emit1(
+                TraceInst::HeapLoadField { object, slot: cache_slot, exit },
+                TraceType::Any,
+                TraceRep::Tagged,
+            );
+            edge(fx, cache_slot);
+            return Ok(cached);
+        }
+        if let Some(cache_slot) = runtime.trace_computed_current(target, receiver_word) {
+            // Current, read while a collector runs: validated and reported as
+            // an edge by the helper, then an ordinary load of the cache.
+            let nested = fx.deps.is_some();
+            builder.emit0(TraceInst::ReactiveComputedTrack { receiver, cache_slot, nested, exit });
+            let object = self.guard_heap_object(builder, receiver, TraceHeapObjectKind::Instance, exit);
             let cached = builder.emit1(
                 TraceInst::HeapLoadField { object, slot: cache_slot, exit },
                 TraceType::Any,

@@ -1515,13 +1515,13 @@ pub fn install_hir_builtins(program: &mut Program) -> BuiltinManifest {
     // Entry points of the standalone reactivity prelude (Context/Source/
     // Computed/Effect), see napalm_reactive_vm.rs.
     for (name, arity, native) in [
-        ("__reactiveInstall", 1, ReactiveNative::Install),
-        ("__effectCreate", 1, ReactiveNative::EffectCreate),
+        ("__reactiveInstall", 2, ReactiveNative::Install),
+        ("__effectCreate", 2, ReactiveNative::EffectCreate),
         ("__effectStart", 2, ReactiveNative::EffectStart),
-        ("__effectEnd", 2, ReactiveNative::EffectEnd),
+        ("__effectEnd", 0, ReactiveNative::EffectEnd),
         ("__effectDispose", 2, ReactiveNative::EffectDispose),
         ("__effectNext", 0, ReactiveNative::EffectNext),
-        ("__effectRefresh", 2, ReactiveNative::EffectRefresh),
+        ("__effectRefresh", 0, ReactiveNative::EffectRefresh),
         ("__drainBegin", 0, ReactiveNative::DrainBegin),
         ("__drainEnd", 0, ReactiveNative::DrainEnd),
         ("__batchBegin", 0, ReactiveNative::BatchBegin),

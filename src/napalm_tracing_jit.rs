@@ -410,6 +410,15 @@ pub const TRACE_REACTIVE_COMMIT_NESTED: u64 = 1 << 32;
 pub const TRACE_REACTIVE_COMMIT_FUNCTION_SHIFT: u32 = 33;
 /// Edges one native commit can carry (two scratch words each).
 pub const TRACE_REACTIVE_MAX_DEPS: usize = MAX_NAPALM_ARITY / 2;
+/// Probe mode bits above the cache slot word: `ReactiveComputedTrack` (the
+/// value must be current; report it as an edge unless nested).
+pub const TRACE_REACTIVE_PROBE_TRACK: u64 = 1 << 33;
+pub const TRACE_REACTIVE_PROBE_NESTED: u64 = 1 << 32;
+/// `(runtime, ReactiveNative code) -> result word` for `TraceInst::ReactiveNative`;
+/// `TRACE_REACTIVE_NATIVE_FAILED` replays the call in the interpreter.
+pub type NativeReactiveLeafFn = unsafe extern "C" fn(*mut c_void, u64) -> u64;
+/// No Value has these bits (heap words keep bits 32..48 clear).
+pub const TRACE_REACTIVE_NATIVE_FAILED: u64 = u64::MAX;
 
 #[repr(C, align(16))]
 pub struct TraceActivation {
@@ -500,6 +509,8 @@ pub struct TraceActivation {
     /// `NativeReactiveCommitFn`). Commits stage their edges in `direct_call_args`.
     pub reactive_probe: NativeReactiveProbeFn,
     pub reactive_commit: NativeReactiveCommitFn,
+    /// Zero-argument effect-machinery entry points (`TraceInst::ReactiveNative`).
+    pub reactive_native: NativeReactiveLeafFn,
     /// `TRACE_EXIT_VIRTUAL_WORDS` words, written only by native side exits that
     /// materialize sunk objects (see `ExitVirtualWord`). Owned by the manager,
     /// so entering a trace never initializes them. Not a GC root: Rust consumes
@@ -517,6 +528,7 @@ unsafe extern "C" fn unavailable_reactive_field(_: *mut c_void, _: u64, _: u64, 
 /// Fallback probe: always side-exits (the baseline read runs instead).
 unsafe extern "C" fn unavailable_reactive_probe(_: *mut c_void, _: u64, _: u64) -> u32 { 0 }
 unsafe extern "C" fn unavailable_reactive_commit(_: *mut c_void, _: u64, _: u64, _: u64, _: *const u64, _: u64) {}
+unsafe extern "C" fn unavailable_reactive_native(_: *mut c_void, _: u64) -> u64 { TRACE_REACTIVE_NATIVE_FAILED }
 
 /// Default `tier_up_pending` target when no upgraded tier exists.
 static NO_TIER_UP_PENDING: AtomicU32 = AtomicU32::new(0);
@@ -562,6 +574,7 @@ impl TraceActivation {
             reactive_field: unavailable_reactive_field,
             reactive_probe: unavailable_reactive_probe,
             reactive_commit: unavailable_reactive_commit,
+            reactive_native: unavailable_reactive_native,
             exit_virtual_words: std::ptr::null_mut(),
         }
     }
@@ -872,6 +885,15 @@ pub trait TraceRuntime {
     /// when reading it right now would run its body (a recording-time
     /// prediction that changes no state).
     fn trace_computed_needs_run(&self, _function: FuncId, _receiver: RegisterWord) -> Option<u32> { None }
+    /// The hidden cache slot of the `computed` getter `function` on `receiver`
+    /// when its cached value is current right now (read while a collector
+    /// runs, when the native hit path cannot apply).
+    fn trace_computed_current(&self, _function: FuncId, _receiver: RegisterWord) -> Option<u32> { None }
+    /// The zero-argument effect-machinery native an Invoke at `function`/`cache`
+    /// on `receiver` reaches (its `ReactiveNative` code) and the receiver
+    /// classes that resolve to it.
+    fn trace_reactive_native(&self, _function: FuncId, _cache: u32, _receiver: RegisterWord) -> Option<(u8, Vec<u64>)> { None }
+    fn trace_reactive_native_helper(&self) -> Option<NativeReactiveLeafFn> { None }
     /// A read of the `computed` getter `function` on `receiver` that would be
     /// answered from the instance right now: the absolute slot of its cached
     /// value (the validation epoch sits in the next slot) and the address of
@@ -1049,6 +1071,16 @@ pub trait TraceRuntime {
     /// if execution suspends/fails/switches fiber or otherwise cannot resume at
     /// the requested continuation.
     fn trace_execute_call_to_return(&mut self) -> Result<TraceStep, Self::RuntimeError>;
+
+    /// `trace_execute_call_to_return` that also names the functions the call
+    /// ran (recording only): a loop that owns a native trace must not end up
+    /// buried in another trace's call-to-return boundary, where it would run
+    /// in the baseline interpreter.
+    fn trace_execute_call_to_return_observed(
+        &mut self,
+    ) -> Result<(TraceStep, smallvec::SmallVec<[FuncId; 4]>), Self::RuntimeError> {
+        Ok((self.trace_execute_call_to_return()?, smallvec::SmallVec::new()))
+    }
 
     fn trace_activation_inputs(
         &mut self,
@@ -2837,6 +2869,33 @@ impl<'a> TraceRecorder<'a> {
         }
     }
 
+    /// `__Reactive.<entry>()` of the reactive prelude's effect machinery as a
+    /// native leaf instead of a call-to-return boundary. Epoch and receiver
+    /// class guards keep the target fixed; an error replays the call.
+    fn record_reactive_native<R: TraceRuntime>(
+        &self,
+        runtime: &R,
+        op: &RecordedOp,
+        builder: &mut crate::napalm_trace_ir::TraceBuilder,
+    ) -> Result<bool, RecordingAbort> {
+        if op.opcode != Opcode::Invoke || op.c != 0 || !op.args.is_empty() || runtime.trace_reactive_native_helper().is_none() {
+            return Ok(false);
+        }
+        let Ok(receiver_word) = runtime.trace_read_slot(FrameSlot::General(Reg(op.b))) else {
+            return Ok(false);
+        };
+        let Some((native, classes)) = runtime.trace_reactive_native(op.location.function, op.x, receiver_word) else {
+            return Ok(false);
+        };
+        let exit = builder.add_side_exit(ExitReason::GuardValue, op.location.pc);
+        builder.emit0(TraceInst::GuardMethodEpoch { expected: runtime.trace_method_epoch(), exit });
+        let receiver = self.read_gpr(builder, op.b, TraceType::Any, TraceRep::Tagged)?;
+        builder.emit1(TraceInst::GuardClass { value: receiver, classes, exit }, TraceType::Any, TraceRep::Tagged);
+        let result = builder.emit1(TraceInst::ReactiveNative { native, exit }, TraceType::Any, TraceRep::Tagged);
+        self.write_gpr(builder, op.a, result);
+        Ok(true)
+    }
+
     /// Native fast path for reading a `computed` property whose cached value is
     /// current. The instance keeps the value and the reactive epoch at which
     /// it was validated in two hidden slots, so a hit is two field loads and
@@ -3559,25 +3618,23 @@ impl<'a> TraceRecorder<'a> {
             // First choice: inline the closure body (captures included), which
             // removes the native -> runtime -> callee frame round trip entirely.
             let inline_checkpoint = builder.clone();
-            if !runtime.trace_reactive_tracking_active() {
-                match self.inline_closure_call(runtime, program, op, builder) {
-                    Ok(step) => return Ok(step),
-                    Err(
-                        reason @ (RecordingAbort::UnsupportedCall
-                        | RecordingAbort::UnsupportedOpcode(_)
-                        | RecordingAbort::UnsupportedConstant
-                        | RecordingAbort::RepresentationConflict),
-                    ) => {
-                        if jit_events_enabled() {
-                            eprintln!(
-                                "[napalm-jit] closure inline at {:?}:{} rejected: {reason}",
-                                op.location.function, op.location.pc.0
-                            );
-                        }
-                        *builder = inline_checkpoint;
+            match self.inline_closure_call(runtime, program, op, builder) {
+                Ok(step) => return Ok(step),
+                Err(
+                    reason @ (RecordingAbort::UnsupportedCall
+                    | RecordingAbort::UnsupportedOpcode(_)
+                    | RecordingAbort::UnsupportedConstant
+                    | RecordingAbort::RepresentationConflict),
+                ) => {
+                    if jit_events_enabled() {
+                        eprintln!(
+                            "[napalm-jit] closure inline at {:?}:{} rejected: {reason}",
+                            op.location.function, op.location.pc.0
+                        );
                     }
-                    Err(error) => return Err(error),
+                    *builder = inline_checkpoint;
                 }
+                Err(error) => return Err(error),
             }
             let closure_checkpoint = builder.clone();
             match self.direct_invoke_closure_call(runtime, program, op, builder) {
@@ -5276,6 +5333,7 @@ impl<'a> TraceRecorder<'a> {
 
             Invoke => {
                 if self.record_num_invoke(runtime, program, function, op, builder)?
+                    || self.record_reactive_native(runtime, op, builder)?
                     || self.record_computed_hit(runtime, program, op, builder)?
                     || self.record_list_invoke(runtime, op, builder)?
                     || self.record_map_invoke(runtime, op, builder)?
@@ -7114,7 +7172,24 @@ impl<'a> TraceRecorder<'a> {
             }
 
             let mut step = match expected {
-                ExpectedStep::RuntimeCall => runtime.trace_execute_call_to_return(),
+                ExpectedStep::RuntimeCall => {
+                    let (step, ran) = runtime.trace_execute_call_to_return_observed()
+                        .map_err(|error| RecordOutcome::Fatal(runtime_error(error)))?;
+                    // A loop that owns (or is about to own) a native trace,
+                    // reached through this call: it runs natively only if
+                    // this trace does not bury it in the call (the direct
+                    // callee is checked before recording the call).
+                    for function in ran.into_iter().filter(|&function| function != self.anchor.function) {
+                        match self.native_loop_functions.get(&function) {
+                            Some(true) => return Err(RecordOutcome::Abort(RecordingAbort::NestedCycle(
+                                TraceLocation::new(function, BytecodePc(0)),
+                            ))),
+                            Some(false) => return Err(RecordOutcome::Abort(RecordingAbort::CalleeLoopWarming(function))),
+                            None => {}
+                        }
+                    }
+                    Ok(step)
+                }
                 _ => runtime.trace_execute_unfused_step(),
             }
             .map_err(|error| RecordOutcome::Fatal(runtime_error(error)))?;
@@ -8801,6 +8876,11 @@ impl Drop for SharedCompileTicket {
 struct LoopState {
     hotness: u32,
     retry_after: u32,
+    /// Recordings that ran into the loop's final iteration. A loop entered
+    /// many times with a fixed trip count reaches every retry threshold at
+    /// the same phase; shifting the threshold by this count moves the
+    /// recorded iteration off the last one.
+    left_loop_aborts: u32,
     failures: u16,
     trace: Option<TraceId>,
     blacklisted: bool,
@@ -10460,6 +10540,10 @@ impl TracingJit {
                     // not permanently disable a loop that can become hot later.
                     state.retry_after = self.options.hot_loop_threshold.max(state.retry_after)
                         .max(1).saturating_mul(2).min(4096);
+                    if matches!(reason, RecordingAbort::LeftLoop) {
+                        state.left_loop_aborts = state.left_loop_aborts.saturating_add(1);
+                        state.retry_after = state.retry_after.saturating_add(state.left_loop_aborts);
+                    }
                     state.hotness = 0;
                     return Ok(JitAction::RecordingAborted { reason: reason.to_string() });
                 }
@@ -10719,6 +10803,9 @@ impl TracingJit {
             if let Some((probe, commit)) = runtime.trace_reactive_computed_helpers() {
                 activation.reactive_probe = probe;
                 activation.reactive_commit = commit;
+            }
+            if let Some(helper) = runtime.trace_reactive_native_helper() {
+                activation.reactive_native = helper;
             }
             activation.exit_virtual_words = self.exit_virtual_words.as_mut_ptr();
             activation.method_epoch = runtime.trace_method_epoch();
@@ -12187,8 +12274,8 @@ mod tests {
         let direct_call_scratch = std::mem::size_of::<[RegisterWord; MAX_NAPALM_ARITY]>();
         assert!(
             // +64 bytes: the six fixed Immix TLAB/factory words used by native
-            // object-factory fast paths; +32: the three reactive helper pointers.
-            std::mem::size_of::<TraceActivation>() <= direct_call_scratch + 288,
+            // object-factory fast paths; +48: the four reactive helper pointers.
+            std::mem::size_of::<TraceActivation>() <= direct_call_scratch + 304,
             "TraceActivation grew to {} bytes",
             std::mem::size_of::<TraceActivation>()
         );

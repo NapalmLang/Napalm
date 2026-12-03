@@ -21,24 +21,27 @@ use super::*;
 /// Internal `__Reactive` entry points used by the reactive prelude.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReactiveNative {
-    /// `(drain)`: register the prelude's drain function (microtask fallback).
+    /// `(drain, refresh)`: register the prelude's drain function (microtask
+    /// fallback) and its computed refresher (see `EffectNext`).
     Install,
-    /// `(effect) -> id`: a new effect record owned by `effect`.
+    /// `(effect, fn) -> id`: a new effect record owned by `effect`, running `fn`.
     EffectCreate,
-    /// `(effect, id) -> 0 | 1 | 2`: decide whether the effect runs and, when
-    /// it does (1), start collecting its dependencies; the caller runs it and
-    /// ends the run. 0: queued, but everything it read shows what its last
-    /// run saw (unqueued). 2: a computed it read must be refreshed first
-    /// (`EffectRefresh`), then ask again. A first run always starts.
+    /// `(effect, id)`: start the effect's first run (collect its dependencies);
+    /// the caller runs it and ends the run with `EffectEnd`.
     EffectStart,
-    /// `(effect, id)`: the run ended; subscribe to what it read.
+    /// `()`: the innermost effect run ended; subscribe to what it read.
     EffectEnd,
     /// `(effect, id) -> bool`: forget the record (no further runs).
     EffectDispose,
-    /// `() -> effect | null`: the next queued effect.
+    /// `() -> fn | null`: start the next queued effect that must run and
+    /// answer its function; the caller runs it, then `EffectEnd`. Queued
+    /// effects whose inputs show what their last run saw are dropped. When the
+    /// next one read a computed that must be refreshed first to know, answer
+    /// the refresher instead (it calls `EffectRefresh`; its `EffectEnd` ends
+    /// nothing). `null`: nothing left.
     EffectNext,
-    /// `(effect, id)`: refresh one stale computed the effect read by calling
-    /// its getter.
+    /// `()`: refresh one stale computed the next queued effect read, by
+    /// calling its getter.
     EffectRefresh,
     /// `() -> bool`: start a drain, unless one runs or a batch is open.
     DrainBegin,
@@ -46,6 +49,28 @@ pub enum ReactiveNative {
     BatchBegin,
     /// `() -> bool`: true when the outermost batch ended.
     BatchEnd,
+}
+
+impl ReactiveNative {
+    /// The zero-argument entry points native traces call as leaves
+    /// (`TraceInst::ReactiveNative`): no Napalm code, no GC, and an error
+    /// leaves nothing changed.
+    const LEAVES: [ReactiveNative; 6] = [
+        ReactiveNative::EffectNext,
+        ReactiveNative::EffectEnd,
+        ReactiveNative::DrainBegin,
+        ReactiveNative::DrainEnd,
+        ReactiveNative::BatchBegin,
+        ReactiveNative::BatchEnd,
+    ];
+
+    pub(super) fn leaf_code(self) -> Option<u8> {
+        Self::LEAVES.iter().position(|&leaf| leaf == self).map(|code| code as u8)
+    }
+
+    pub(super) fn from_leaf_code(code: u8) -> Option<Self> {
+        Self::LEAVES.get(code as usize).copied()
+    }
 }
 
 /// Effect runs one drain may perform before the effects are considered
@@ -108,18 +133,11 @@ impl Interpreter<'_> {
 
     fn reactive_effect_start(&mut self, effect: Value, id: Value) -> Result<Value, RuntimeError> {
         let index = self.reactive_effect_record(effect, id)?;
-        let flags = self.reactive_observers[index as usize].flags;
-        if flags & REACTIVE_EVALUATING != 0 {
+        if self.reactive_observers[index as usize].flags & REACTIVE_EVALUATING != 0 {
             return Err(RuntimeError::new("effect is already running"));
         }
-        if flags & REACTIVE_EVALUATED != 0 {
-            let state = self.reactive_effect_state(index);
-            if state != 1 {
-                return Ok(Value::from_num(state as f64));
-            }
-        }
         self.reactive_effect_begin(index);
-        Ok(Value::from_num(1.0))
+        Ok(Value::NULL)
     }
 
     fn reactive_effect_begin(&mut self, index: u32) {
@@ -128,12 +146,12 @@ impl Interpreter<'_> {
         let epoch = self.reactive_epoch;
         let collections = self.heap.collection_count();
         let observer = &mut self.reactive_observers[index as usize];
-        observer.flags = (observer.flags | REACTIVE_EVALUATING) & !REACTIVE_SCHEDULED;
+        observer.flags = (observer.flags | REACTIVE_EVALUATING | REACTIVE_KEEP_PREVIOUS) & !REACTIVE_SCHEDULED;
         observer.fiber = current;
         // The run starts from the previous edges and patches the
         // subscriptions against them when it ends.
         observer.confirmed = 0;
-        observer.previous = Some(Box::new(observer.dependencies.clone()));
+        observer.previous = None;
         let generation = observer.generation;
         // `NO_INDEX`: the collector belongs to the prelude's run, which always
         // ends it (`try`/`finally`), not to one call frame.
@@ -150,16 +168,18 @@ impl Interpreter<'_> {
         self.reactive_effect_depth += 1;
     }
 
-    fn reactive_effect_end(&mut self, effect: Value, id: Value) -> Result<Value, RuntimeError> {
-        let Some(index) = id.as_num().filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| n as u32) else {
-            return Err(RuntimeError::new("invalid effect"));
-        };
+    /// End the innermost effect run (the prelude always pairs it with a start).
+    fn reactive_effect_end(&mut self) -> Result<Value, RuntimeError> {
+        // The refresher ran: no effect run to end.
+        if std::mem::take(&mut self.reactive_refreshing) {
+            return Ok(Value::NULL);
+        }
         let current = self.current_fiber;
         self.reactive_effect_depth = self.reactive_effect_depth.saturating_sub(1);
         // Collectors above this run's were left by an exception in its body.
         let frame = loop {
             let Some(top) = self.fiber_mut(current).reactive_stack.pop() else { break None; };
-            if top.observer == index && top.function == NO_INDEX {
+            if top.function == NO_INDEX {
                 break Some(top);
             }
             self.reactive_abandon_run(top);
@@ -170,31 +190,52 @@ impl Interpreter<'_> {
         if !self.reactive_drain_blocked() && !self.reactive_pending_effects.is_empty() {
             self.reactive_request_flush();
         }
+        let Some(frame) = frame else { return Ok(Value::NULL); };
+        let reference = ReactiveObserverRef { index: frame.observer, generation: frame.generation };
         // Disposed during its own run: the record (and its subscriptions) are gone.
-        let (Some(frame), Ok(index)) = (frame, self.reactive_effect_record(effect, id)) else { return Ok(Value::NULL); };
-        let observer = &mut self.reactive_observers[index as usize];
-        if observer.generation != frame.generation {
+        let Some(observer) = self.reactive_observer_mut(reference) else { return Ok(Value::NULL); };
+        if observer.kind != ReactiveObserverKind::Effect {
             return Ok(Value::NULL);
         }
-        let reference = ReactiveObserverRef { index, generation: observer.generation };
         observer.flags = (observer.flags | REACTIVE_EVALUATED) & !REACTIVE_EVALUATING;
-        observer.dependencies.truncate(observer.confirmed as usize);
         observer.collections = frame.collections;
-        let previous = observer.previous.take();
-        let new = observer.dependencies.clone();
-        let old: &[ReactiveDependency] = previous.as_deref().map_or(&[], |edges| edges.as_slice());
-        self.reactive_replace_subscriptions(reference, old, &new);
+        self.reactive_settle_edges(reference.index, true);
         Ok(Value::NULL)
     }
 
     fn reactive_effect_next(&mut self) -> Result<Value, RuntimeError> {
-        while let Some((effect, reference)) = self.reactive_pending_effects.pop_front() {
-            let Some(observer) = self.reactive_observer(reference) else { continue; };
-            if observer.kind != ReactiveObserverKind::Effect || observer.flags & REACTIVE_SCHEDULED == 0 {
+        while let Some(&(_, reference)) = self.reactive_pending_effects.front() {
+            let queued = self.reactive_observer(reference).is_some_and(|observer| {
+                observer.kind == ReactiveObserverKind::Effect && observer.flags & REACTIVE_SCHEDULED != 0
+            });
+            if !queued {
+                self.reactive_pending_effects.pop_front();
                 continue;
             }
-            self.reactive_count_drain_step()?;
-            return Ok(effect);
+            match self.reactive_effect_state(reference.index) {
+                0 => {
+                    self.reactive_pending_effects.pop_front();
+                }
+                // Stays first in the queue until its computed are refreshed.
+                2 => {
+                    let Some(refresher) = self.reactive_effect_refresher else {
+                        return Err(RuntimeError::new("reactive prelude is not installed"));
+                    };
+                    self.reactive_count_drain_step()?;
+                    self.reactive_refreshing = true;
+                    return Ok(refresher);
+                }
+                _ => {
+                    // Errors first: a native trace replays the call on error.
+                    if self.reactive_observers[reference.index as usize].flags & REACTIVE_EVALUATING != 0 {
+                        return Err(RuntimeError::new("effect is already running"));
+                    }
+                    self.reactive_count_drain_step()?;
+                    self.reactive_pending_effects.pop_front();
+                    self.reactive_effect_begin(reference.index);
+                    return Ok(self.reactive_effect_callbacks.get(&reference.index).copied().unwrap_or(Value::NULL));
+                }
+            }
         }
         Ok(Value::NULL)
     }
@@ -213,9 +254,13 @@ impl Interpreter<'_> {
     /// The first computed the effect read whose body must run before its
     /// value (hence whether the effect must run) is known, with its getter.
     fn reactive_effect_stale_computed(&mut self, index: u32) -> Option<(ReactiveObserverRef, u32)> {
-        let dependencies = self.reactive_observers[index as usize].dependencies.clone();
-        for dependency in dependencies.iter().filter(|dependency| dependency.kind == ReactiveSourceKind::Computed) {
-            let upstream = ReactiveObserverRef::of(dependency);
+        // Edges are read one at a time (validation stamps other records only).
+        for position in 0..self.reactive_observers[index as usize].dependencies.len() {
+            let dependency = self.reactive_observers[index as usize].dependencies[position];
+            if dependency.kind != ReactiveSourceKind::Computed {
+                continue;
+            }
+            let upstream = ReactiveObserverRef::of(&dependency);
             let function = self.reactive_observer(upstream)?.function;
             if self.reactive_needs_run(upstream.index, 0) {
                 return Some((upstream, function));
@@ -229,17 +274,19 @@ impl Interpreter<'_> {
         if observer.flags & REACTIVE_SCHEDULED == 0 {
             return 0;
         }
-        let dependencies = observer.dependencies.clone();
         let collected = observer.collections != self.heap.collection_count();
+        let count = observer.dependencies.len();
         let mut refresh = false;
-        for dependency in &dependencies {
+        // Edges are read one at a time (validation stamps other records only).
+        for position in 0..count {
+            let dependency = self.reactive_observers[index as usize].dependencies[position];
             if dependency.kind != ReactiveSourceKind::Computed {
-                if !self.reactive_field_edge_current(dependency, collected) {
+                if !self.reactive_field_edge_current(&dependency, collected) {
                     return 1;
                 }
                 continue;
             }
-            let upstream = ReactiveObserverRef::of(dependency);
+            let upstream = ReactiveObserverRef::of(&dependency);
             let Some(function) = self.reactive_observer(upstream).map(|record| record.function) else { return 1; };
             if self.reactive_needs_run(upstream.index, 0) {
                 // A getter no baseline read named yet: just run the effect.
@@ -259,18 +306,16 @@ impl Interpreter<'_> {
         0
     }
 
-    /// `EffectRefresh`: call the getter of one stale computed the effect read
-    /// (its value lands in the destination register when it returns), or
-    /// answer null when none is left.
-    fn reactive_effect_refresh(&mut self, op: &PreparedOp, effect: Value, id: Value) {
-        let index = match self.reactive_effect_record(effect, id) {
-            Ok(index) => index,
-            Err(error) => return self.fail_at(op, error.message),
-        };
+    /// `EffectRefresh`: call the getter of one stale computed the next queued
+    /// effect read (its value lands in the destination register when it
+    /// returns), or answer null when none is left.
+    fn reactive_effect_refresh(&mut self, op: &PreparedOp) {
         if let Err(error) = self.reactive_count_drain_step() {
             return self.fail_at(op, error.message);
         }
-        match self.reactive_effect_stale_computed(index) {
+        let head = self.reactive_pending_effects.front().map(|&(_, reference)| reference)
+            .filter(|&reference| self.reactive_observer(reference).is_some());
+        match head.and_then(|reference| self.reactive_effect_stale_computed(reference.index)) {
             Some((upstream, function)) if function != NO_INDEX => {
                 let owner = self.reactive_observers[upstream.index as usize].owner;
                 if self.heap.identity_matches(owner) {
@@ -286,24 +331,30 @@ impl Interpreter<'_> {
         }
     }
 
-    fn reactive_native(&mut self, native: ReactiveNative, first: Value, second: Value) -> Result<Value, RuntimeError> {
+    pub(super) fn reactive_native(&mut self, native: ReactiveNative, first: Value, second: Value) -> Result<Value, RuntimeError> {
         use ReactiveNative::*;
         match native {
             Install => {
-                if !matches!(self.heap.get(first), Some(HeapObject::Closure { .. })) {
-                    return Err(RuntimeError::new("reactive drain must be a function"));
+                let closure = |value| matches!(self.heap.get(value), Some(HeapObject::Closure { .. }));
+                if !closure(first) || !closure(second) {
+                    return Err(RuntimeError::new("reactive drain and refresher must be functions"));
                 }
                 self.reactive_effect_drainer = Some(first);
+                self.reactive_effect_refresher = Some(second);
                 Ok(Value::NULL)
             }
             EffectCreate => {
                 let owner = self.heap.identity(first).ok_or_else(|| RuntimeError::new("effect owner is not an object"))?;
+                if !matches!(self.heap.get(second), Some(HeapObject::Closure { .. })) {
+                    return Err(RuntimeError::new("an effect needs a function"));
+                }
                 self.enable_reactivity();
                 let index = self.reactive_allocate_observer(ReactiveObserverKind::Effect, owner, 0);
+                self.reactive_effect_callbacks.insert(index, second);
                 Ok(Value::from_num(index as f64))
             }
             EffectStart => self.reactive_effect_start(first, second),
-            EffectEnd => self.reactive_effect_end(first, second),
+            EffectEnd => self.reactive_effect_end(),
             EffectDispose => match self.reactive_effect_record(first, second) {
                 Ok(index) => {
                     self.reactive_free_observer(index);
@@ -343,7 +394,7 @@ impl Interpreter<'_> {
     pub(super) fn execute_reactive_native(&mut self, op: &PreparedOp, native: ReactiveNative, args: &[RegisterWord]) {
         let arg = |index: usize| args.get(index).copied().map(Value::from_word).unwrap_or(Value::NULL);
         if native == ReactiveNative::EffectRefresh {
-            return self.reactive_effect_refresh(op, arg(0), arg(1));
+            return self.reactive_effect_refresh(op);
         }
         match self.reactive_native(native, arg(0), arg(1)) {
             Ok(value) => unsafe {

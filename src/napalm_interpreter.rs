@@ -2927,6 +2927,11 @@ const REACTIVE_NOTIFIED: u8 = 1 << 3;
 const REACTIVE_SUBSCRIBED: u8 = 1 << 4;
 /// Watcher waiting in the flush queue (or running).
 const REACTIVE_SCHEDULED: u8 = 1 << 5;
+/// The run in progress must be able to patch subscriptions against the edge
+/// list it started from: `track` saves that list in `previous` the first time
+/// the run departs from it. A run that confirms its edges in order (the
+/// common case) copies nothing.
+const REACTIVE_KEEP_PREVIOUS: u8 = 1 << 6;
 
 /// Hidden slots of a computed property, relative to its cache slot.
 const REACTIVE_EPOCH_OFFSET: usize = 1;
@@ -3015,6 +3020,11 @@ impl ReactiveObserver {
     #[inline(never)]
     fn track_reordered(&mut self, dependency: ReactiveDependency) {
         let confirmed = self.confirmed as usize;
+        // About to reorder or extend the list: keep the one the run started
+        // from, which its subscriptions match.
+        if self.flags & REACTIVE_KEEP_PREVIOUS != 0 && self.previous.is_none() {
+            self.previous = Some(Box::new(self.dependencies.clone()));
+        }
         // Read again within this run: keep the latest observation.
         if let Some(known) = self.dependencies[..confirmed]
             .iter_mut()
@@ -9353,6 +9363,16 @@ pub struct Interpreter<'p> {
     /// Effect runs in progress: their writes only queue other effects, which
     /// run once the outermost run is over.
     reactive_effect_depth: u32,
+    /// While the trace recorder runs a call to its return: the prepared
+    /// functions that call executed (see `trace_execute_call_to_return_observed`).
+    trace_call_functions: Option<SmallVec<[u32; 8]>>,
+    /// The function of each live Effect record (GC roots while the record lives).
+    reactive_effect_callbacks: FastMap<u32, Value>,
+    /// The prelude's refresher: what `EffectNext` answers when the next effect
+    /// read a computed that must be refreshed first. The `EffectEnd` that
+    /// follows it ends no effect run (`reactive_refreshing`).
+    reactive_effect_refresher: Option<Value>,
+    reactive_refreshing: bool,
     /// Reused scratch storage for change notification.
     reactive_notification_queue: Vec<ReactiveObserverRef>,
     /// HTTP is initialized lazily on the first fetch() call so ordinary Napalm
@@ -9516,6 +9536,8 @@ unsafe impl GcRootProvider for VmRootProvider {
         for &callback in &vm.reactive_pending_watchers { root(callback); }
         for &(effect, _) in &vm.reactive_pending_effects { root(effect); }
         if let Some(drainer) = vm.reactive_effect_drainer { root(drainer); }
+        if let Some(refresher) = vm.reactive_effect_refresher { root(refresher); }
+        for &callback in vm.reactive_effect_callbacks.values() { root(callback); }
         for &promise in vm.pending_fetches.values() { root(promise); }
         for route in vm.http_routes.values().flatten() { root(route.handler); }
         for &promise in vm.pending_concurrent.values() { root(promise); }
@@ -9906,6 +9928,10 @@ impl<'p> Interpreter<'p> {
             reactive_draining: false,
             reactive_drain_runs: 0,
             reactive_effect_depth: 0,
+            trace_call_functions: None,
+            reactive_effect_callbacks: FastMap::default(),
+            reactive_effect_refresher: None,
+            reactive_refreshing: false,
             reactive_notification_queue: Vec::with_capacity(16),
             fetch: None,
             pending_fetches: FastMap::default(),
@@ -10168,6 +10194,8 @@ impl<'p> Interpreter<'p> {
         for &callback in &self.reactive_pending_watchers { push(callback); }
         for &(effect, _) in &self.reactive_pending_effects { push(effect); }
         if let Some(drainer) = self.reactive_effect_drainer { push(drainer); }
+        if let Some(refresher) = self.reactive_effect_refresher { push(refresher); }
+        for &callback in self.reactive_effect_callbacks.values() { push(callback); }
         for &promise in self.pending_fetches.values() { push(promise); }
         for route in self.http_routes.values().flatten() { push(route.handler); }
         for &promise in self.pending_concurrent.values() { push(promise); }
@@ -13968,6 +13996,10 @@ impl<'p> Interpreter<'p> {
         let reference = ReactiveObserverRef { index, generation: observer.generation };
         let subscribes = matches!(observer.kind, ReactiveObserverKind::Watcher | ReactiveObserverKind::Effect)
             || observer.flags & REACTIVE_SUBSCRIBED != 0;
+        if observer.kind == ReactiveObserverKind::Effect {
+            self.reactive_effect_callbacks.remove(&index);
+        }
+        let observer = &mut self.reactive_observers[index as usize];
         let dependencies = std::mem::take(&mut observer.dependencies);
         let previous = observer.previous.take();
         let generation = observer.generation.wrapping_add(1);
@@ -14149,6 +14181,61 @@ impl<'p> Interpreter<'p> {
         }
     }
 
+    /// A run of `index` ended: its edges are `dependencies[..confirmed]`. For an
+    /// observer that subscribes, patch its subscriptions against the list the
+    /// run started from: the saved `previous` when the run reordered or
+    /// extended it, otherwise just leave the edges it did not read again.
+    fn reactive_settle_edges(&mut self, index: u32, subscribes: bool) {
+        let observer = &mut self.reactive_observers[index as usize];
+        let reference = ReactiveObserverRef { index, generation: observer.generation };
+        let confirmed = observer.confirmed as usize;
+        let previous = observer.previous.take();
+        let kept = observer.flags & REACTIVE_KEEP_PREVIOUS != 0;
+        observer.flags &= !REACTIVE_KEEP_PREVIOUS;
+        if !subscribes {
+            observer.dependencies.truncate(confirmed);
+            return;
+        }
+        match previous {
+            // Subscribed during its own run: edges added after that moment
+            // were never subscribed (subscribing is idempotent).
+            None if !kept => {
+                let removed: ReactiveDependencies = observer.dependencies.drain(confirmed..).collect();
+                let new = observer.dependencies.clone();
+                for dependency in removed {
+                    self.reactive_unsubscribe(dependency, reference);
+                }
+                for dependency in new {
+                    self.reactive_subscribe(dependency, reference);
+                }
+            }
+            None => {
+                if observer.dependencies.len() > confirmed {
+                    let removed: ReactiveDependencies = observer.dependencies.drain(confirmed..).collect();
+                    for dependency in removed {
+                        self.reactive_unsubscribe(dependency, reference);
+                    }
+                }
+            }
+            Some(old) => {
+                observer.dependencies.truncate(confirmed);
+                // Taken out while subscribing: that only touches other records.
+                let new = std::mem::take(&mut observer.dependencies);
+                self.reactive_replace_subscriptions(reference, &old, &new);
+                self.reactive_observers[index as usize].dependencies = new;
+            }
+        }
+    }
+
+    /// The run in progress ended without returning: restore the edge list its
+    /// subscriptions match.
+    fn reactive_restore_previous_edges(observer: &mut ReactiveObserver) {
+        observer.flags &= !REACTIVE_KEEP_PREVIOUS;
+        if let Some(previous) = observer.previous.take() {
+            observer.dependencies = *previous;
+        }
+    }
+
     // ----- Validation -----
 
     /// Whether `dependency` still shows what its observer saw. `collected`
@@ -14264,7 +14351,7 @@ impl<'p> Interpreter<'p> {
     /// `NativeReactiveCommitFn`): publish it like `reactive_finish_computed`.
     /// No write happened during that run (recomputed bodies cannot write), so
     /// the value is settled at the current epoch.
-    fn reactive_commit_computed(&mut self, owner: Value, cache_slot: u32, function: u32, value: Value, deps: &[u64], nested: bool) {
+    fn reactive_commit_computed(&mut self, owner: Value, cache_slot: u32, getter: FuncId, value: Value, deps: &[u64], nested: bool) {
         use crate::napalm_tracing_jit::TRACE_REACTIVE_DEP_COMPUTED;
         let slot = cache_slot as usize;
         let Some(HeapObject::Instance(fields)) = self.heap.get(owner) else { return; };
@@ -14320,11 +14407,13 @@ impl<'p> Interpreter<'p> {
             old.raw_bits() != value.raw_bits()
         };
         let collections = self.heap.collection_count();
+        // The getter's prepared index, looked up once per record.
+        if self.reactive_observers[index as usize].function == NO_INDEX {
+            let function = self.prepared.function_by_id.get(&getter).copied().unwrap_or(NO_INDEX);
+            self.reactive_observers[index as usize].function = function;
+        }
         let observer = &mut self.reactive_observers[index as usize];
         let reference = ReactiveObserverRef { index, generation: observer.generation };
-        if function != NO_INDEX {
-            observer.function = function;
-        }
         if changed || observer.flags & REACTIVE_EVALUATED == 0 {
             observer.value_version += 1;
         }
@@ -14399,9 +14488,7 @@ impl<'p> Interpreter<'p> {
         }
         observer.flags = (observer.flags & !REACTIVE_EVALUATING) | REACTIVE_DIRTY;
         // A subscribed computed keeps the edge list its subscriptions match.
-        if let Some(previous) = observer.previous.take() {
-            observer.dependencies = *previous;
-        }
+        Self::reactive_restore_previous_edges(observer);
     }
 
     /// Abandon every collector of a fiber whose frames are gone for good.
@@ -14616,9 +14703,7 @@ impl<'p> Interpreter<'p> {
             // The run died with its fiber; forget it.
             let observer = &mut self.reactive_observers[index as usize];
             observer.flags = (observer.flags & !REACTIVE_EVALUATING) | REACTIVE_DIRTY;
-            if let Some(previous) = observer.previous.take() {
-                observer.dependencies = *previous;
-            }
+            Self::reactive_restore_previous_edges(observer);
         }
         let needs_run = self.reactive_needs_run(index, 0);
 
@@ -14630,10 +14715,14 @@ impl<'p> Interpreter<'p> {
         if needs_run {
             observer.flags = (observer.flags | REACTIVE_EVALUATING) & !(REACTIVE_DIRTY | REACTIVE_NOTIFIED);
             observer.fiber = current;
-            // Start from the previous edges: a stable body confirms them in order.
+            // Start from the previous edges: a stable body confirms them in
+            // order. A subscribed one keeps the list its subscriptions match
+            // (copied only if the run departs from it).
             observer.confirmed = 0;
-            observer.previous = (observer.flags & REACTIVE_SUBSCRIBED != 0)
-                .then(|| Box::new(observer.dependencies.clone()));
+            observer.previous = None;
+            if observer.flags & REACTIVE_SUBSCRIBED != 0 {
+                observer.flags |= REACTIVE_KEEP_PREVIOUS;
+            }
         }
 
         // A computed or watcher reading this one observes it as a single edge,
@@ -14733,7 +14822,6 @@ impl<'p> Interpreter<'p> {
         };
 
         let Some(observer) = self.reactive_observer_mut(reference) else { return; };
-        observer.dependencies.truncate(observer.confirmed as usize);
         if changed || observer.flags & REACTIVE_EVALUATED == 0 {
             observer.value_version += 1;
         }
@@ -14744,12 +14832,8 @@ impl<'p> Interpreter<'p> {
         observer.validated_epoch = if settled { epoch } else { frame.epoch };
         observer.collections = frame.collections;
         let version = observer.value_version;
-        let previous = observer.previous.take();
-        if observer.flags & REACTIVE_SUBSCRIBED != 0 {
-            let new = observer.dependencies.clone();
-            let old: &[ReactiveDependency] = previous.as_deref().map_or(&[], |edges| edges.as_slice());
-            self.reactive_replace_subscriptions(reference, old, &new);
-        }
+        let subscribes = observer.flags & REACTIVE_SUBSCRIBED != 0;
+        self.reactive_settle_edges(reference.index, subscribes);
 
         // The reader tracked this computed before it ran: show it the result.
         if self.reactive_tracking_active {
@@ -14864,12 +14948,8 @@ impl<'p> Interpreter<'p> {
             return;
         }
         watcher.flags &= !REACTIVE_SCHEDULED;
-        watcher.dependencies.truncate(watcher.confirmed as usize);
         watcher.collections = frame.collections;
-        let previous = watcher.previous.take();
-        let new = watcher.dependencies.clone();
-        let old: &[ReactiveDependency] = previous.as_deref().map_or(&[], |edges| edges.as_slice());
-        self.reactive_replace_subscriptions(reference, old, &new);
+        self.reactive_settle_edges(reference.index, true);
     }
 
     fn reactive_flush_watchers(&mut self) {
@@ -14935,7 +15015,8 @@ impl<'p> Interpreter<'p> {
         // subscriptions against them when it ends.
         let watcher = &mut self.reactive_observers[index as usize];
         watcher.confirmed = 0;
-        watcher.previous = Some(Box::new(watcher.dependencies.clone()));
+        watcher.previous = None;
+        watcher.flags |= REACTIVE_KEEP_PREVIOUS;
         self.spawn_async_task(function, None, &[], Some(callback), Some(index))
     }
 
@@ -21296,6 +21377,35 @@ impl TraceRuntime for Interpreter<'_> {
             _ => None,
         }
     }
+    fn trace_computed_current(&self, function: FuncId, receiver: RegisterWord) -> Option<u32> {
+        let index = *self.prepared.function_by_id.get(&function)?;
+        let prepared = self.prepared.functions.get(index as usize)?;
+        let MemoizationKind::Reactive { cache_slot } = prepared.memoization else { return None; };
+        if !prepared.field_slots_relocated {
+            return None;
+        }
+        let owner = Value::from_word(receiver);
+        let Some(HeapObject::Instance(fields)) = self.heap.get(owner) else { return None; };
+        let stored = *fields.get(cache_slot as usize + REACTIVE_STATE_OFFSET)?;
+        let observer = self.reactive_computed_index(stored, owner, cache_slot as u32)?;
+        let current = self.reactive_observers[observer as usize].flags & REACTIVE_EVALUATING == 0
+            && !self.reactive_needs_run_peek(observer, 0);
+        current.then_some(cache_slot as u32)
+    }
+    fn trace_reactive_native(&self, function: FuncId, cache: u32, receiver: RegisterWord) -> Option<(u8, Vec<u64>)> {
+        let class = self.heap.receiver_class(Value::from_word(receiver))?;
+        let descriptor = self.program.function(function)?.chunk.inline_caches.get(cache as usize)?;
+        if descriptor.home_class.is_some() {
+            return None;
+        }
+        let CallTarget::NativeBuiltin(NativeBuiltin::Reactive(native)) = self.lookup_method(class, descriptor.method, None)? else {
+            return None;
+        };
+        native.leaf_code().map(|code| (code, vec![class.0]))
+    }
+    fn trace_reactive_native_helper(&self) -> Option<crate::napalm_tracing_jit::NativeReactiveLeafFn> {
+        Some(trace_reactive_native)
+    }
     fn trace_computed_needs_run(&self, function: FuncId, receiver: RegisterWord) -> Option<u32> {
         let index = *self.prepared.function_by_id.get(&function)?;
         let prepared = self.prepared.functions.get(index as usize)?;
@@ -21980,6 +22090,16 @@ impl TraceRuntime for Interpreter<'_> {
     }
 
 
+    fn trace_execute_call_to_return_observed(&mut self) -> Result<(TraceStep, SmallVec<[FuncId; 4]>), RuntimeError> {
+        self.trace_call_functions = Some(SmallVec::new());
+        let step = self.trace_execute_call_to_return();
+        let seen = self.trace_call_functions.take().unwrap_or_default();
+        let functions = seen.iter()
+            .filter_map(|&index| self.prepared.functions.get(index as usize).map(|function| function.id))
+            .collect();
+        Ok((step?, functions))
+    }
+
     fn trace_execute_call_to_return(&mut self) -> Result<TraceStep, RuntimeError> {
         if let Some(step) = self.defer_shared_trace_step() { return Ok(step); }
         let before = self.trace_current_location();
@@ -22046,6 +22166,7 @@ impl TraceRuntime for Interpreter<'_> {
         // A primitive/foreign/async call may complete without pushing a frame.
         // Ordinary bytecode calls leave us in the callee; run baseline dispatch
         // until that temporary call stack has unwound back to the caller.
+        let mut last_function = caller_function;
         while self.run_state == RunState::Running
             && self.current_fiber == caller_fiber
             && self.fiber(caller_fiber).frames.len() > caller_depth
@@ -22053,6 +22174,16 @@ impl TraceRuntime for Interpreter<'_> {
             if self.defer_shared_trace_step().is_some() { break; }
             if self.hot_frame.is_null() {
                 break;
+            }
+            // While recording: which functions the call ran (see
+            // `trace_execute_call_to_return_observed`).
+            if let Some(seen) = self.trace_call_functions.as_mut() {
+                if self.hot_function_index != last_function {
+                    last_function = self.hot_function_index;
+                    if !seen.contains(&last_function) && seen.len() < 32 {
+                        seen.push(last_function);
+                    }
+                }
             }
             let pc = self.hot_pc as usize;
             debug_assert!(pc < unsafe { &*self.hot_function }.ops.len());
@@ -22338,15 +22469,52 @@ unsafe extern "C" fn trace_reactive_field(runtime: *mut std::ffi::c_void, object
 /// `TraceInst::ReactiveComputedProbe`: 1 when the computed of `object` with
 /// hidden cache slot `cache_slot` must run, 0 when the baseline read must
 /// decide (current value, or a run in progress).
-unsafe extern "C" fn trace_reactive_probe(runtime: *mut std::ffi::c_void, object: u64, cache_slot: u64) -> u32 {
+unsafe extern "C" fn trace_reactive_probe(runtime: *mut std::ffi::c_void, object: u64, slot_word: u64) -> u32 {
+    use crate::napalm_tracing_jit::{TRACE_REACTIVE_PROBE_NESTED, TRACE_REACTIVE_PROBE_TRACK};
     let vm = unsafe { &mut *(runtime as *mut Interpreter<'_>) };
     let owner = Value::from_word(RegisterWord(object));
+    let cache_slot = slot_word as u32;
     let Some(HeapObject::Instance(fields)) = vm.heap.get(owner) else { return 0; };
     let Some(&stored) = fields.get(cache_slot as usize + REACTIVE_STATE_OFFSET) else { return 0; };
-    match vm.reactive_computed_index(stored, owner, cache_slot as u32) {
+    let index = vm.reactive_computed_index(stored, owner, cache_slot);
+    if slot_word & TRACE_REACTIVE_PROBE_TRACK != 0 {
+        // `ReactiveComputedTrack`: 1 when current (reported as an edge to the
+        // collector running now, unless nested), 0 to replay the read.
+        let Some(index) = index else { return 0; };
+        if vm.reactive_observers[index as usize].flags & REACTIVE_EVALUATING != 0 || vm.reactive_needs_run(index, 0) {
+            return 0;
+        }
+        if slot_word & TRACE_REACTIVE_PROBE_NESTED == 0 && vm.reactive_tracking_active {
+            let record = &vm.reactive_observers[index as usize];
+            let edge = ReactiveDependency {
+                source: ReactiveObserverRef { index, generation: record.generation }.as_source(),
+                kind: ReactiveSourceKind::Computed,
+                slot: 0,
+                seen: record.value_version,
+            };
+            if let Some(reader) = vm.reactive_observers.get_mut(vm.reactive_collector as usize) {
+                reader.track(edge);
+            }
+        }
+        return 1;
+    }
+    match index {
         None => 1,
         Some(index) if vm.reactive_observers[index as usize].flags & REACTIVE_EVALUATING != 0 => 0,
         Some(index) => vm.reactive_needs_run(index, 0) as u32,
+    }
+}
+
+/// `TraceInst::ReactiveNative`: one zero-argument effect-machinery entry point.
+/// An error answers `TRACE_REACTIVE_NATIVE_FAILED` (with nothing changed) so the
+/// interpreter replays the call and raises it.
+unsafe extern "C" fn trace_reactive_native(runtime: *mut std::ffi::c_void, code: u64) -> u64 {
+    use crate::napalm_tracing_jit::TRACE_REACTIVE_NATIVE_FAILED;
+    let vm = unsafe { &mut *(runtime as *mut Interpreter<'_>) };
+    let Some(native) = ReactiveNative::from_leaf_code(code as u8) else { return TRACE_REACTIVE_NATIVE_FAILED; };
+    match vm.reactive_native(native, Value::NULL, Value::NULL) {
+        Ok(value) => value.raw_bits(),
+        Err(_) => TRACE_REACTIVE_NATIVE_FAILED,
     }
 }
 
@@ -22365,11 +22533,10 @@ unsafe extern "C" fn trace_reactive_commit(
     // SAFETY: the trace staged `count` pairs in its activation scratch.
     let deps = unsafe { std::slice::from_raw_parts(deps, count * 2) };
     let getter = FuncId((packed >> TRACE_REACTIVE_COMMIT_FUNCTION_SHIFT) as u32);
-    let function = vm.prepared.function_by_id.get(&getter).copied().unwrap_or(NO_INDEX);
     vm.reactive_commit_computed(
         Value::from_word(RegisterWord(object)),
         cache_slot as u32,
-        function,
+        getter,
         Value::from_word(RegisterWord(value)),
         deps,
         packed & TRACE_REACTIVE_COMMIT_NESTED != 0,

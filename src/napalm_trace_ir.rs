@@ -312,6 +312,16 @@ pub enum TraceInst {
     /// (replaying the read) unless the computed of tagged instance `receiver`
     /// with hidden cache slot `cache_slot` must run. Changes nothing visible.
     ReactiveComputedProbe { receiver: TraceValueId, cache_slot: u32, exit: SideExitId },
+    /// A read of a `computed` whose cached value must be current (exits
+    /// otherwise, replaying the read), reported as an edge to the collector
+    /// running at that moment unless `nested` (an enclosing recomputed body
+    /// records it). The cached value itself is an ordinary field load.
+    ReactiveComputedTrack { receiver: TraceValueId, cache_slot: u32, nested: bool, exit: SideExitId },
+    /// A zero-argument internal `__Reactive` entry point of the reactive
+    /// prelude's effect machinery (`native` is a `ReactiveNative` code): no
+    /// Napalm code, no GC. Exits, replaying the call, when the baseline must
+    /// raise its error.
+    ReactiveNative { native: u8, exit: SideExitId },
     /// End of that body: publish `value` as the computed's cached value, with
     /// `deps` (every field and computed the body read, in order) as its edges,
     /// exactly like the baseline collector. `nested`: read by an enclosing
@@ -408,7 +418,7 @@ impl TraceInst {
             }
             Nop | LoadFrameSlot { .. } | Runtime { direct_call: None, .. } | RuntimeCall { .. }
             | LoadAbsoluteValue { .. } | IncrementProfileCounter { .. }
-            | GuardMethodEpoch { .. } => {},
+            | GuardMethodEpoch { .. } | ReactiveNative { .. } => {},
             Copy { value } | Reinterpret { value } | CommitFrameSlot { value, .. } | GuardTruthy { value, .. }
             | GuardFalsey { value, .. } | GuardNotNull { value, .. } | GuardF64 { value, .. }
             | GuardInt32 { value, .. } | GuardUInt32 { value, .. } | GuardType { value, .. } | GuardClass { value, .. } | IntUnary { value, .. }
@@ -419,6 +429,7 @@ impl TraceInst {
             | HeapLoadField { object: value, .. }
             | ReactiveTrackField { object: value, .. }
             | ReactiveComputedProbe { receiver: value, .. }
+            | ReactiveComputedTrack { receiver: value, .. }
             | HeapLoadCell { cell: value, .. }
             | GuardClosure { value, .. }
             | ClosureCapture { closure: value, .. }
@@ -478,7 +489,7 @@ impl TraceInst {
             | HeapLoadCell { exit, .. } | HeapStoreCell { exit, .. }
             | GuardClosure { exit, .. } | ClosureCapture { exit, .. }
             | HeapWriteBarrier { exit, .. }
-            | ReactiveComputedProbe { exit, .. }
+            | ReactiveComputedProbe { exit, .. } | ReactiveComputedTrack { exit, .. } | ReactiveNative { exit, .. }
             | HeapListLen { exit, .. } | HeapListGet { exit, .. } | HeapListSet { exit, .. }
             | HeapListPush { exit, .. }
             | HeapMapLen { exit, .. } | HeapMapGetShaped { exit, .. } | HeapMapGetPic { exit, .. }

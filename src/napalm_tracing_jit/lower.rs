@@ -98,6 +98,8 @@ pub(crate) struct CraneliftLoweringState<'a, 'p> {
     reactive_probe_signature: SigRef,
     /// `TraceActivation::reactive_commit`: (runtime, object, cache slot, value, deps, count).
     reactive_commit_signature: SigRef,
+    /// `TraceActivation::reactive_native`: (runtime, code) -> word.
+    reactive_native_signature: SigRef,
     /// Direct CLIF references to JITModule-imported scalar helpers.
     scalar_helper_refs: SmallMap16<usize, lir::FuncRef>,
     values: &'p mut [Option<Value>],
@@ -417,7 +419,9 @@ pub(crate) fn collect_vm_bindings(
                 add(VmBindingKind::FieldSlot, *slot as u64);
                 add(VmBindingKind::ValueAddress, *epoch_address);
             }
-            ReactiveComputedProbe { cache_slot, .. } => add(VmBindingKind::FieldSlot, *cache_slot as u64),
+            ReactiveComputedProbe { cache_slot, .. } | ReactiveComputedTrack { cache_slot, .. } => {
+                add(VmBindingKind::FieldSlot, *cache_slot as u64)
+            }
             ReactiveComputedCommit { cache_slot, deps, .. } => {
                 add(VmBindingKind::FieldSlot, *cache_slot as u64);
                 for dep in deps { add(VmBindingKind::FieldSlot, dep.slot as u64); }
@@ -801,6 +805,7 @@ pub(crate) fn trace_lir(
         let reactive_field_signature = builder.import_signature(host(&[i64_, i64_, i64_, i64_, i64_], &[]));
         let reactive_probe_signature = builder.import_signature(host(&[i64_, i64_, i64_], &[i32_]));
         let reactive_commit_signature = builder.import_signature(host(&[i64_, i64_, i64_, i64_, i64_, i64_], &[]));
+        let reactive_native_signature = builder.import_signature(host(&[i64_, i64_], &[i64_]));
         // Pure math (libm-style, no observable state), registered with LLVM
         // by name (`llvm_symbol_table`).
         let scalar_helper_refs: SmallMap16<usize, lir::FuncRef> = scalar_helper_symbols()
@@ -928,6 +933,7 @@ pub(crate) fn trace_lir(
             reactive_field_signature,
             reactive_probe_signature,
             reactive_commit_signature,
+            reactive_native_signature,
             scalar_helper_refs,
             memory: TraceMemory::declare(&mut builder, epoch_free),
             slot_regions: Default::default(),
@@ -1066,6 +1072,7 @@ pub(crate) struct CraneliftFunctionShared {
     reactive_field_signature: SigRef,
     reactive_probe_signature: SigRef,
     reactive_commit_signature: SigRef,
+    reactive_native_signature: SigRef,
     scalar_helper_refs: SmallMap16<usize, lir::FuncRef>,
     memory: TraceMemory,
     slot_regions: rclite::Rc<std::cell::RefCell<HashMap<(bool, u32), u32>>>,
@@ -1098,6 +1105,7 @@ pub(crate) fn new_lowering_state<'a, 'p>(
         reactive_field_signature: shared.reactive_field_signature,
         reactive_probe_signature: shared.reactive_probe_signature,
         reactive_commit_signature: shared.reactive_commit_signature,
+        reactive_native_signature: shared.reactive_native_signature,
         scalar_helper_refs: shared.scalar_helper_refs.clone(),
         values: arena.alloc_slice_fill_copy(member.trace.values.len(), None),
         heap_addresses: arena.alloc_slice_fill_copy(member.trace.values.len(), None),
@@ -1717,7 +1725,10 @@ impl CraneliftLoweringState<'_, '_> {
                     self.runtime_context();
                     self.reactive_field_callee();
                 }
-                TraceInst::ReactiveComputedProbe { .. } | TraceInst::ReactiveComputedCommit { .. } => {
+                TraceInst::ReactiveComputedProbe { .. }
+                | TraceInst::ReactiveComputedTrack { .. }
+                | TraceInst::ReactiveComputedCommit { .. }
+                | TraceInst::ReactiveNative { .. } => {
                     self.runtime_context();
                 }
                 TraceInst::HeapStoreField { .. }
@@ -5100,9 +5111,19 @@ impl CraneliftLoweringState<'_, '_> {
                 self.forwarded_absolute_loads.clear();
             }
 
-            ReactiveComputedProbe { receiver, cache_slot, exit } => {
+            ReactiveComputedProbe { receiver, cache_slot, exit }
+            | ReactiveComputedTrack { receiver, cache_slot, exit, .. } => {
                 let tagged = self.lower_value(*receiver)?;
                 let slot = self.vm_binding_word(VmBindingKind::FieldSlot, *cache_slot as u64)?;
+                // Track mode: the value must be current; report the edge.
+                let slot = match &node.kind {
+                    ReactiveComputedTrack { nested, .. } => {
+                        let mode = TRACE_REACTIVE_PROBE_TRACK | if *nested { TRACE_REACTIVE_PROBE_NESTED } else { 0 };
+                        let mode = self.builder.ins().iconst(types::I64, mode as i64);
+                        self.builder.ins().bor(slot, mode)
+                    }
+                    _ => slot,
+                };
                 let runtime = self.runtime_context();
                 let callee = self.builder.ins().load(
                     self.pointer_type,
@@ -5121,6 +5142,30 @@ impl CraneliftLoweringState<'_, '_> {
                 // Zero: the cached value is current; the exit replays the read.
                 let current = self.builder.ins().icmp_imm(IntCC::Equal, status, 0);
                 self.emit_side_exit(*exit, current)?;
+            }
+
+            ReactiveNative { native, exit } => {
+                let runtime = self.runtime_context();
+                let code = self.builder.ins().iconst(types::I64, *native as i64);
+                let callee = self.builder.ins().load(
+                    self.pointer_type,
+                    Self::mem(self.memory.act),
+                    self.activation,
+                    offset_of!(TraceActivation, reactive_native) as i32,
+                );
+                let call = self.builder.ins().call_indirect(self.reactive_native_signature, callee, &[runtime, code]);
+                // Collector and queue state are Rust-owned; the hit epoch is a
+                // VM value slot.
+                let m = self.memory;
+                self.builder.func.call_untouched.insert(
+                    call,
+                    vec![m.act, m.reg, m.sidecar, m.heap, m.profile, m.str, m.binding, m.links],
+                );
+                let result = self.builder.inst_results(call)[0];
+                let failed = self.builder.ins().icmp_imm(IntCC::Equal, result, TRACE_REACTIVE_NATIVE_FAILED as i64);
+                self.emit_side_exit(*exit, failed)?;
+                self.forwarded_absolute_loads.clear();
+                self.cache_value(one_result(node)?, result);
             }
 
             ReactiveComputedCommit { receiver, cache_slot, function, value, deps, nested } => {

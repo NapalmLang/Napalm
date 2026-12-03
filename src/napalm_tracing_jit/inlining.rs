@@ -41,11 +41,13 @@ const INLINE_LIMITS: InlineLimits = InlineLimits {
 
 /// Natively recomputed `computed` bodies. Computed graphs are deep (a chain of
 /// derived values) or wide (a value derived from several), each body small; a
-/// body that does not fit falls back to the baseline read.
+/// body that does not fit falls back to the baseline read. A standalone
+/// `Computed` level is three small frames (`get`, the `value` getter and the
+/// user closure), so a sixteen-level chain is about fifty.
 const COMPUTED_INLINE_LIMITS: InlineLimits = InlineLimits {
-    depth: 20,
-    steps: 320,
-    frames_per_trace: 64,
+    depth: 64,
+    steps: 640,
+    frames_per_trace: 128,
 };
 
 /// A buffered `object.field = value` write.
@@ -83,6 +85,10 @@ struct InlineEffects {
     devirtualized: usize,
     /// Functions of the caller and every active inlined frame (no recursion).
     active: Vec<FuncId>,
+    /// Recording-time receiver of each `active` frame, when known: the same
+    /// method on a different receiver (one computed reading another through a
+    /// shared getter) is not recursion.
+    active_receivers: Vec<Option<RegisterWord>>,
     limits: InlineLimits,
     /// Inside a natively recomputed `computed` body: the fields and computed
     /// values it has read so far, which become its edges at the commit. Its
@@ -93,6 +99,23 @@ struct InlineEffects {
 impl InlineEffects {
     fn fresh_class(&self, base: TraceValueId) -> Option<u64> {
         self.fresh.iter().find(|(known, _)| *known == base).map(|(_, class)| *class)
+    }
+
+    /// Entering `target` on `receiver` would recurse into an active frame.
+    fn recursive(&self, target: FuncId, receiver: Option<RegisterWord>) -> bool {
+        self.active.iter().zip(&self.active_receivers).any(|(&function, &active)| {
+            function == target && (receiver.is_none() || active.is_none() || active == receiver)
+        })
+    }
+
+    fn enter(&mut self, target: FuncId, receiver: Option<RegisterWord>) {
+        self.active.push(target);
+        self.active_receivers.push(receiver);
+    }
+
+    fn leave(&mut self) {
+        self.active.pop();
+        self.active_receivers.pop();
     }
 }
 
@@ -224,20 +247,26 @@ impl TraceRecorder<'_> {
         // Reactive dependency tracking is intentionally implemented in the baseline
         // field handlers. Bounded replayable inlining would otherwise turn a
         // LoadField into a native HeapLoadField and make the dependency invisible.
+        let declined = |why: &str| {
+            if jit_events_enabled() {
+                eprintln!("[napalm-jit] inline at {:?}:{} declined: {why}", op.location.function, op.location.pc.0);
+            }
+            RecordingAbort::UnsupportedCall
+        };
         if runtime.trace_reactive_tracking_active() {
-            return Err(RecordingAbort::UnsupportedCall);
+            return Err(declined("a dependency collector is active while recording"));
         }
         if builder.trace().stats.inlined_calls >= MAX_INLINED_FRAMES_PER_TRACE {
-            return Err(RecordingAbort::UnsupportedCall);
+            return Err(declined("inlined frame budget of the trace is spent"));
         }
 
         let (target, class) = if let Some((target, _)) = closure {
             (target, None)
         } else if op.opcode == Opcode::Invoke {
             let receiver = runtime.trace_read_slot(FrameSlot::General(Reg(op.b)))
-                .map_err(|_| RecordingAbort::UnsupportedCall)?;
+                .map_err(|_| declined("receiver register unreadable"))?;
             let (target, class) = runtime.trace_inline_target(op.location.function, op.x, receiver)
-                .ok_or(RecordingAbort::UnsupportedCall)?;
+                .ok_or_else(|| declined("no inlinable target"))?;
             (target, Some(class))
         } else { (FuncId(op.x), None) };
         let callee = program.function(target).ok_or(RecordingAbort::UnsupportedCall)?;
@@ -297,6 +326,7 @@ impl TraceRecorder<'_> {
             frames: 0,
             devirtualized: class.is_some() as usize,
             active: vec![op.location.function, target],
+            active_receivers: vec![None, receiver_word],
             limits: INLINE_LIMITS,
             deps: None,
         };
@@ -489,6 +519,9 @@ impl TraceRecorder<'_> {
         loop {
             fx.steps += 1;
             if fx.steps > fx.limits.steps {
+                if jit_events_enabled() {
+                    eprintln!("[napalm-jit] inline {:?}: step budget ({}) spent", frame.target, fx.limits.steps);
+                }
                 return Err(RecordingAbort::UnsupportedCall);
             }
             let inst = decode_at(program, TraceLocation::new(target, pc)).map_err(|_| RecordingAbort::UnsupportedCall)?;
@@ -521,6 +554,10 @@ impl TraceRecorder<'_> {
                 // Module variable arrays are fixed for the interpreter's lifetime
                 // and nothing runs concurrently while recording: observe the slot.
                 LoadModuleVar => module_slot.map(|address| unsafe { *(address as *const RegisterWord) }),
+                // A field of an observed object (e.g. a closure kept in a field,
+                // called next): only a hint, every use is guarded.
+                LoadField => frame.words[inst.b as usize]
+                    .and_then(|object| runtime.trace_field_word(object, runtime.trace_field_slot(inst.location, inst.x))),
                 _ => None,
             };
             let value = match inst.opcode {
@@ -1025,7 +1062,7 @@ impl TraceRecorder<'_> {
             return Err(unsupported("inline depth"));
         }
         let callee = program.function(constructor).ok_or_else(|| unsupported("constructor"))?;
-        if fx.active.contains(&constructor) || !inlinable(callee, false) {
+        if fx.recursive(constructor, None) || !inlinable(callee, false) {
             return Err(unsupported("constructor not inlinable"));
         }
         let mut args = Vec::with_capacity(inst.args.len());
@@ -1048,9 +1085,9 @@ impl TraceRecorder<'_> {
             receiver_word: None,
         };
         Self::bind_parameters(&mut frame)?;
-        fx.active.push(constructor);
+        fx.enter(constructor, None);
         let result = self.inline_frame(runtime, program, builder, fx, frame);
-        fx.active.pop();
+        fx.leave();
         result?;
         Ok(object)
     }
@@ -1072,6 +1109,12 @@ impl TraceRecorder<'_> {
         if fx.active.len() > fx.limits.depth + 1
             || builder.trace().stats.inlined_calls + fx.frames >= fx.limits.frames_per_trace
         {
+            if jit_events_enabled() {
+                eprintln!(
+                    "[napalm-jit] nested call at {:?}:{}: inline depth {} / frames {} over budget",
+                    caller.target, inst.location.pc.0, fx.active.len(), builder.trace().stats.inlined_calls + fx.frames
+                );
+            }
             return Err(RecordingAbort::UnsupportedCall);
         }
         let register = |reg: u8| {
@@ -1135,13 +1178,16 @@ impl TraceRecorder<'_> {
             _ => return Err(RecordingAbort::UnsupportedCall),
         };
         let callee = program.function(target).ok_or(RecordingAbort::UnsupportedCall)?;
-        if fx.active.contains(&target) || !inlinable(callee, matches!(shape, Shape::Closure(..))) {
+        // A closure's identity is the closure object: one function literal
+        // instantiated many times (with different captures) is not recursion.
+        let identity = match &shape { Shape::Closure(_, word) => Some(*word), _ => receiver_word };
+        if fx.recursive(target, identity) || !inlinable(callee, matches!(shape, Shape::Closure(..))) {
             if jit_events_enabled() {
                 eprintln!(
                     "[napalm-jit] nested call at {:?}:{} to {target:?} not inlinable (recursive: {}, async: {}, captures: {}, handlers: {}, memoized: {})",
                     caller.target,
                     inst.location.pc.0,
-                    fx.active.contains(&target),
+                    fx.recursive(target, identity),
                     callee.is_async,
                     callee.capture_count,
                     !callee.chunk.exception_handlers.is_empty(),
@@ -1178,9 +1224,9 @@ impl TraceRecorder<'_> {
             self.bind_captures(runtime, builder, &mut frame, closure, Some(closure_word), exit)?;
         }
         Self::bind_parameters(&mut frame)?;
-        fx.active.push(target);
+        fx.enter(target, identity);
         let result = self.inline_frame(runtime, program, builder, fx, frame);
-        fx.active.pop();
+        fx.leave();
         result
     }
 
@@ -1264,6 +1310,7 @@ impl TraceRecorder<'_> {
             frames: 0,
             devirtualized: 0,
             active: vec![op.location.function],
+            active_receivers: vec![None],
             limits: COMPUTED_INLINE_LIMITS,
             deps: None,
         };
@@ -1378,22 +1425,32 @@ impl TraceRecorder<'_> {
             edge(fx, cache_slot);
             return Ok(cached);
         }
-        let cache_slot = runtime.trace_computed_needs_run(target, receiver_word).ok_or(RecordingAbort::UnsupportedCall)?;
-        if fx.active.contains(&target) || !computed_body_inlinable(callee) {
-            return Err(RecordingAbort::UnsupportedCall);
+        let refuse = |why: &str| {
+            if jit_events_enabled() {
+                eprintln!("[napalm-jit] computed {target:?} not recomputed natively: {why}");
+            }
+            RecordingAbort::UnsupportedCall
+        };
+        let cache_slot = runtime.trace_computed_needs_run(target, receiver_word)
+            .ok_or_else(|| refuse("neither current nor due to run"))?;
+        if fx.recursive(target, Some(receiver_word)) {
+            return Err(refuse("cyclic read"));
+        }
+        if !computed_body_inlinable(callee) {
+            return Err(refuse("body not inlinable"));
         }
         // A computed graph nested inside an ordinary inlined call gets the
-        // computed bounds for its own subtree.
-        let saved = fx.limits;
+        // computed bounds, for the rest of the tree: the steps it spends stay
+        // counted after it returns.
         fx.limits = InlineLimits {
-            depth: saved.depth.max(COMPUTED_INLINE_LIMITS.depth),
-            steps: saved.steps.max(COMPUTED_INLINE_LIMITS.steps),
-            frames_per_trace: saved.frames_per_trace.max(COMPUTED_INLINE_LIMITS.frames_per_trace),
+            depth: fx.limits.depth.max(COMPUTED_INLINE_LIMITS.depth),
+            steps: fx.limits.steps.max(COMPUTED_INLINE_LIMITS.steps),
+            frames_per_trace: fx.limits.frames_per_trace.max(COMPUTED_INLINE_LIMITS.frames_per_trace),
         };
         if fx.active.len() > fx.limits.depth + 1
             || builder.trace().stats.inlined_calls + fx.frames >= fx.limits.frames_per_trace
         {
-            return Err(RecordingAbort::UnsupportedCall);
+            return Err(refuse("inline depth or frame budget"));
         }
         builder.emit0(TraceInst::ReactiveComputedProbe { receiver, cache_slot, exit });
         let mut frame = InlineFrame {
@@ -1409,16 +1466,15 @@ impl TraceRecorder<'_> {
         Self::bind_parameters(&mut frame)?;
         let outer = fx.deps.replace(Vec::new());
         let nested = outer.is_some();
-        fx.active.push(target);
+        fx.enter(target, Some(receiver_word));
         let result = self.inline_frame(runtime, program, builder, fx, frame);
-        fx.active.pop();
+        fx.leave();
         let deps = std::mem::replace(&mut fx.deps, outer).unwrap_or_default();
-        fx.limits = saved;
         let value = result?;
         if deps.len() > TRACE_REACTIVE_MAX_DEPS {
-            return Err(RecordingAbort::UnsupportedCall);
+            return Err(refuse("too many dependencies for one commit"));
         }
-        builder.emit0(TraceInst::ReactiveComputedCommit { receiver, cache_slot, value, deps, nested });
+        builder.emit0(TraceInst::ReactiveComputedCommit { receiver, cache_slot, function: target, value, deps, nested });
         edge(fx, cache_slot);
         Ok(value)
     }
@@ -1475,7 +1531,12 @@ impl TraceRecorder<'_> {
                 let result = emit(builder, TraceInst::IntBinary { op, lhs, rhs }, TraceType::UInt32, TraceRep::UInt32);
                 Ok(emit(builder, TraceInst::BoxUInt32 { value: result }, TraceType::Num, TraceRep::Tagged))
             }
-            _ => Err(RecordingAbort::UnsupportedCall),
+            name => {
+                if jit_events_enabled() && !cse {
+                    eprintln!("[napalm-jit] inline: numeric operator {name:?} has no native lowering here");
+                }
+                Err(RecordingAbort::UnsupportedCall)
+            }
         }
     }
 

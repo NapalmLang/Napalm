@@ -110,6 +110,9 @@ mod regex_vm;
 pub use regex_vm::RegexNative;
 #[path = "napalm_pubsub_vm.rs"]
 mod pubsub_vm;
+#[path = "napalm_reactive_vm.rs"]
+mod reactive_vm;
+pub use reactive_vm::ReactiveNative;
 pub use pubsub_vm::PubSubNative;
 use pubsub_vm::{NativeEndpointCell, NativeEndpointData};
 use crate::napalm_bytes::{NapalmBytes, NapalmByteBuffer};
@@ -2906,6 +2909,10 @@ enum ReactiveObserverKind {
     Free,
     Computed,
     Watcher,
+    /// A standalone `Context.effect`: subscribed like a watcher, but scheduled
+    /// into `reactive_pending_effects` and run synchronously by the reactive
+    /// prelude's drain. The owner is the Effect instance.
+    Effect,
 }
 
 const REACTIVE_EVALUATED: u8 = 1 << 0;
@@ -2941,6 +2948,10 @@ struct ReactiveObserver {
     owner: HeapIdentity,
     /// Computed: absolute slot of the hidden cache field.
     cache_slot: u32,
+    /// Computed: prepared index of its getter (`NO_INDEX` until a baseline
+    /// read names it), so an effect's drain can refresh it before deciding
+    /// whether the effect must run.
+    function: u32,
     /// Fiber running the body while `REACTIVE_EVALUATING` is set.
     fiber: u32,
     /// `dependencies[..confirmed]` were read by the run in progress. The rest
@@ -2974,6 +2985,7 @@ impl ReactiveObserver {
             generation: 0,
             owner: HeapIdentity { handle: 0, generation: 0 },
             cache_slot: 0,
+            function: NO_INDEX,
             fiber: 0,
             confirmed: 0,
             value_version: 0,
@@ -8232,6 +8244,8 @@ pub enum NativeBuiltin {
     Database(MxNative),
     Regex(RegexNative),
     PubSub(PubSubNative),
+    /// Internal entry points of the standalone reactivity prelude.
+    Reactive(ReactiveNative),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9324,6 +9338,21 @@ pub struct Interpreter<'p> {
     /// closures remain precise GC roots until the batch is drained.
     reactive_pending_watchers: VecDeque<Value>,
     reactive_flush_scheduled: bool,
+    /// Standalone effects waiting to run, in scheduling order. The Values keep
+    /// the Effect instances alive while queued; the reference is revalidated.
+    reactive_pending_effects: VecDeque<(Value, ReactiveObserverRef)>,
+    /// The reactive prelude's drain function, spawned as a task when effects
+    /// were scheduled by a write that no synchronous drain follows.
+    reactive_effect_drainer: Option<Value>,
+    /// `Context.batch` nesting: effects wait until it is back to zero.
+    reactive_batch_depth: u32,
+    /// A drain is running (writes inside it only queue effects) and how many
+    /// effects it has run so far.
+    reactive_draining: bool,
+    reactive_drain_runs: u32,
+    /// Effect runs in progress: their writes only queue other effects, which
+    /// run once the outermost run is over.
+    reactive_effect_depth: u32,
     /// Reused scratch storage for change notification.
     reactive_notification_queue: Vec<ReactiveObserverRef>,
     /// HTTP is initialized lazily on the first fetch() call so ordinary Napalm
@@ -9485,6 +9514,8 @@ unsafe impl GcRootProvider for VmRootProvider {
 
         vm.event_loop.for_each_payload(|event| (*event).visit_values(&mut root));
         for &callback in &vm.reactive_pending_watchers { root(callback); }
+        for &(effect, _) in &vm.reactive_pending_effects { root(effect); }
+        if let Some(drainer) = vm.reactive_effect_drainer { root(drainer); }
         for &promise in vm.pending_fetches.values() { root(promise); }
         for route in vm.http_routes.values().flatten() { root(route.handler); }
         for &promise in vm.pending_concurrent.values() { root(promise); }
@@ -9869,6 +9900,12 @@ impl<'p> Interpreter<'p> {
             reactive_watchers: FastMap::default(),
             reactive_pending_watchers: VecDeque::new(),
             reactive_flush_scheduled: false,
+            reactive_pending_effects: VecDeque::new(),
+            reactive_effect_drainer: None,
+            reactive_batch_depth: 0,
+            reactive_draining: false,
+            reactive_drain_runs: 0,
+            reactive_effect_depth: 0,
             reactive_notification_queue: Vec::with_capacity(16),
             fetch: None,
             pending_fetches: FastMap::default(),
@@ -10129,6 +10166,8 @@ impl<'p> Interpreter<'p> {
         }
         self.event_loop.for_each_payload(|event| (*event).visit_values(&mut push));
         for &callback in &self.reactive_pending_watchers { push(callback); }
+        for &(effect, _) in &self.reactive_pending_effects { push(effect); }
+        if let Some(drainer) = self.reactive_effect_drainer { push(drainer); }
         for &promise in self.pending_fetches.values() { push(promise); }
         for route in self.http_routes.values().flatten() { push(route.handler); }
         for &promise in self.pending_concurrent.values() { push(promise); }
@@ -13927,7 +13966,8 @@ impl<'p> Interpreter<'p> {
             return;
         }
         let reference = ReactiveObserverRef { index, generation: observer.generation };
-        let subscribes = observer.kind == ReactiveObserverKind::Watcher || observer.flags & REACTIVE_SUBSCRIBED != 0;
+        let subscribes = matches!(observer.kind, ReactiveObserverKind::Watcher | ReactiveObserverKind::Effect)
+            || observer.flags & REACTIVE_SUBSCRIBED != 0;
         let dependencies = std::mem::take(&mut observer.dependencies);
         let previous = observer.previous.take();
         let generation = observer.generation.wrapping_add(1);
@@ -14224,7 +14264,7 @@ impl<'p> Interpreter<'p> {
     /// `NativeReactiveCommitFn`): publish it like `reactive_finish_computed`.
     /// No write happened during that run (recomputed bodies cannot write), so
     /// the value is settled at the current epoch.
-    fn reactive_commit_computed(&mut self, owner: Value, cache_slot: u32, value: Value, deps: &[u64], nested: bool) {
+    fn reactive_commit_computed(&mut self, owner: Value, cache_slot: u32, function: u32, value: Value, deps: &[u64], nested: bool) {
         use crate::napalm_tracing_jit::TRACE_REACTIVE_DEP_COMPUTED;
         let slot = cache_slot as usize;
         let Some(HeapObject::Instance(fields)) = self.heap.get(owner) else { return; };
@@ -14282,6 +14322,9 @@ impl<'p> Interpreter<'p> {
         let collections = self.heap.collection_count();
         let observer = &mut self.reactive_observers[index as usize];
         let reference = ReactiveObserverRef { index, generation: observer.generation };
+        if function != NO_INDEX {
+            observer.function = function;
+        }
         if changed || observer.flags & REACTIVE_EVALUATED == 0 {
             observer.value_version += 1;
         }
@@ -14476,6 +14519,7 @@ impl<'p> Interpreter<'p> {
             let Some(observer) = self.reactive_observer_mut(reference) else { continue; };
             match observer.kind {
                 ReactiveObserverKind::Watcher => self.reactive_schedule_watcher(reference.index),
+                ReactiveObserverKind::Effect => self.reactive_schedule_effect(reference),
                 ReactiveObserverKind::Computed => {
                     if observer.flags & REACTIVE_NOTIFIED == 0 {
                         observer.flags |= REACTIVE_NOTIFIED;
@@ -14563,6 +14607,7 @@ impl<'p> Interpreter<'p> {
                 index
             }
         };
+        self.reactive_observers[index as usize].function = function;
 
         if self.reactive_observers[index as usize].flags & REACTIVE_EVALUATING != 0 {
             if self.reactive_run_is_live(index) {
@@ -14881,6 +14926,7 @@ impl<'p> Interpreter<'p> {
                 return;
             }
         }
+        self.reactive_spawn_effect_drain();
     }
 
     fn spawn_reactive_watcher(&mut self, callback: Value, index: u32) -> Result<Value, RuntimeError> {
@@ -17093,6 +17139,7 @@ impl Interpreter<'_> {
                 self.fail_at(op, "obsolete Event/Emitter/Channel/Receiver API; rebuild this .burning artifact");
             }
             NativeBuiltin::PubSub(native) => self.execute_pubsub_native(op, native, receiver, args),
+            NativeBuiltin::Reactive(native) => self.execute_reactive_native(op, native, args),
             NativeBuiltin::TimerDelay => {
                 let delay = match Self::timer_duration(arg(0), false) {
                     Ok(delay) => delay,
@@ -21243,6 +21290,12 @@ impl TraceRuntime for Interpreter<'_> {
     )> {
         Some((trace_reactive_probe, trace_reactive_commit))
     }
+    fn trace_field_word(&self, object: RegisterWord, slot: u32) -> Option<RegisterWord> {
+        match self.heap.get(Value::from_word(object)) {
+            Some(HeapObject::Instance(fields)) => fields.get(slot as usize).map(|value| value.word()),
+            _ => None,
+        }
+    }
     fn trace_computed_needs_run(&self, function: FuncId, receiver: RegisterWord) -> Option<u32> {
         let index = *self.prepared.function_by_id.get(&function)?;
         let prepared = self.prepared.functions.get(index as usize)?;
@@ -22306,14 +22359,17 @@ unsafe extern "C" fn trace_reactive_commit(
     deps: *const u64,
     packed: u64,
 ) {
-    use crate::napalm_tracing_jit::TRACE_REACTIVE_COMMIT_NESTED;
+    use crate::napalm_tracing_jit::{TRACE_REACTIVE_COMMIT_FUNCTION_SHIFT, TRACE_REACTIVE_COMMIT_NESTED};
     let vm = unsafe { &mut *(runtime as *mut Interpreter<'_>) };
     let count = (packed & u32::MAX as u64) as usize;
     // SAFETY: the trace staged `count` pairs in its activation scratch.
     let deps = unsafe { std::slice::from_raw_parts(deps, count * 2) };
+    let getter = FuncId((packed >> TRACE_REACTIVE_COMMIT_FUNCTION_SHIFT) as u32);
+    let function = vm.prepared.function_by_id.get(&getter).copied().unwrap_or(NO_INDEX);
     vm.reactive_commit_computed(
         Value::from_word(RegisterWord(object)),
         cache_slot as u32,
+        function,
         Value::from_word(RegisterWord(value)),
         deps,
         packed & TRACE_REACTIVE_COMMIT_NESTED != 0,
@@ -24660,6 +24716,7 @@ let result = r1 + r2 + r3 + r4 + r5;
     include!("tests/napalm_generator_tests.rs");
     include!("tests/napalm_interning_tests.rs");
     include!("tests/napalm_reactive_tests.rs");
+    include!("tests/napalm_reactive_api_tests.rs");
     include!("tests/napalm_wfjit_this_tests.rs");
     include!("tests/napalm_jit_binding_tests.rs");
     include!("tests/napalm_collections_tests.rs");

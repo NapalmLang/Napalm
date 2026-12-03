@@ -143,6 +143,16 @@ pub fn lower_module_with_options(
     module: &ModuleAst,
     options: LowerOptions,
 ) -> LowerOutput {
+    // Standalone reactivity is Napalm code lowered into the modules using it.
+    if let Some((combined, module)) = crate::napalm_front_main::with_reactive_prelude(source, module) {
+        let mut lowerer = ModuleLowerer::new(program, source_name, &combined, module_name, &module, options);
+        let lowered = lowerer.lower();
+        // Callers report against the user's source: the prelude's own notes
+        // (it is known-good) would point past its end.
+        let mut diagnostics = lowerer.diagnostics;
+        diagnostics.retain(|diagnostic| diagnostic.labels.iter().all(|label| label.span.start <= source.len()));
+        return LowerOutput { lowered, diagnostics };
+    }
     let mut lowerer = ModuleLowerer::new(program, source_name, source, module_name, module, options);
     let lowered = lowerer.lower();
     LowerOutput {

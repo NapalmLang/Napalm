@@ -406,6 +406,8 @@ pub type NativeReactiveCommitFn = unsafe extern "C" fn(*mut c_void, u64, u64, u6
 pub const TRACE_REACTIVE_DEP_COMPUTED: u64 = 1 << 63;
 /// Commit flag (above the dependency count): read by an enclosing recomputed body.
 pub const TRACE_REACTIVE_COMMIT_NESTED: u64 = 1 << 32;
+/// The getter's program-wide `FuncId` sits above the flags of the commit word.
+pub const TRACE_REACTIVE_COMMIT_FUNCTION_SHIFT: u32 = 33;
 /// Edges one native commit can carry (two scratch words each).
 pub const TRACE_REACTIVE_MAX_DEPS: usize = MAX_NAPALM_ARITY / 2;
 
@@ -861,6 +863,9 @@ pub trait TraceRuntime {
     fn trace_reactive_epoch_address(&self) -> Option<usize> { None }
     /// Helper behind `TraceInst::ReactiveTrackField` / `ReactiveFieldWritten`.
     fn trace_reactive_field_helper(&self) -> Option<NativeReactiveFieldFn> { None }
+    /// Recording-time value of field `slot` of the instance `object` (a hint
+    /// for speculation such as resolving a closure call; always guarded).
+    fn trace_field_word(&self, _object: RegisterWord, _slot: u32) -> Option<RegisterWord> { None }
     /// Helpers behind `TraceInst::ReactiveComputedProbe` / `ReactiveComputedCommit`.
     fn trace_reactive_computed_helpers(&self) -> Option<(NativeReactiveProbeFn, NativeReactiveCommitFn)> { None }
     /// The hidden cache slot of the `computed` getter `function` on `receiver`
@@ -3601,11 +3606,17 @@ impl<'a> TraceRecorder<'a> {
         match self.inline_call(runtime, program, op, builder) {
             Ok(step) => Ok(step),
             Err(
-                RecordingAbort::UnsupportedCall
+                reason @ (RecordingAbort::UnsupportedCall
                 | RecordingAbort::UnsupportedOpcode(_)
                 | RecordingAbort::UnsupportedConstant
-                | RecordingAbort::RepresentationConflict,
+                | RecordingAbort::RepresentationConflict),
             ) => {
+                if jit_events_enabled() {
+                    eprintln!(
+                        "[napalm-jit] {:?} at {:?}:{} not inlined: {reason}",
+                        op.opcode, op.location.function, op.location.pc.0
+                    );
+                }
                 *builder = checkpoint.clone();
                 if op.opcode == Opcode::Invoke {
                     match self.direct_dynamic_invoke_call(runtime, program, op, builder) {

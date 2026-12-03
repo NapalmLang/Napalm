@@ -489,6 +489,255 @@ pub fn parse(_name: &str, source: &str) -> ParseOutput {
     }
 }
 
+/// Standalone reactivity (`Context`, `Source`, `Computed`, `Effect`), written in
+/// Napalm on top of the class reactivity engine; the effect natives live in
+/// `napalm_reactive_vm.rs`. Injected by `with_reactive_prelude`.
+pub const REACTIVE_PRELUDE: &str = r#"
+// ---- Napalm reactive prelude (Context, Source, Computed, Effect) ----
+// Live effects and open batches of this module. `Source.set` calls
+// `__reactiveSetHook`, which drains only while effects exist outside batches
+// and is an empty function otherwise: `set` stays straight-line field code
+// that the JIT keeps inside traces (a hook change is a guard failure).
+let __reactiveLiveEffects = 0;
+let __reactiveBatchDepth = 0;
+
+function __reactiveNoDrain() {
+    return null;
+}
+
+let __reactiveSetHook = __reactiveNoDrain;
+
+function __reactiveUpdateHook() {
+    if (__reactiveLiveEffects != 0 && __reactiveBatchDepth == 0) {
+        __reactiveSetHook = __reactiveDrain;
+    } else {
+        __reactiveSetHook = __reactiveNoDrain;
+    }
+}
+
+function __reactiveDrainLoop() {
+    let effect = __Reactive.__effectNext();
+    while (effect != null) {
+        // Read before the run starts collecting dependencies.
+        const id = effect.__id;
+        const fn = effect.__fn;
+        // Refresh the computed values it read first: an effect only runs when
+        // something it read really changed (equal results stop propagation).
+        let state = __Reactive.__effectStart(effect, id);
+        while (state == 2) {
+            __Reactive.__effectRefresh(effect, id);
+            state = __Reactive.__effectStart(effect, id);
+        }
+        if (state == 1) {
+            try {
+                fn();
+            } finally {
+                __Reactive.__effectEnd(effect, id);
+            }
+        }
+        effect = __Reactive.__effectNext();
+    }
+}
+
+function __reactiveDrain() {
+    if (__Reactive.__drainBegin()) {
+        try {
+            __reactiveDrainLoop();
+        } finally {
+            __Reactive.__drainEnd();
+        }
+    }
+}
+
+class Source {
+    constructor(context, value) {
+        this.__context = context;
+        this.__value = value;
+    }
+
+    get() {
+        return this.__value;
+    }
+
+    set(value) {
+        this.__value = value;
+        // Outside batches and effect runs, effects run before set() returns.
+        __reactiveSetHook();
+    }
+}
+
+class Computed {
+    constructor(context, fn) {
+        this.__context = context;
+        this.__fn = fn;
+    }
+
+    computed value() {
+        const fn = this.__fn;
+        return fn();
+    }
+
+    get() {
+        return this.value;
+    }
+}
+
+class Effect {
+    constructor(context, fn) {
+        this.__context = context;
+        this.__fn = fn;
+        this.__disposed = false;
+        const id = __Reactive.__effectCreate(this);
+        this.__id = id;
+        __reactiveLiveEffects = __reactiveLiveEffects + 1;
+        __reactiveUpdateHook();
+        // A first run always starts.
+        __Reactive.__effectStart(this, id);
+        try {
+            fn();
+        } finally {
+            __Reactive.__effectEnd(this, id);
+        }
+        // Writes of the first run only queued other effects.
+        __reactiveDrain();
+    }
+
+    get disposed() {
+        return this.__disposed;
+    }
+
+    dispose() {
+        if (this.__disposed) {
+            return;
+        }
+        this.__disposed = true;
+        __reactiveLiveEffects = __reactiveLiveEffects - 1;
+        __reactiveUpdateHook();
+        __Reactive.__effectDispose(this, this.__id);
+        this.__context.__forget(this);
+    }
+}
+
+class Context {
+    constructor() {
+        // Effects live as long as their Context (or until disposed).
+        this.__effects = [];
+        __Reactive.__reactiveInstall(__reactiveDrain);
+    }
+
+    source(value) {
+        return new Source(this, value);
+    }
+
+    computed(fn) {
+        return new Computed(this, fn);
+    }
+
+    effect(fn) {
+        const effect = new Effect(this, fn);
+        this.__effects.push(effect);
+        return effect;
+    }
+
+    batch(fn) {
+        __Reactive.__batchBegin();
+        __reactiveBatchDepth = __reactiveBatchDepth + 1;
+        __reactiveUpdateHook();
+        let result = null;
+        try {
+            result = fn();
+        } finally {
+            __reactiveBatchDepth = __reactiveBatchDepth - 1;
+            __reactiveUpdateHook();
+            if (__Reactive.__batchEnd()) {
+                __reactiveDrain();
+            }
+        }
+        return result;
+    }
+
+    dispose() {
+        const effects = this.__effects;
+        this.__effects = [];
+        for (let i = 0; i < effects.length; i = i + 1) {
+            effects[i].dispose();
+        }
+    }
+
+    __forget(effect) {
+        this.__effects = this.__effects.filter((other) => other != effect);
+    }
+}
+"#;
+
+/// Names the reactive prelude declares for user code.
+const REACTIVE_PRELUDE_NAMES: [&str; 4] = ["Context", "Source", "Computed", "Effect"];
+
+/// `module` (parsed from `source`) with the reactive prelude when it uses
+/// `Context` and declares or imports none of the prelude's names. The prelude
+/// text follows the user's (so user spans and line numbers are unchanged) but
+/// its statements come first, because classes are defined when their
+/// declaration executes. Returns the combined source the spans refer to.
+pub fn with_reactive_prelude(source: &str, module: &ModuleAst) -> Option<(String, ModuleAst)> {
+    if !mentions_identifier(source, "Context") {
+        return None;
+    }
+    let declared = module.statements.iter().any(|statement| match &statement.kind {
+        StmtKind::Variable { name, .. } => REACTIVE_PRELUDE_NAMES.contains(&name.value.as_str()),
+        StmtKind::Class(class) => REACTIVE_PRELUDE_NAMES.contains(&class.name.value.as_str()),
+        StmtKind::Import(import) => import.bindings.iter()
+            .any(|binding| REACTIVE_PRELUDE_NAMES.contains(&binding.local.value.as_str())),
+        _ => false,
+    });
+    if declared {
+        return None;
+    }
+    let mut combined = String::with_capacity(source.len() + 1 + REACTIVE_PRELUDE.len());
+    combined.push_str(source);
+    combined.push('\n');
+    let start = combined.len();
+    combined.push_str(REACTIVE_PRELUDE);
+    let arena = Bump::new();
+    let (mut statements, mut interfaces, mut type_aliases, mut generic_class_uses) = {
+        let mut p = Parser::new(&combined, start, combined.len(), &arena);
+        p.prescan_contracts();
+        let statements = p.statements(None);
+        p.instantiate_generic_contracts();
+        // A prelude that does not parse is a compiler bug (see the test);
+        // never inject a half-recovered one.
+        if p.diagnostics.iter().any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error) {
+            debug_assert!(false, "reactive prelude does not parse: {:?}", p.diagnostics);
+            return None;
+        }
+        (statements, std::mem::take(&mut p.interfaces), std::mem::take(&mut p.type_aliases), std::mem::take(&mut p.generic_class_uses))
+    };
+    statements.extend(module.statements.iter().cloned());
+    interfaces.extend(module.interfaces.iter().cloned());
+    type_aliases.extend(module.type_aliases.iter().cloned());
+    generic_class_uses.extend(module.generic_class_uses.iter().cloned());
+    let augmented = ModuleAst {
+        interfaces,
+        type_aliases,
+        generic_class_uses,
+        statements,
+        span: Span::new(0, combined.len()),
+        exports: module.exports.clone(),
+    };
+    Some((combined, augmented))
+}
+
+/// Whether `name` occurs in `source` as a whole identifier (comments and
+/// strings included: a false positive only injects unused classes).
+fn mentions_identifier(source: &str, name: &str) -> bool {
+    let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
+    let bytes = source.as_bytes();
+    source.match_indices(name).any(|(at, _)| {
+        let before = at.checked_sub(1).map(|index| bytes[index]);
+        let after = bytes.get(at + name.len()).copied();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
+}
+
 impl<'a> Parser<'a> {
     fn new(source: &'a str, mut start: usize, end: usize, arena: &'a Bump) -> Self {
         if start == 0 {
@@ -4245,9 +4494,17 @@ impl<'a> Parser<'a> {
             // `watch name() { ... }` stores a closure that the reactive runtime
             // schedules as a microtask and re-schedules when any dependency
             // read during the previous run changes.
-            let reactive_member = if self.eat("computed") {
+            // Contextual keywords: `computed(...)` / `watch(...)` (or a
+            // generic `<...>` list) right after the word is an ordinary method
+            // named `computed` / `watch`.
+            let modifier = |parser: &Self, word: &str| {
+                parser.at(word) && !matches!(parser.nth_text(1), "(" | "<")
+            };
+            let reactive_member = if modifier(self, "computed") {
+                self.bump();
                 Some(true)
-            } else if self.eat("watch") {
+            } else if modifier(self, "watch") {
+                self.bump();
                 Some(false)
             } else {
                 None

@@ -17,7 +17,7 @@ use chrono::{
     NaiveDateTime, Offset, TimeZone, Timelike, Utc,
 };
 use crate::napalm_interpreter::{DatabaseMode, MxNative};
-use crate::napalm_interpreter::{RegexNative, PubSubNative};
+use crate::napalm_interpreter::{RegexNative, PubSubNative, ReactiveNative};
 
 #[derive(Clone, Copy, Debug)]
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1512,6 +1512,23 @@ pub fn install_hir_builtins(program: &mut Program) -> BuiltinManifest {
     let reactive = static_(BuiltinId::Reactive);
     manifest.register_native(program, reactive, "__registerWatcher", MethodKind::Method, 1, NativeBuiltin::ReactiveWatch);
     manifest.register_native(program, reactive, "__unwatch", MethodKind::Method, 1, NativeBuiltin::ReactiveUnwatch);
+    // Entry points of the standalone reactivity prelude (Context/Source/
+    // Computed/Effect), see napalm_reactive_vm.rs.
+    for (name, arity, native) in [
+        ("__reactiveInstall", 1, ReactiveNative::Install),
+        ("__effectCreate", 1, ReactiveNative::EffectCreate),
+        ("__effectStart", 2, ReactiveNative::EffectStart),
+        ("__effectEnd", 2, ReactiveNative::EffectEnd),
+        ("__effectDispose", 2, ReactiveNative::EffectDispose),
+        ("__effectNext", 0, ReactiveNative::EffectNext),
+        ("__effectRefresh", 2, ReactiveNative::EffectRefresh),
+        ("__drainBegin", 0, ReactiveNative::DrainBegin),
+        ("__drainEnd", 0, ReactiveNative::DrainEnd),
+        ("__batchBegin", 0, ReactiveNative::BatchBegin),
+        ("__batchEnd", 0, ReactiveNative::BatchEnd),
+    ] {
+        manifest.register_native(program, reactive, name, MethodKind::Method, arity, NativeBuiltin::Reactive(native));
+    }
 
     manifest.register_native(program, static_(BuiltinId::Fetch), "call", MethodKind::Method, 1, NativeBuiltin::FetchCall);
     manifest.register_native(program, static_(BuiltinId::Fetch), "call", MethodKind::Method, 2, NativeBuiltin::FetchCall);

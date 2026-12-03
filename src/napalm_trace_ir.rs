@@ -321,6 +321,8 @@ pub enum TraceInst {
     ReactiveComputedCommit {
         receiver: TraceValueId,
         cache_slot: u32,
+        /// The getter (program-wide id), recorded on the computed's record.
+        function: FuncId,
         value: TraceValueId,
         deps: Vec<TraceReactiveDep>,
         nested: bool,

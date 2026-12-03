@@ -5123,7 +5123,7 @@ impl CraneliftLoweringState<'_, '_> {
                 self.emit_side_exit(*exit, current)?;
             }
 
-            ReactiveComputedCommit { receiver, cache_slot, value, deps, nested } => {
+            ReactiveComputedCommit { receiver, cache_slot, function, value, deps, nested } => {
                 let base = offset_of!(TraceActivation, direct_call_args) as i32;
                 let word = std::mem::size_of::<u64>() as i32;
                 for (index, dep) in deps.iter().enumerate() {
@@ -5145,7 +5145,9 @@ impl CraneliftLoweringState<'_, '_> {
                 let value = self.lower_value(*value)?;
                 let value = self.normalize_to_word(value, rep);
                 let pointer = self.builder.ins().iadd_imm(self.activation, base as i64);
-                let flags = deps.len() as u64 | if *nested { TRACE_REACTIVE_COMMIT_NESTED } else { 0 };
+                let flags = deps.len() as u64
+                    | if *nested { TRACE_REACTIVE_COMMIT_NESTED } else { 0 }
+                    | (function.0 as u64) << TRACE_REACTIVE_COMMIT_FUNCTION_SHIFT;
                 let packed = self.builder.ins().iconst(types::I64, flags as i64);
                 let runtime = self.runtime_context();
                 let callee = self.builder.ins().load(

@@ -2218,7 +2218,8 @@ Both computed and watch:
   streams.
 - The low-level `__Reactive` functions are internal support and are not an
   application API. Use `Emitter`/`Channel`/`Receiver` (§15.3) when explicit
-  publication and subscription are required.
+  publication and subscription are required, and `Context` (§15.4) for
+  reactive values that are not class members.
 
 ### 15.3 Events, Emitters, Channels, and Receivers
 
@@ -2410,6 +2411,75 @@ The connecting methods also accept camelCase spellings: `publishTo`,
 
 These endpoints are **VM-local**. Fibers and tasks in one Interpreter can use
 them, but they cannot cross the `launch concurrent` worker boundary (§21.3).
+
+### 15.4 Standalone Reactivity: Context, Source, Computed, and Effect
+
+Reactive values that are not class members. A `Context` creates them:
+
+```napalm
+const context = new Context();
+
+const costPerHour = context.source(100);
+const hours = context.source(24);
+const base = context.computed(() => costPerHour.get() * hours.get());
+const taxes = context.source(1.21);
+const total = context.computed(() => base.get() * taxes.get());
+
+const effect = context.effect(() => {
+    System.print(total.get() + " € is the total cost");   // 2904 € ...
+});
+
+costPerHour.set(200);          // prints 5808 € ... before set() returns
+
+context.batch(() => {          // one run for both writes: 21780 € ...
+    costPerHour.set(250);
+    hours.set(72);
+});
+
+effect.dispose();              // no further runs
+```
+
+| API | Meaning |
+| --- | --- |
+| `new Context()` | A container for sources, computed values, and effects. Create as many as you need. |
+| `context.source(value)` | A writable value. |
+| `source.get()`, `source.set(value)` | Read (tracked) and write it. Writing an equal value notifies nobody. |
+| `context.computed(fn)` | A derived value: `fn` runs lazily, on the first `get()` after something it read changed. |
+| `computed.get()` | Its current value (also available as the `computed.value` property). |
+| `context.effect(fn)` | Runs `fn` now and again whenever something it read changes. Returns the Effect. |
+| `effect.dispose()`, `effect.disposed` | Stop it; check whether it was stopped. |
+| `context.batch(fn)` | Run `fn` with writes coalesced: effects run once, after the outermost batch. Returns `fn`'s result. |
+| `context.dispose()` | Dispose every effect of the context. |
+
+Semantics:
+
+- **Tracking.** Dependencies are discovered while `fn` runs, every run, so
+  they follow the branches actually taken. Computed values and effects
+  observe every reactive read, not only sources: class fields and class
+  `computed` properties (§15.1) count too.
+- **Laziness and caching.** A computed value is recomputed only when read
+  after a change, and only once per change. A recomputation that produces
+  the same value (same number, or the same object) does not invalidate what
+  depends on it, so an effect behind it does not run.
+- **Synchronous effects.** Effects run before `set()` returns, in the order
+  they were scheduled, each at most once per change. Writes made by an effect
+  queue other effects, which run after it; an effect is not re-run by its own
+  writes. Effects behind a write to an ordinary class field run as a
+  microtask, since no `set()` follows it.
+- **Lifetime.** An effect lives as long as its Context (or until disposed):
+  the Context keeps it, and the sources and computed values keep the Context.
+  Sources and computed values nobody references are collected like any object.
+- **Errors.** An exception thrown by an effect propagates out of the `set()` or
+  `batch()` that ran it; the effects still queued run later. Effects that keep
+  changing what each other read stop with a runtime error after 100,000 runs
+  in one drain.
+
+The four classes are ordinary Napalm classes the compiler adds to every module
+that uses `Context` and does not declare `Context`, `Source`, `Computed`, or
+`Effect` itself. Each such module gets its own copy, so a class-typed
+annotation (`x: Source`) names the copy of that module. Computed values read
+in hot loops are recomputed inside native JIT traces, like class `computed`
+properties.
 
 ## 16. Enums
 

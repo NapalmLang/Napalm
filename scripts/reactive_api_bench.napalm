@@ -1,0 +1,122 @@
+// reactive_api_bench.napalm
+//
+// Standalone reactivity benchmark: Context / Source / Computed / Effect.
+// Mirrors bench/reactive_api_vue.js (Vue 3 ref / computed / effect) workload
+// for workload, so the checksums must match.
+//
+//   1. Deep chain: one source feeding sixteen chained computed values.
+//   2. Fan-out: one source feeding sixteen computed values, all read.
+//   3. Effects: ten effects behind one computed run on every write.
+//   4. Batches: four writes per batch, one effect run per batch.
+
+const CHAIN_ROUNDS: Number = 200_000;
+const FANOUT_ROUNDS: Number = 100_000;
+const EFFECT_ROUNDS: Number = 100_000;
+const BATCH_ROUNDS: Number = 100_000;
+
+function printResult(name: String, elapsedMs: Number, checksum: Number) {
+    System.print(name);
+    System.print("Time (ms):");
+    System.print(elapsedMs);
+    System.print("Checksum:");
+    System.print(checksum);
+    System.print("");
+}
+
+function chainBenchmark(): List<Number> {
+    const context = new Context();
+    const seed = context.source(1);
+    let node = context.computed(() => seed.get() + 1);
+    for (let level: Number = 1; level < 16; level = level + 1) {
+        const previous = node;
+        const offset = level + 1;
+        node = context.computed(() => previous.get() + offset);
+    }
+    const last = node;
+    let checksum: Number = 0;
+    const start = System.clock;
+    for (let i: Number = 0; i < CHAIN_ROUNDS; i = i + 1) {
+        seed.set(i);
+        checksum = checksum + last.get();
+    }
+    return [(System.clock - start) * 1000, checksum];
+}
+
+function fanoutBenchmark(): List<Number> {
+    const context = new Context();
+    const hot = context.source(1);
+    const nodes = [];
+    for (let k: Number = 0; k < 16; k = k + 1) {
+        const factor = k + 1;
+        nodes.push(context.computed(() => hot.get() * factor + factor));
+    }
+    let checksum: Number = 0;
+    const start = System.clock;
+    for (let i: Number = 0; i < FANOUT_ROUNDS; i = i + 1) {
+        hot.set(i);
+        for (let k: Number = 0; k < 16; k = k + 1) {
+            checksum = checksum + nodes[k].get();
+        }
+    }
+    return [(System.clock - start) * 1000, checksum];
+}
+
+let effectSink: Number = 0;
+
+function effectBenchmark(): List<Number> {
+    const context = new Context();
+    const input = context.source(0);
+    const doubled = context.computed(() => input.get() * 2);
+    for (let k: Number = 0; k < 10; k = k + 1) {
+        const weight = k + 1;
+        context.effect(() => { effectSink = effectSink + doubled.get() * weight; });
+    }
+    const start = System.clock;
+    for (let i: Number = 1; i <= EFFECT_ROUNDS; i = i + 1) {
+        input.set(i);
+    }
+    return [(System.clock - start) * 1000, effectSink];
+}
+
+let batchSink: Number = 0;
+
+function batchBenchmark(): List<Number> {
+    const context = new Context();
+    const a = context.source(0);
+    const b = context.source(0);
+    const c = context.source(0);
+    const d = context.source(0);
+    const sum = context.computed(() => a.get() + b.get() + c.get() + d.get());
+    context.effect(() => { batchSink = batchSink + sum.get(); });
+    const start = System.clock;
+    for (let i: Number = 1; i <= BATCH_ROUNDS; i = i + 1) {
+        context.batch(() => {
+            a.set(i);
+            b.set(i * 2);
+            c.set(i * 3);
+            d.set(i * 4);
+        });
+    }
+    return [(System.clock - start) * 1000, batchSink];
+}
+
+System.print("========================================");
+System.print("Napalm standalone reactivity benchmark");
+System.print("========================================");
+System.print("");
+
+const chain = chainBenchmark();
+printResult("Deep chain", chain[0], chain[1]);
+const fanout = fanoutBenchmark();
+printResult("Fan-out", fanout[0], fanout[1]);
+const effects = effectBenchmark();
+printResult("Effects", effects[0], effects[1]);
+const batches = batchBenchmark();
+printResult("Batches", batches[0], batches[1]);
+
+System.print("========================================");
+System.print("Measured reactive work (ms):");
+System.print(chain[0] + fanout[0] + effects[0] + batches[0]);
+System.print("Final checksum:");
+System.print(chain[1] + fanout[1] + effects[1] + batches[1]);
+System.print("========================================");

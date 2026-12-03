@@ -1,0 +1,29 @@
+const context = new Context();
+
+const cost_per_hour = context.source(100);
+const num_of_hours = context.source(24);
+
+const cost_without_taxes = context.computed(() => {
+    return cost_per_hour.get() * num_of_hours.get();
+});
+
+const taxes = context.source(1.21);
+
+const total_cost = context.computed(() => {
+    return cost_without_taxes.get() * taxes.get();
+});
+
+const effect = context.effect(() => {
+    System.print(total_cost.get() + " € is the total cost");
+});
+
+cost_per_hour.set(200);
+
+context.batch(() => {
+    cost_per_hour.set(250);
+    num_of_hours.set(72);
+});
+
+effect.dispose();
+cost_per_hour.set(1);
+System.print("after dispose: " + total_cost.get());

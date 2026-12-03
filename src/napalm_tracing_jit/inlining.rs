@@ -13,6 +13,7 @@
 //! up to four observed classes sharing the same target.
 use super::*;
 use crate::napalm_bytecode::{IncomingSource, function_kind_uses_this};
+use crate::napalm_trace_ir::TraceReactiveDep;
 
 /// Maximum inlined frame depth below the outermost call site.
 const MAX_INLINE_DEPTH: usize = 3;
@@ -20,6 +21,32 @@ const MAX_INLINE_DEPTH: usize = 3;
 const MAX_INLINE_STEPS: usize = 96;
 /// Inlined frames per trace.
 const MAX_INLINED_FRAMES_PER_TRACE: usize = 16;
+
+/// Bounds of one outermost inlined call tree.
+#[derive(Clone, Copy)]
+struct InlineLimits {
+    /// Inlined frame depth below the outermost call site.
+    depth: usize,
+    /// Interpreter instructions of the whole tree.
+    steps: usize,
+    /// Inlined frames per trace (this tree included).
+    frames_per_trace: usize,
+}
+
+const INLINE_LIMITS: InlineLimits = InlineLimits {
+    depth: MAX_INLINE_DEPTH,
+    steps: MAX_INLINE_STEPS,
+    frames_per_trace: MAX_INLINED_FRAMES_PER_TRACE,
+};
+
+/// Natively recomputed `computed` bodies. Computed graphs are deep (a chain of
+/// derived values) or wide (a value derived from several), each body small; a
+/// body that does not fit falls back to the baseline read.
+const COMPUTED_INLINE_LIMITS: InlineLimits = InlineLimits {
+    depth: 20,
+    steps: 320,
+    frames_per_trace: 64,
+};
 
 /// A buffered `object.field = value` write.
 struct PendingFieldStore {
@@ -56,6 +83,11 @@ struct InlineEffects {
     devirtualized: usize,
     /// Functions of the caller and every active inlined frame (no recursion).
     active: Vec<FuncId>,
+    limits: InlineLimits,
+    /// Inside a natively recomputed `computed` body: the fields and computed
+    /// values it has read so far, which become its edges at the commit. Its
+    /// reads report nothing to the VM's collector.
+    deps: Option<Vec<TraceReactiveDep>>,
 }
 
 impl InlineEffects {
@@ -87,6 +119,23 @@ fn inlinable(callee: &BytecodeFunction, closure: bool) -> bool {
                 || callee.frame.captures.len() > callee.capture_count as usize))
         || !callee.chunk.exception_handlers.is_empty()
         || callee.memoization.enabled()
+        || callee.frame.return_kind != RegisterKind::Value)
+}
+
+/// A `computed` getter: reactive-memoized, a method reading only `this`.
+fn is_computed_getter(callee: &BytecodeFunction) -> bool {
+    callee.memoization.is_reactive()
+        && callee.frame.return_kind == RegisterKind::Value
+        && function_kind_uses_this(callee.kind)
+        && callee.arity == 0
+}
+
+/// `inlinable` minus the memoization test, for recomputed `computed` bodies.
+fn computed_body_inlinable(callee: &BytecodeFunction) -> bool {
+    !(callee.is_async
+        || callee.is_concurrent
+        || callee.capture_count != 0
+        || !callee.chunk.exception_handlers.is_empty()
         || callee.frame.return_kind != RegisterKind::Value)
 }
 
@@ -248,6 +297,8 @@ impl TraceRecorder<'_> {
             frames: 0,
             devirtualized: class.is_some() as usize,
             active: vec![op.location.function, target],
+            limits: INLINE_LIMITS,
+            deps: None,
         };
         if let (Some(fresh_class), Some(value)) = (fresh_receiver, receiver) {
             // Exact class by construction: no guard needed.
@@ -285,7 +336,7 @@ impl TraceRecorder<'_> {
         Self::bind_parameters(&mut frame)?;
 
         let result = self.inline_frame(runtime, program, builder, &mut fx, frame)?;
-        self.flush_inline_effects(builder, &fx);
+        self.flush_inline_effects(builder, &fx, runtime.trace_reactive_enabled());
         self.write_gpr(builder, op.a, result);
         builder.write_slot(FrameSlot::Return(ReturnReg(0)), result);
         builder.trace_mut().stats.inlined_calls += fx.frames;
@@ -355,8 +406,9 @@ impl TraceRecorder<'_> {
     /// can fail (heap kinds) precede the first store; the class guards that fix
     /// field layouts were emitted when the stores were buffered, so the stores'
     /// own slot checks cannot fail. No runtime boundary occurs inside the inlined
-    /// region, so the validated heap entries stay valid for the stores.
-    fn flush_inline_effects(&self, builder: &mut crate::napalm_trace_ir::TraceBuilder, fx: &InlineEffects) {
+    /// region, so the validated heap entries stay valid for the stores. In a
+    /// reactive VM each store reads the old word first and reports the write.
+    fn flush_inline_effects(&self, builder: &mut crate::napalm_trace_ir::TraceBuilder, fx: &InlineEffects, reactive: bool) {
         let exit = fx.exit;
         let mut objects: Vec<(TraceValueId, TraceValueId)> = Vec::new();
         for store in &fx.stores {
@@ -375,7 +427,15 @@ impl TraceRecorder<'_> {
         // Program order keeps last-write-wins even if two bases alias.
         for store in &fx.stores {
             let object = objects.iter().find(|(base, _)| *base == store.base).map(|(_, entry)| *entry).unwrap();
+            let old = reactive.then(|| builder.emit1(
+                TraceInst::HeapLoadField { object, slot: store.slot, exit },
+                TraceType::Any,
+                TraceRep::Tagged,
+            ));
             builder.emit0(TraceInst::HeapStoreField { object, value: store.value, slot: store.slot, exit });
+            if let Some(old) = old {
+                builder.emit0(TraceInst::ReactiveFieldWritten { object: store.object, slot: store.slot, old });
+            }
         }
         for (position, &(cell, value)) in fx.cells.iter().enumerate() {
             if fx.cells[position + 1..].iter().any(|(later, _)| *later == cell) {
@@ -428,7 +488,7 @@ impl TraceRecorder<'_> {
         let mut pc = BytecodePc(0);
         loop {
             fx.steps += 1;
-            if fx.steps > MAX_INLINE_STEPS {
+            if fx.steps > fx.limits.steps {
                 return Err(RecordingAbort::UnsupportedCall);
             }
             let inst = decode_at(program, TraceLocation::new(target, pc)).map_err(|_| RecordingAbort::UnsupportedCall)?;
@@ -611,11 +671,15 @@ impl TraceRecorder<'_> {
                 MoveFromArg => *frame.args.get(inst.b as usize).ok_or(RecordingAbort::UnsupportedCall)?,
                 MoveFromSpecial if inst.b == 0 => frame.receiver.ok_or(RecordingAbort::UnsupportedCall)?,
                 StoreField => {
-                    // Any object's field, outside reactive VMs (field writes notify
-                    // subscribers in the baseline handler). The object's exact class
-                    // is guarded so the slot and its contract are fixed; the contract
-                    // check runs here, before any store.
-                    if runtime.trace_reactive_enabled() {
+                    // Any object's field. The object's exact class is guarded so
+                    // the slot and its contract are fixed; the contract check runs
+                    // here, before any store. A reactive VM reports the buffered
+                    // write when it is flushed.
+                    // A recomputed `computed` body that writes keeps the baseline
+                    // read (writes during a run re-invalidate it).
+                    if fx.deps.is_some()
+                        || (runtime.trace_reactive_enabled() && runtime.trace_reactive_field_helper().is_none())
+                    {
                         return Err(RecordingAbort::UnsupportedCall);
                     }
                     let object = scalar(&frame, builder, inst.a, TraceRep::Tagged)?;
@@ -690,11 +754,21 @@ impl TraceRecorder<'_> {
                         }
                     }
                     match own {
+                        // The baseline would report this read to a running
+                        // collector, before the buffered write happens: keep the call.
+                        Some(_) if runtime.trace_reactive_enabled() => {
+                            return Err(RecordingAbort::UnsupportedCall);
+                        }
                         Some(index) => fx.stores[index].value,
                         // A trace-allocated instance with no buffered write to
                         // this slot still holds its initial null. The baseline
                         // traps on a null read of a non-nullable field: keep the
                         // call then, otherwise the read folds to null.
+                        // A reactive VM would have to report a read of a field
+                        // of an object that exists only in the trace: keep the call.
+                        None if fx.fresh_class(base).is_some() && runtime.trace_reactive_enabled() => {
+                            return Err(RecordingAbort::UnsupportedCall);
+                        }
                         None if fx.fresh_class(base).is_some() => {
                             let class = fx.fresh_class(base).unwrap();
                             let field_type = runtime.trace_class_field_type(class, slot)
@@ -705,6 +779,9 @@ impl TraceRecorder<'_> {
                             builder.constant(TraceConstant::Null)
                         }
                         None => {
+                            if runtime.trace_reactive_enabled() && runtime.trace_reactive_epoch_address().is_none() {
+                                return Err(RecordingAbort::UnsupportedCall);
+                            }
                             // Field types are only known for exactly class-guarded objects.
                             let field_type = if fx.class_guarded.contains(&base) {
                                 frame.words[inst.b as usize]
@@ -723,6 +800,10 @@ impl TraceRecorder<'_> {
                             );
                             if !matches!(&field_type, Type::Top) {
                                 builder.set_proven_type(result, field_type);
+                            }
+                            match fx.deps.as_mut() {
+                                Some(deps) => deps.push(TraceReactiveDep { object, slot, computed: false }),
+                                None => Self::track_reactive_read(runtime, builder, object, slot),
                             }
                             result
                         }
@@ -758,6 +839,9 @@ impl TraceRecorder<'_> {
                     }
                 }
                 StoreCell => {
+                    if fx.deps.is_some() {
+                        return Err(RecordingAbort::UnsupportedCall);
+                    }
                     let cell = scalar(&frame, builder, inst.a, TraceRep::Tagged)?;
                     let value = scalar(&frame, builder, inst.b, TraceRep::Tagged)?;
                     fx.cells.push((cell, value));
@@ -861,7 +945,10 @@ impl TraceRecorder<'_> {
                 Invoke if runtime.trace_standard_numeric_method(target, inst.x) => {
                     self.inline_numeric_invoke(program, callee, &inst, &frame.registers, builder, exit)?
                 }
-                Invoke | CallDirect => self.inline_nested_call(runtime, program, builder, fx, &frame, &inst)?,
+                Invoke | CallDirect => match self.inline_nested_computed(runtime, program, builder, fx, &frame, &inst)? {
+                    Some(value) => value,
+                    None => self.inline_nested_call(runtime, program, builder, fx, &frame, &inst)?,
+                },
                 NewObjectWithProperties | NewObjectEmpty | NewObjectShape | NewInterfaceOrTypeObject
                 | NewClassInstance if self.options.trace_allocation => {
                     self.inline_new_object(runtime, program, builder, fx, &frame, &inst)?
@@ -932,8 +1019,8 @@ impl TraceRecorder<'_> {
         };
         let Some(constructor) = *constructor else { return Ok(object) };
         // The constructor's result is discarded: the expression is the object.
-        if fx.active.len() > MAX_INLINE_DEPTH + 1
-            || builder.trace().stats.inlined_calls + fx.frames >= MAX_INLINED_FRAMES_PER_TRACE
+        if fx.active.len() > fx.limits.depth + 1
+            || builder.trace().stats.inlined_calls + fx.frames >= fx.limits.frames_per_trace
         {
             return Err(unsupported("inline depth"));
         }
@@ -982,8 +1069,8 @@ impl TraceRecorder<'_> {
     ) -> Result<TraceValueId, RecordingAbort> {
         let exit = fx.exit;
         // `active` holds the outermost caller plus every inlined frame.
-        if fx.active.len() > MAX_INLINE_DEPTH + 1
-            || builder.trace().stats.inlined_calls + fx.frames >= MAX_INLINED_FRAMES_PER_TRACE
+        if fx.active.len() > fx.limits.depth + 1
+            || builder.trace().stats.inlined_calls + fx.frames >= fx.limits.frames_per_trace
         {
             return Err(RecordingAbort::UnsupportedCall);
         }
@@ -1095,6 +1182,245 @@ impl TraceRecorder<'_> {
         let result = self.inline_frame(runtime, program, builder, fx, frame);
         fx.active.pop();
         result
+    }
+
+    /// A root read of a `computed` getter whose body must run (the native hit
+    /// path did not apply): recompute it inside the trace instead of a
+    /// call-to-return boundary. `None` keeps the ordinary call paths.
+    pub(super) fn record_computed_recompute<R: TraceRuntime>(
+        &self, runtime: &R, program: &BytecodeProgram, op: &RecordedOp,
+        builder: &mut crate::napalm_trace_ir::TraceBuilder,
+    ) -> Result<Option<ExpectedStep>, RecordingAbort> {
+        // A collector running at the call site would have to see this read
+        // (and the body's) while recording; keep the baseline call then.
+        if !runtime.trace_reactive_enabled()
+            || runtime.trace_reactive_tracking_active()
+            || runtime.trace_reactive_computed_helpers().is_none()
+        {
+            return Ok(None);
+        }
+        let (receiver_reg, target, classes) = match op.opcode {
+            Opcode::Invoke if op.c == 0 && op.args.is_empty() => {
+                let Ok(word) = runtime.trace_read_slot(FrameSlot::General(Reg(op.b))) else { return Ok(None) };
+                let Some((target, classes)) = runtime.trace_inline_target(op.location.function, op.x, word) else {
+                    return Ok(None);
+                };
+                if classes.is_empty() {
+                    return Ok(None);
+                }
+                (Reg(op.b), target, Some(classes))
+            }
+            Opcode::CallDirect if op.args.len() == 1 => (op.args[0], FuncId(op.x), None),
+            _ => return Ok(None),
+        };
+        let Some(callee) = program.function(target) else { return Ok(None) };
+        if !is_computed_getter(callee) {
+            return Ok(None);
+        }
+        let Ok(receiver_word) = runtime.trace_read_slot(FrameSlot::General(receiver_reg)) else { return Ok(None) };
+        if runtime.trace_computed_needs_run(target, receiver_word).is_none() {
+            return Ok(None);
+        }
+        let checkpoint = builder.clone();
+        match self.record_computed_recompute_at(runtime, program, op, builder, receiver_reg, target, callee, classes, receiver_word) {
+            Ok(step) => Ok(Some(step)),
+            Err(
+                reason @ (RecordingAbort::UnsupportedCall
+                | RecordingAbort::UnsupportedOpcode(_)
+                | RecordingAbort::UnsupportedConstant
+                | RecordingAbort::RepresentationConflict),
+            ) => {
+                if jit_events_enabled() {
+                    eprintln!(
+                        "[napalm-jit] computed recompute at {:?}:{} rejected: {reason}",
+                        op.location.function, op.location.pc.0
+                    );
+                }
+                *builder = checkpoint;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_computed_recompute_at<R: TraceRuntime>(
+        &self, runtime: &R, program: &BytecodeProgram, op: &RecordedOp,
+        builder: &mut crate::napalm_trace_ir::TraceBuilder,
+        receiver_reg: Reg, target: FuncId, callee: &BytecodeFunction,
+        classes: Option<Vec<u64>>, receiver_word: RegisterWord,
+    ) -> Result<ExpectedStep, RecordingAbort> {
+        // Every guard (and a probe finding the value current) replays the read.
+        let exit = builder.add_side_exit(ExitReason::GuardValue, op.location.pc);
+        let mut fx = InlineEffects {
+            exit,
+            replay_pc: op.location.pc,
+            stores: Vec::new(),
+            cells: Vec::new(),
+            cell_words: Vec::new(),
+            class_guarded: Vec::new(),
+            fresh: Vec::new(),
+            steps: 0,
+            frames: 0,
+            devirtualized: 0,
+            active: vec![op.location.function],
+            limits: COMPUTED_INLINE_LIMITS,
+            deps: None,
+        };
+        let mut receiver = self.read_gpr(builder, receiver_reg.0, TraceType::Any, TraceRep::Tagged)?;
+        if let Some(classes) = classes {
+            builder.emit0(TraceInst::GuardMethodEpoch { expected: runtime.trace_method_epoch(), exit });
+            receiver = builder.emit1(TraceInst::GuardClass { value: receiver, classes, exit }, TraceType::Any, TraceRep::Tagged);
+            fx.class_guarded.push(identity_base(builder, receiver));
+            fx.devirtualized += 1;
+        }
+        let value = self.inline_computed_read(runtime, program, builder, &mut fx, target, callee, receiver, receiver_word)?;
+        // Writes inside recomputed bodies are refused, so nothing is buffered.
+        debug_assert!(fx.stores.is_empty() && fx.cells.is_empty());
+        self.write_gpr(builder, op.a, value);
+        builder.write_slot(FrameSlot::Return(ReturnReg(0)), value);
+        builder.trace_mut().stats.inlined_calls += fx.frames;
+        builder.trace_mut().stats.devirtualized_calls += fx.devirtualized;
+        Ok(ExpectedStep::Inlined {
+            next: TraceLocation::new(op.location.function, op.next_pc),
+            callee: target,
+            steps: fx.steps,
+        })
+    }
+
+    /// A read of a `computed` getter from inside an inlined frame. `None`: the
+    /// call is not such a read (inline it as an ordinary call, if at all).
+    fn inline_nested_computed<R: TraceRuntime>(
+        &self, runtime: &R, program: &BytecodeProgram,
+        builder: &mut crate::napalm_trace_ir::TraceBuilder,
+        fx: &mut InlineEffects, caller: &InlineFrame<'_>, inst: &RecordedOp,
+    ) -> Result<Option<TraceValueId>, RecordingAbort> {
+        if !runtime.trace_reactive_enabled() || runtime.trace_reactive_computed_helpers().is_none() {
+            return Ok(None);
+        }
+        let (subject_reg, direct) = match inst.opcode {
+            Opcode::Invoke if inst.c == 0 && inst.args.is_empty() => (inst.b, false),
+            Opcode::CallDirect if inst.args.len() == 1 => (inst.args[0].0, true),
+            _ => return Ok(None),
+        };
+        let Some(subject_word) = caller.words[subject_reg as usize] else { return Ok(None) };
+        let (target, classes) = if direct {
+            (FuncId(inst.x), None)
+        } else {
+            match runtime.trace_inline_target(caller.target, inst.x, subject_word) {
+                Some((target, classes)) if !classes.is_empty() => (target, Some(classes)),
+                _ => return Ok(None),
+            }
+        };
+        let Some(callee) = program.function(target) else { return Ok(None) };
+        if !is_computed_getter(callee) {
+            return Ok(None);
+        }
+        let subject = caller.registers[subject_reg as usize].ok_or(RecordingAbort::UnsupportedCall)?;
+        let receiver = match classes {
+            Some(classes) => {
+                builder.emit0(TraceInst::GuardMethodEpoch { expected: runtime.trace_method_epoch(), exit: fx.exit });
+                let guarded = builder.emit1(
+                    TraceInst::GuardClass { value: subject, classes, exit: fx.exit },
+                    TraceType::Any,
+                    TraceRep::Tagged,
+                );
+                let base = identity_base(builder, guarded);
+                if !fx.class_guarded.contains(&base) {
+                    fx.class_guarded.push(base);
+                }
+                fx.devirtualized += 1;
+                guarded
+            }
+            None => subject,
+        };
+        self.inline_computed_read(runtime, program, builder, fx, target, callee, receiver, subject_word).map(Some)
+    }
+
+    /// Read the `computed` getter `target` of the tagged `receiver` (class
+    /// already guarded when dispatch needed it): the native hit path when its
+    /// cached value is current while recording, else its body recomputed
+    /// natively between a probe and a commit. Inside another recomputed body
+    /// the read becomes one of its edges.
+    #[allow(clippy::too_many_arguments)]
+    fn inline_computed_read<R: TraceRuntime>(
+        &self, runtime: &R, program: &BytecodeProgram,
+        builder: &mut crate::napalm_trace_ir::TraceBuilder,
+        fx: &mut InlineEffects, target: FuncId, callee: &BytecodeFunction,
+        receiver: TraceValueId, receiver_word: RegisterWord,
+    ) -> Result<TraceValueId, RecordingAbort> {
+        let exit = fx.exit;
+        let edge = |fx: &mut InlineEffects, slot: u32| {
+            if let Some(deps) = fx.deps.as_mut() {
+                deps.push(TraceReactiveDep { object: receiver, slot, computed: true });
+            }
+        };
+        if let Some((cache_slot, epoch_address)) = runtime.trace_computed_hit(target, receiver_word) {
+            // Same shape as `record_computed_hit`. While a collector runs, the
+            // hit epoch matches no instance, so the guard replays the read.
+            let object = self.guard_heap_object(builder, receiver, TraceHeapObjectKind::Instance, exit);
+            let validated = builder.emit1(
+                TraceInst::HeapLoadField { object, slot: cache_slot + 1, exit },
+                TraceType::Any,
+                TraceRep::Tagged,
+            );
+            let current = builder.emit1(
+                TraceInst::LoadAbsoluteValue { address: epoch_address as u64 },
+                TraceType::Any,
+                TraceRep::Tagged,
+            );
+            builder.emit0(TraceInst::GuardEq { lhs: validated, rhs: current, exit });
+            let cached = builder.emit1(
+                TraceInst::HeapLoadField { object, slot: cache_slot, exit },
+                TraceType::Any,
+                TraceRep::Tagged,
+            );
+            edge(fx, cache_slot);
+            return Ok(cached);
+        }
+        let cache_slot = runtime.trace_computed_needs_run(target, receiver_word).ok_or(RecordingAbort::UnsupportedCall)?;
+        if fx.active.contains(&target) || !computed_body_inlinable(callee) {
+            return Err(RecordingAbort::UnsupportedCall);
+        }
+        // A computed graph nested inside an ordinary inlined call gets the
+        // computed bounds for its own subtree.
+        let saved = fx.limits;
+        fx.limits = InlineLimits {
+            depth: saved.depth.max(COMPUTED_INLINE_LIMITS.depth),
+            steps: saved.steps.max(COMPUTED_INLINE_LIMITS.steps),
+            frames_per_trace: saved.frames_per_trace.max(COMPUTED_INLINE_LIMITS.frames_per_trace),
+        };
+        if fx.active.len() > fx.limits.depth + 1
+            || builder.trace().stats.inlined_calls + fx.frames >= fx.limits.frames_per_trace
+        {
+            return Err(RecordingAbort::UnsupportedCall);
+        }
+        builder.emit0(TraceInst::ReactiveComputedProbe { receiver, cache_slot, exit });
+        let mut frame = InlineFrame {
+            target,
+            callee,
+            registers: vec![None; 256],
+            words: vec![None; 256],
+            args: Vec::new(),
+            arg_words: Vec::new(),
+            receiver: Some(receiver),
+            receiver_word: Some(receiver_word),
+        };
+        Self::bind_parameters(&mut frame)?;
+        let outer = fx.deps.replace(Vec::new());
+        let nested = outer.is_some();
+        fx.active.push(target);
+        let result = self.inline_frame(runtime, program, builder, fx, frame);
+        fx.active.pop();
+        let deps = std::mem::replace(&mut fx.deps, outer).unwrap_or_default();
+        fx.limits = saved;
+        let value = result?;
+        if deps.len() > TRACE_REACTIVE_MAX_DEPS {
+            return Err(RecordingAbort::UnsupportedCall);
+        }
+        builder.emit0(TraceInst::ReactiveComputedCommit { receiver, cache_slot, value, deps, nested });
+        edge(fx, cache_slot);
+        Ok(value)
     }
 
     fn inline_numeric_invoke(

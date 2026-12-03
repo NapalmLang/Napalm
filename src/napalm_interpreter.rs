@@ -14127,6 +14127,11 @@ impl<'p> Interpreter<'p> {
             }
             return self.reactive_observers[upstream.index as usize].value_version == dependency.seen;
         }
+        self.reactive_field_edge_current(dependency, collected)
+    }
+
+    /// `reactive_dependency_current` for a field edge (read-only).
+    fn reactive_field_edge_current(&self, dependency: &ReactiveDependency, collected: bool) -> bool {
         if collected {
             // Handles are recycled by the collector: neither the source nor a
             // reference the field held can be recognised by its bits any more.
@@ -14186,6 +14191,124 @@ impl<'p> Interpreter<'p> {
             (*observer).collections = now;
             (*observer).flags &= !REACTIVE_NOTIFIED;
             false
+        }
+    }
+
+    /// `reactive_needs_run` without stamping or marking anything: what a read
+    /// would decide right now (recording-time predictions).
+    fn reactive_needs_run_peek(&self, index: u32, depth: u32) -> bool {
+        let Some(observer) = self.reactive_observers.get(index as usize) else { return true; };
+        if observer.flags & (REACTIVE_DIRTY | REACTIVE_EVALUATING) != 0 || observer.flags & REACTIVE_EVALUATED == 0 {
+            return true;
+        }
+        if observer.validated_epoch == self.reactive_epoch {
+            return false;
+        }
+        if depth >= REACTIVE_MAX_VALIDATION_DEPTH {
+            return true;
+        }
+        let collected = observer.collections != self.heap.collection_count();
+        observer.dependencies.iter().any(|dependency| {
+            if dependency.kind == ReactiveSourceKind::Computed {
+                let upstream = ReactiveObserverRef::of(dependency);
+                return self.reactive_observer(upstream).is_none_or(|record| {
+                    self.reactive_needs_run_peek(upstream.index, depth + 1) || record.value_version != dependency.seen
+                });
+            }
+            !self.reactive_field_edge_current(dependency, collected)
+        })
+    }
+
+    /// Native traces' recomputed `computed` body returned `value` having read
+    /// `deps` (pairs of tagged object and slot word, see
+    /// `NativeReactiveCommitFn`): publish it like `reactive_finish_computed`.
+    /// No write happened during that run (recomputed bodies cannot write), so
+    /// the value is settled at the current epoch.
+    fn reactive_commit_computed(&mut self, owner: Value, cache_slot: u32, value: Value, deps: &[u64], nested: bool) {
+        use crate::napalm_tracing_jit::TRACE_REACTIVE_DEP_COMPUTED;
+        let slot = cache_slot as usize;
+        let Some(HeapObject::Instance(fields)) = self.heap.get(owner) else { return; };
+        let Some(&stored) = fields.get(slot + REACTIVE_STATE_OFFSET) else { return; };
+        let index = match self.reactive_computed_index(stored, owner, cache_slot) {
+            Some(index) => index,
+            None => {
+                let Some(identity) = self.heap.identity(owner) else { return; };
+                let index = self.reactive_allocate_observer(ReactiveObserverKind::Computed, identity, cache_slot);
+                if let Some(HeapObject::Instance(fields)) = self.heap.get_mut(owner) {
+                    fields[slot + REACTIVE_STATE_OFFSET] = Value::from_word(RegisterWord(index as u64 + 1));
+                }
+                index
+            }
+        };
+        // A baseline run of the same computed owns the record.
+        if self.reactive_observers[index as usize].flags & REACTIVE_EVALUATING != 0 {
+            return;
+        }
+
+        let mut edges = ReactiveDependencies::new();
+        for pair in deps.chunks_exact(2) {
+            let object = Value::from_word(RegisterWord(pair[0]));
+            let computed = pair[1] & TRACE_REACTIVE_DEP_COMPUTED != 0;
+            let dep_slot = (pair[1] & !TRACE_REACTIVE_DEP_COMPUTED) as u32;
+            let Some(source) = self.heap.identity(object) else { continue; };
+            let Some(HeapObject::Instance(fields)) = self.heap.get(object) else { continue; };
+            let edge = if computed {
+                let Some(&state) = fields.get(dep_slot as usize + REACTIVE_STATE_OFFSET) else { continue; };
+                let Some(upstream) = self.reactive_computed_index(state, object, dep_slot) else { continue; };
+                let record = &self.reactive_observers[upstream as usize];
+                ReactiveDependency {
+                    source: ReactiveObserverRef { index: upstream, generation: record.generation }.as_source(),
+                    kind: ReactiveSourceKind::Computed,
+                    slot: 0,
+                    seen: record.value_version,
+                }
+            } else {
+                let Some(&current) = fields.get(dep_slot as usize) else { continue; };
+                ReactiveDependency { source, kind: ReactiveSourceKind::InstanceField, slot: dep_slot, seen: current.raw_bits() }
+            };
+            if !edges.iter().any(|known| known.same_source(&edge)) {
+                edges.push(edge);
+            }
+        }
+
+        let epoch = self.reactive_epoch;
+        self.heap.remember_if_reference(owner, value);
+        let changed = {
+            let Some(HeapObject::Instance(fields)) = self.heap.get_mut(owner) else { return; };
+            let old = std::mem::replace(&mut fields[slot], value);
+            fields[slot + REACTIVE_EPOCH_OFFSET] = Value::from_word(RegisterWord(epoch));
+            old.raw_bits() != value.raw_bits()
+        };
+        let collections = self.heap.collection_count();
+        let observer = &mut self.reactive_observers[index as usize];
+        let reference = ReactiveObserverRef { index, generation: observer.generation };
+        if changed || observer.flags & REACTIVE_EVALUATED == 0 {
+            observer.value_version += 1;
+        }
+        observer.flags = (observer.flags | REACTIVE_EVALUATED) & !(REACTIVE_EVALUATING | REACTIVE_DIRTY | REACTIVE_NOTIFIED);
+        observer.validated_epoch = epoch;
+        observer.collections = collections;
+        observer.confirmed = edges.len() as u32;
+        observer.previous = None;
+        let version = observer.value_version;
+        let subscribed = observer.flags & REACTIVE_SUBSCRIBED != 0;
+        let old = std::mem::replace(&mut observer.dependencies, edges);
+        if subscribed {
+            let new = self.reactive_observers[index as usize].dependencies.clone();
+            self.reactive_replace_subscriptions(reference, &old, &new);
+        }
+
+        // Outside any recomputed body, a collector running right now read
+        // this computed (the baseline tracks it at the call boundary).
+        if !nested && self.reactive_tracking_active {
+            if let Some(reader) = self.reactive_observers.get_mut(self.reactive_collector as usize) {
+                reader.track(ReactiveDependency {
+                    source: reference.as_source(),
+                    kind: ReactiveSourceKind::Computed,
+                    slot: 0,
+                    seen: version,
+                });
+            }
         }
     }
 
@@ -21108,6 +21231,36 @@ impl TraceRuntime for Interpreter<'_> {
 
     fn trace_reactive_enabled(&self) -> bool { self.reactive_enabled }
     fn trace_reactive_tracking_active(&self) -> bool { self.reactive_tracking_active }
+    fn trace_reactive_epoch_address(&self) -> Option<usize> {
+        Some(&*self.reactive_hit_epoch as *const u64 as usize)
+    }
+    fn trace_reactive_field_helper(&self) -> Option<crate::napalm_tracing_jit::NativeReactiveFieldFn> {
+        Some(trace_reactive_field)
+    }
+    fn trace_reactive_computed_helpers(&self) -> Option<(
+        crate::napalm_tracing_jit::NativeReactiveProbeFn,
+        crate::napalm_tracing_jit::NativeReactiveCommitFn,
+    )> {
+        Some((trace_reactive_probe, trace_reactive_commit))
+    }
+    fn trace_computed_needs_run(&self, function: FuncId, receiver: RegisterWord) -> Option<u32> {
+        let index = *self.prepared.function_by_id.get(&function)?;
+        let prepared = self.prepared.functions.get(index as usize)?;
+        let MemoizationKind::Reactive { cache_slot } = prepared.memoization else { return None; };
+        if !prepared.field_slots_relocated {
+            return None;
+        }
+        let owner = Value::from_word(receiver);
+        let Some(HeapObject::Instance(fields)) = self.heap.get(owner) else { return None; };
+        let stored = *fields.get(cache_slot as usize + REACTIVE_STATE_OFFSET)?;
+        let runs = match self.reactive_computed_index(stored, owner, cache_slot as u32) {
+            None => true,
+            // A run in progress (or one that died) is the baseline's business.
+            Some(observer) if self.reactive_observers[observer as usize].flags & REACTIVE_EVALUATING != 0 => false,
+            Some(observer) => self.reactive_needs_run_peek(observer, 0),
+        };
+        runs.then_some(cache_slot as u32)
+    }
 
     fn trace_computed_hit(&self, function: FuncId, receiver: RegisterWord) -> Option<(u32, usize)> {
         let index = *self.prepared.function_by_id.get(&function)?;
@@ -22107,6 +22260,64 @@ unsafe extern "C" fn trace_heap_write_barrier(runtime: *mut std::ffi::c_void, ob
     // Same handle-level barrier as the interpreter: only a young stored value
     // is remembered, never a rescan of the whole owner.
     vm.heap.remember_store(object, Value::from_word(RegisterWord(value)));
+}
+
+/// Reactive field hook of native traces: the baseline field handlers' reactive
+/// side effects for a read (`TRACE_REACTIVE_TRACK`, reached only while a
+/// collector runs) or for a write the trace has already performed
+/// (`TRACE_REACTIVE_WRITTEN`). Neither allocates in the GC heap, safepoints nor
+/// runs Napalm code: watchers are only queued.
+unsafe extern "C" fn trace_reactive_field(runtime: *mut std::ffi::c_void, object: u64, slot: u64, mode: u64, old: u64) {
+    use crate::napalm_tracing_jit::{TRACE_REACTIVE_OLD_KNOWN, TRACE_REACTIVE_TRACK};
+    let vm = unsafe { &mut *(runtime as *mut Interpreter<'_>) };
+    let object = Value::from_word(RegisterWord(object));
+    let Some(current) = (match vm.heap.get(object) {
+        Some(HeapObject::Instance(fields)) => fields.get(slot as usize).copied(),
+        _ => None,
+    }) else { return; };
+    if mode == TRACE_REACTIVE_TRACK {
+        vm.reactive_track_field(object, ReactiveSourceKind::InstanceField, slot as u32, current);
+    } else if mode & TRACE_REACTIVE_OLD_KNOWN == 0 || current.raw_bits() != old {
+        vm.reactive_trigger(object, ReactiveSourceKind::InstanceField, slot as u32);
+    }
+}
+
+/// `TraceInst::ReactiveComputedProbe`: 1 when the computed of `object` with
+/// hidden cache slot `cache_slot` must run, 0 when the baseline read must
+/// decide (current value, or a run in progress).
+unsafe extern "C" fn trace_reactive_probe(runtime: *mut std::ffi::c_void, object: u64, cache_slot: u64) -> u32 {
+    let vm = unsafe { &mut *(runtime as *mut Interpreter<'_>) };
+    let owner = Value::from_word(RegisterWord(object));
+    let Some(HeapObject::Instance(fields)) = vm.heap.get(owner) else { return 0; };
+    let Some(&stored) = fields.get(cache_slot as usize + REACTIVE_STATE_OFFSET) else { return 0; };
+    match vm.reactive_computed_index(stored, owner, cache_slot as u32) {
+        None => 1,
+        Some(index) if vm.reactive_observers[index as usize].flags & REACTIVE_EVALUATING != 0 => 0,
+        Some(index) => vm.reactive_needs_run(index, 0) as u32,
+    }
+}
+
+/// `TraceInst::ReactiveComputedCommit` (see `Interpreter::reactive_commit_computed`).
+unsafe extern "C" fn trace_reactive_commit(
+    runtime: *mut std::ffi::c_void,
+    object: u64,
+    cache_slot: u64,
+    value: u64,
+    deps: *const u64,
+    packed: u64,
+) {
+    use crate::napalm_tracing_jit::TRACE_REACTIVE_COMMIT_NESTED;
+    let vm = unsafe { &mut *(runtime as *mut Interpreter<'_>) };
+    let count = (packed & u32::MAX as u64) as usize;
+    // SAFETY: the trace staged `count` pairs in its activation scratch.
+    let deps = unsafe { std::slice::from_raw_parts(deps, count * 2) };
+    vm.reactive_commit_computed(
+        Value::from_word(RegisterWord(object)),
+        cache_slot as u32,
+        Value::from_word(RegisterWord(value)),
+        deps,
+        packed & TRACE_REACTIVE_COMMIT_NESTED != 0,
+    );
 }
 
 /// `list.push(item)` for native traces (`TraceInst::HeapListPush`): exactly the

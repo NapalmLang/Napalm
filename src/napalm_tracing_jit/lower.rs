@@ -92,6 +92,12 @@ pub(crate) struct CraneliftLoweringState<'a, 'p> {
     list_push_signature: SigRef,
     /// `TraceActivation::new_object`: (runtime, tag, id, count, values) -> object.
     new_object_signature: SigRef,
+    /// `TraceActivation::reactive_field`: (runtime, object, slot, mode, old).
+    reactive_field_signature: SigRef,
+    /// `TraceActivation::reactive_probe`: (runtime, object, cache slot) -> status.
+    reactive_probe_signature: SigRef,
+    /// `TraceActivation::reactive_commit`: (runtime, object, cache slot, value, deps, count).
+    reactive_commit_signature: SigRef,
     /// Direct CLIF references to JITModule-imported scalar helpers.
     scalar_helper_refs: SmallMap16<usize, lir::FuncRef>,
     values: &'p mut [Option<Value>],
@@ -154,6 +160,7 @@ pub(crate) struct CraneliftLoweringState<'a, 'p> {
     execute_callee: Option<Value>,
     heap_barrier_callee: Option<Value>,
     list_push_callee: Option<Value>,
+    reactive_field_callee: Option<Value>,
     heap_chunks_base: Option<Value>,
     method_epoch_value: Option<Value>,
     exit_plans: &'p [CompiledExitPlan],
@@ -403,8 +410,17 @@ pub(crate) fn collect_vm_bindings(
             GuardClosure { function_index, .. } => {
                 add(VmBindingKind::PreparedFunctionIndex, *function_index as u64)
             }
-            HeapLoadField { slot, .. } | HeapStoreField { slot, .. } => {
+            HeapLoadField { slot, .. } | HeapStoreField { slot, .. } | ReactiveFieldWritten { slot, .. } => {
                 add(VmBindingKind::FieldSlot, *slot as u64)
+            }
+            ReactiveTrackField { slot, epoch_address, .. } => {
+                add(VmBindingKind::FieldSlot, *slot as u64);
+                add(VmBindingKind::ValueAddress, *epoch_address);
+            }
+            ReactiveComputedProbe { cache_slot, .. } => add(VmBindingKind::FieldSlot, *cache_slot as u64),
+            ReactiveComputedCommit { cache_slot, deps, .. } => {
+                add(VmBindingKind::FieldSlot, *cache_slot as u64);
+                for dep in deps { add(VmBindingKind::FieldSlot, dep.slot as u64); }
             }
             HeapMapGetShaped { shape, slot, .. }
             | HeapMapSetShaped { shape, slot, .. } => {
@@ -782,6 +798,9 @@ pub(crate) fn trace_lir(
         let heap_barrier_signature = builder.import_signature(host(&[i64_, i64_, i64_], &[]));
         let list_push_signature = builder.import_signature(host(&[i64_, i64_, i64_, i64_, i64_], &[i32_]));
         let new_object_signature = builder.import_signature(host(&[i64_, i32_, i64_, i32_, i64_], &[i64_]));
+        let reactive_field_signature = builder.import_signature(host(&[i64_, i64_, i64_, i64_, i64_], &[]));
+        let reactive_probe_signature = builder.import_signature(host(&[i64_, i64_, i64_], &[i32_]));
+        let reactive_commit_signature = builder.import_signature(host(&[i64_, i64_, i64_, i64_, i64_, i64_], &[]));
         // Pure math (libm-style, no observable state), registered with LLVM
         // by name (`llvm_symbol_table`).
         let scalar_helper_refs: SmallMap16<usize, lir::FuncRef> = scalar_helper_symbols()
@@ -906,6 +925,9 @@ pub(crate) fn trace_lir(
             heap_barrier_signature,
             list_push_signature,
             new_object_signature,
+            reactive_field_signature,
+            reactive_probe_signature,
+            reactive_commit_signature,
             scalar_helper_refs,
             memory: TraceMemory::declare(&mut builder, epoch_free),
             slot_regions: Default::default(),
@@ -1041,6 +1063,9 @@ pub(crate) struct CraneliftFunctionShared {
     heap_barrier_signature: SigRef,
     list_push_signature: SigRef,
     new_object_signature: SigRef,
+    reactive_field_signature: SigRef,
+    reactive_probe_signature: SigRef,
+    reactive_commit_signature: SigRef,
     scalar_helper_refs: SmallMap16<usize, lir::FuncRef>,
     memory: TraceMemory,
     slot_regions: rclite::Rc<std::cell::RefCell<HashMap<(bool, u32), u32>>>,
@@ -1070,6 +1095,9 @@ pub(crate) fn new_lowering_state<'a, 'p>(
         heap_barrier_signature: shared.heap_barrier_signature,
         list_push_signature: shared.list_push_signature,
         new_object_signature: shared.new_object_signature,
+        reactive_field_signature: shared.reactive_field_signature,
+        reactive_probe_signature: shared.reactive_probe_signature,
+        reactive_commit_signature: shared.reactive_commit_signature,
         scalar_helper_refs: shared.scalar_helper_refs.clone(),
         values: arena.alloc_slice_fill_copy(member.trace.values.len(), None),
         heap_addresses: arena.alloc_slice_fill_copy(member.trace.values.len(), None),
@@ -1095,6 +1123,7 @@ pub(crate) fn new_lowering_state<'a, 'p>(
         execute_callee: None,
         heap_barrier_callee: None,
         list_push_callee: None,
+        reactive_field_callee: None,
         heap_chunks_base: None,
         method_epoch_value: None,
         exit_plans: member.exit_plans,
@@ -1584,6 +1613,32 @@ impl CraneliftLoweringState<'_, '_> {
         value
     }
 
+    fn reactive_field_callee(&mut self) -> Value {
+        if let Some(value) = self.reactive_field_callee {
+            return value;
+        }
+        let value = self.cached_activation_pointer(
+            self.reactive_field_callee,
+            offset_of!(TraceActivation, reactive_field) as i32,
+        );
+        self.reactive_field_callee = Some(value);
+        value
+    }
+
+    /// Call `TraceActivation::reactive_field`. `clobbers_vm_values`: the call
+    /// may write VM value slots (a write bumps the reactive hit epoch); it
+    /// never touches GC payload, sidecars or any JIT buffer.
+    fn call_reactive_field(&mut self, args: &[Value; 5], clobbers_vm_values: bool) {
+        let callee = self.reactive_field_callee();
+        let call = self.builder.ins().call_indirect(self.reactive_field_signature, callee, args);
+        let m = self.memory;
+        let mut untouched = vec![m.act, m.reg, m.sidecar, m.heap, m.profile, m.str, m.binding, m.links];
+        if !clobbers_vm_values {
+            untouched.push(m.vm_value);
+        }
+        self.builder.func.call_untouched.insert(call, untouched);
+    }
+
     fn list_push_callee(&mut self) -> Value {
         if let Some(value) = self.list_push_callee {
             return value;
@@ -1657,6 +1712,13 @@ impl CraneliftLoweringState<'_, '_> {
                 TraceInst::HeapListPush { .. } => {
                     self.runtime_context();
                     self.list_push_callee();
+                }
+                TraceInst::ReactiveTrackField { .. } | TraceInst::ReactiveFieldWritten { .. } => {
+                    self.runtime_context();
+                    self.reactive_field_callee();
+                }
+                TraceInst::ReactiveComputedProbe { .. } | TraceInst::ReactiveComputedCommit { .. } => {
+                    self.runtime_context();
                 }
                 TraceInst::HeapStoreField { .. }
                 | TraceInst::HeapStoreCell { .. }
@@ -4997,6 +5059,114 @@ impl CraneliftLoweringState<'_, '_> {
                     self.builder.ins().jump(done, &[]);
                     self.builder.switch_to_block(done);
                 }
+            }
+
+            ReactiveTrackField { object, slot, epoch_address } => {
+                // Lower every operand on the main path: values first lowered
+                // in the conditional block would not dominate later uses.
+                let tagged = self.lower_value(*object)?;
+                let index = self.vm_binding_word(VmBindingKind::FieldSlot, *slot as u64)?;
+                let runtime = self.runtime_context();
+                let pointer = self.vm_binding_word(VmBindingKind::ValueAddress, *epoch_address)?;
+                let flags = self.absolute_mem(*epoch_address);
+                let epoch = self.builder.ins().load(types::I64, flags, pointer, 0);
+                let collecting = self.builder.ins().icmp_imm(IntCC::Equal, epoch, 0);
+                let track = self.builder.create_block();
+                let done = self.builder.create_block();
+                self.builder.ins().brif(collecting, track, &[], done, &[]);
+                self.builder.switch_to_block(track);
+                let mode = self.builder.ins().iconst(types::I64, TRACE_REACTIVE_TRACK as i64);
+                let old = self.builder.ins().iconst(types::I64, 0);
+                self.call_reactive_field(&[runtime, tagged, index, mode, old], false);
+                self.builder.ins().jump(done, &[]);
+                self.builder.switch_to_block(done);
+            }
+
+            ReactiveFieldWritten { object, slot, old } => {
+                let tagged = self.lower_value(*object)?;
+                let index = self.vm_binding_word(VmBindingKind::FieldSlot, *slot as u64)?;
+                let runtime = self.runtime_context();
+                // Forwarding may have replaced the old word with an unboxed
+                // value; then every write notifies (only ever extra work).
+                let known = self.trace.value(self.trace.canonical_value(*old)).is_some_and(|value| value.rep == TraceRep::Tagged);
+                let (mode, old) = if known {
+                    (TRACE_REACTIVE_WRITTEN | TRACE_REACTIVE_OLD_KNOWN, self.lower_value(*old)?)
+                } else {
+                    (TRACE_REACTIVE_WRITTEN, self.builder.ins().iconst(types::I64, 0))
+                };
+                let mode = self.builder.ins().iconst(types::I64, mode as i64);
+                self.call_reactive_field(&[runtime, tagged, index, mode, old], true);
+                // The hit epoch may have changed.
+                self.forwarded_absolute_loads.clear();
+            }
+
+            ReactiveComputedProbe { receiver, cache_slot, exit } => {
+                let tagged = self.lower_value(*receiver)?;
+                let slot = self.vm_binding_word(VmBindingKind::FieldSlot, *cache_slot as u64)?;
+                let runtime = self.runtime_context();
+                let callee = self.builder.ins().load(
+                    self.pointer_type,
+                    Self::mem(self.memory.act),
+                    self.activation,
+                    offset_of!(TraceActivation, reactive_probe) as i32,
+                );
+                let call = self.builder.ins().call_indirect(self.reactive_probe_signature, callee, &[runtime, tagged, slot]);
+                // Validation only stamps observer records (Rust-owned).
+                let m = self.memory;
+                self.builder.func.call_untouched.insert(
+                    call,
+                    vec![m.act, m.reg, m.sidecar, m.heap, m.vm_value, m.profile, m.str, m.binding, m.links],
+                );
+                let status = self.builder.inst_results(call)[0];
+                // Zero: the cached value is current; the exit replays the read.
+                let current = self.builder.ins().icmp_imm(IntCC::Equal, status, 0);
+                self.emit_side_exit(*exit, current)?;
+            }
+
+            ReactiveComputedCommit { receiver, cache_slot, value, deps, nested } => {
+                let base = offset_of!(TraceActivation, direct_call_args) as i32;
+                let word = std::mem::size_of::<u64>() as i32;
+                for (index, dep) in deps.iter().enumerate() {
+                    let object = self.lower_value(dep.object)?;
+                    let slot = self.vm_binding_word(VmBindingKind::FieldSlot, dep.slot as u64)?;
+                    let slot = if dep.computed {
+                        let flag = self.builder.ins().iconst(types::I64, TRACE_REACTIVE_DEP_COMPUTED as i64);
+                        self.builder.ins().bor(slot, flag)
+                    } else {
+                        slot
+                    };
+                    let at = base + 2 * index as i32 * word;
+                    self.builder.ins().store(Self::mem(self.memory.act), object, self.activation, at);
+                    self.builder.ins().store(Self::mem(self.memory.act), slot, self.activation, at + word);
+                }
+                let tagged = self.lower_value(*receiver)?;
+                let slot = self.vm_binding_word(VmBindingKind::FieldSlot, *cache_slot as u64)?;
+                let rep = self.value_rep(*value)?;
+                let value = self.lower_value(*value)?;
+                let value = self.normalize_to_word(value, rep);
+                let pointer = self.builder.ins().iadd_imm(self.activation, base as i64);
+                let flags = deps.len() as u64 | if *nested { TRACE_REACTIVE_COMMIT_NESTED } else { 0 };
+                let packed = self.builder.ins().iconst(types::I64, flags as i64);
+                let runtime = self.runtime_context();
+                let callee = self.builder.ins().load(
+                    self.pointer_type,
+                    Self::mem(self.memory.act),
+                    self.activation,
+                    offset_of!(TraceActivation, reactive_commit) as i32,
+                );
+                let call = self.builder.ins().call_indirect(
+                    self.reactive_commit_signature,
+                    callee,
+                    &[runtime, tagged, slot, value, pointer, packed],
+                );
+                // Reads the staged edges; writes hidden instance slots (cached
+                // value, validation epoch, observer index).
+                let m = self.memory;
+                self.builder.func.call_untouched.insert(
+                    call,
+                    vec![m.reg, m.sidecar, m.vm_value, m.profile, m.str, m.binding, m.links],
+                );
+                self.forwarded_heap_loads.clear();
             }
 
             HeapListLen { list, exit } => {

@@ -793,7 +793,8 @@ fn body_memory_kills(trace: &Trace) -> Option<(bool, Vec<Memory>)> {
     let mut barrier = false;
     let mut stores = Vec::new();
     for node in trace.nodes.iter().filter(|node| !preheader.contains(&node.id)) {
-        barrier |= matches!(node.kind, TraceInst::Runtime { .. } | TraceInst::RuntimeCall { .. } | TraceInst::ReadBarrier { .. });
+        barrier |= matches!(node.kind, TraceInst::Runtime { .. } | TraceInst::RuntimeCall { .. } | TraceInst::ReadBarrier { .. }
+            | TraceInst::ReactiveComputedCommit { .. });
         if let Some(memory) = write_effect(&node.kind, trace) {
             stores.push(memory);
         }
@@ -1132,7 +1133,11 @@ impl TraceOptimization for LoadStorePRE {
                 }
             }
             let kind = trace.nodes[id].kind.clone();
-            if matches!(kind, TraceInst::Runtime { .. } | TraceInst::RuntimeCall { .. } | TraceInst::ReadBarrier { .. }) {
+            // A computed commit rewrites hidden instance slots (cached value,
+            // validation epoch) that computed-hit fast paths load as fields.
+            if matches!(kind, TraceInst::Runtime { .. } | TraceInst::RuntimeCall { .. } | TraceInst::ReadBarrier { .. }
+                | TraceInst::ReactiveComputedCommit { .. })
+            {
                 available.clear(); validated_stores.clear(); continue;
             }
             if matches!(kind, TraceInst::HeapListPush { .. }) {

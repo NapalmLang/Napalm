@@ -177,6 +177,180 @@ fn reactive_computed_tracks_static_fields_and_other_objects() {
 }
 
 #[test]
+fn reactive_computed_sees_reads_of_a_trace_recorded_outside_any_computed() {
+    // `sumX` is traced (with `getX` inlined) while no collector runs; the same
+    // native code then runs inside `total`, whose dependencies must still
+    // include every `x` it read.
+    let (program, entry, manifest) = compile_typescript_module(r#"
+        class P { constructor(x) { this.x = x; } getX() { return this.x; } }
+        function sumX(items) {
+            let s = 0;
+            for (let i = 0; i < items.length; i++) { s = s + items[i].getX(); }
+            return s;
+        }
+        class Holder {
+            constructor(items) { this.items = items; }
+            computed total() { return sumX(this.items); }
+        }
+        const items = [];
+        for (let i = 0; i < 50; i++) { items.push(new P(1)); }
+        let warm = 0;
+        for (let round = 0; round < 200; round++) { warm += sumX(items); }
+        const h = new Holder(items);
+        const first = h.total;
+        items[3].x = 100;
+        var result = first * 1000 + h.total;
+    "#);
+    for jit in [false, true] {
+        let mut vm = reactive_vm(&program, &manifest, jit);
+        vm.run_module(entry).unwrap_or_else(|error| panic!("jit={jit}: {error:?}"));
+        assert_eq!(source_result(&vm), 50.0 * 1000.0 + 149.0, "jit={jit}");
+    }
+}
+
+#[test]
+fn reactive_traces_recompute_computed_chains_and_graphs_natively() {
+    // Pure computed bodies read in hot loops are recomputed inside the trace
+    // (probe, inlined body, commit). Deep chains, wide graphs, reads after
+    // unrelated writes (the probe finds the cache current) and equal results
+    // must match the interpreter exactly.
+    let (program, entry, manifest) = compile_typescript_module(r#"
+        class G {
+            constructor() { this.a = 1; this.b = 2; this.seed = 1; this.other = 0; }
+            computed c0() { return this.seed + 1; }
+            computed c1() { return this.c0 + 2; }
+            computed c2() { return this.c1 + 3; }
+            computed c3() { return this.c2 + 4; }
+            computed c4() { return this.c3 + 5; }
+            computed c5() { return this.c4 + 6; }
+            computed l0() { return this.a + this.b; }
+            computed l1() { return this.a * 2 + 1; }
+            computed l2() { return this.b * 3; }
+            computed m0() { return this.l0 + this.l1; }
+            computed m1() { return this.l1 + this.l2; }
+            computed root() { return this.m0 * 2 + this.m1; }
+            computed parity() { return this.seed % 2; }
+        }
+        const g = new G();
+        let total = 0;
+        for (let i = 0; i < 400; i++) {
+            g.seed = g.seed + 1;
+            total += g.c5;
+            if (i % 3 == 0) { g.a = g.a + 1; }
+            if (i % 5 == 0) { g.b = g.b + 2; }
+            total += g.root;
+            g.other = i;              // no edge of anything: reads stay current
+            total += g.root + g.c5;
+            total += g.parity;        // equal results every other round
+        }
+        var result = total;
+    "#);
+    let mut results = Vec::new();
+    for jit in [false, true] {
+        let mut vm = reactive_vm(&program, &manifest, jit);
+        vm.run_module(entry).unwrap_or_else(|error| panic!("jit={jit}: {error:?}"));
+        results.push(source_result(&vm));
+        assert!(!vm.reactive_tracking_active, "jit={jit}");
+        assert!(vm.fiber(0).reactive_stack.is_empty(), "jit={jit}");
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[test]
+fn reactive_recomputed_computed_inside_a_collector_and_under_a_watcher() {
+    // `sumWeights` is traced at top level, recomputing `Item.weight` natively.
+    // Run later inside `Basket.total`, that native recompute must still make
+    // `total` depend on each item's computed; a watcher on `total` must hear
+    // about writes that reach it through those edges.
+    let (program, entry, manifest) = compile_typescript_module(r#"
+        class Item {
+            constructor(base) { this.base = base; this.extra = 0; }
+            computed weight() { return this.base + this.extra; }
+        }
+        function sumWeights(items) {
+            let s = 0;
+            for (let i = 0; i < items.length; i++) { s = s + items[i].weight; }
+            return s;
+        }
+        class Basket {
+            constructor(items) { this.items = items; }
+            computed total() { return sumWeights(this.items); }
+        }
+        const items = [];
+        for (let i = 0; i < 20; i++) { items.push(new Item(1)); }
+        let warm = 0;
+        for (let round = 0; round < 100; round++) {
+            items[round % 20].extra = round;
+            warm += sumWeights(items);
+        }
+        for (let i = 0; i < 20; i++) { items[i].extra = 0; }
+        const basket = new Basket(items);
+        class Observer {
+            seen = 0;
+            constructor(basket) { this.basket = basket; }
+            watch observe() { this.seen = this.basket.total; }
+        }
+        const observer = new Observer(basket);
+        const log = [];
+        async function step(action) {
+            action();
+            await Timer.microtask(() => null);
+            await Timer.microtask(() => null);
+            log.push(basket.total);
+            log.push(observer.seen);
+        }
+        async function main() {
+            await step(function () {});                       // [20, 20]
+            await step(function () { items[7].base = 11; });  // reaches total via weight: [30, 30]
+            await step(function () { items[3].extra = 5; });  // [35, 35]
+        }
+        main();
+        var result = log;
+    "#);
+    for jit in [false, true] {
+        let mut vm = reactive_vm(&program, &manifest, jit);
+        vm.run_module(entry).unwrap_or_else(|error| panic!("jit={jit}: {error:?}"));
+        let log = last_source_variable(&vm);
+        assert_eq!(
+            HostContext { heap: &mut vm.heap }.format_value(log),
+            "[20, 20, 30, 30, 35, 35]",
+            "jit={jit}",
+        );
+    }
+}
+
+#[test]
+fn reactive_native_writes_notify_watchers_and_skip_equal_values() {
+    // Setter/field writes inside hot loops run natively in reactive VMs; they
+    // must still bump the epoch on a change (computed re-validation) and leave
+    // computed values untouched on an equal write.
+    let (program, entry, manifest) = compile_typescript_module(r#"
+        let runs = 0;
+        class W {
+            constructor() { this.hot = 1; this.a = 1; }
+            computed sum() { runs++; return this.hot + this.a; }
+        }
+        const w = new W();
+        let total = w.sum;
+        for (let i = 0; i < 500; i++) {
+            w.hot = w.hot + 1;
+            total += w.sum;
+            w.a = 1;              // equal write: no rerun
+            total += w.sum;
+        }
+        var result = total * 10000 + runs;
+    "#);
+    // sum after i-th write is (i + 2) + 1; read twice per round.
+    let sums: f64 = (0..500).map(|i| 2.0 * (i as f64 + 3.0)).sum();
+    let expected = (2.0 + sums) * 10000.0 + 501.0;
+    for jit in [false, true] {
+        let mut vm = reactive_vm(&program, &manifest, jit);
+        vm.run_module(entry).unwrap_or_else(|error| panic!("jit={jit}: {error:?}"));
+        assert_eq!(source_result(&vm), expected, "jit={jit}");
+    }
+}
+
+#[test]
 fn reactive_computed_survives_collections_and_recycled_handles() {
     let (program, entry, manifest) = compile_typescript_module(r#"
         class Item { constructor(weight) { this.weight = weight; } }

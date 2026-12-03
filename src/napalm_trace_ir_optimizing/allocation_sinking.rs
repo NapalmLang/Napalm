@@ -380,7 +380,8 @@ fn analyze_carried(
             // Field values are loaded once, before the loop: nothing may
             // write an instance field (except the sunk object's own, which
             // disappear) or run arbitrary code inside it.
-            TraceInst::Runtime { .. } | TraceInst::RuntimeCall { .. } | TraceInst::ReadBarrier { .. } => return None,
+            TraceInst::Runtime { .. } | TraceInst::RuntimeCall { .. } | TraceInst::ReadBarrier { .. }
+            | TraceInst::ReactiveComputedCommit { .. } => return None,
             TraceInst::HeapStoreField { object, .. }
                 if !new_tagged.contains(&canonical(*object)) && !new_entries.contains(&canonical(*object)) =>
             {

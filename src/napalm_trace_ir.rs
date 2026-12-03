@@ -188,6 +188,16 @@ pub struct TraceDirectCall {
     pub closure_guard_exit: Option<SideExitId>,
 }
 
+/// One dependency read by a natively recomputed `computed` body: field `slot`
+/// of the tagged instance `object`, or (`computed`) the computed whose hidden
+/// cache slot is `slot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TraceReactiveDep {
+    pub object: TraceValueId,
+    pub slot: u32,
+    pub computed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TraceInst {
     Nop,
@@ -288,6 +298,33 @@ pub enum TraceInst {
     /// Explicit GC post-barrier. Non-heap values are a native no-op; a heap value
     /// validates the owner handle before invoking the non-allocating barrier.
     HeapWriteBarrier { object: TraceValueId, value: TraceValueId, exit: SideExitId },
+    /// Reactive VM: a read of field `slot` of the tagged instance `object`. While
+    /// a dependency collector runs (the VM hit epoch at `epoch_address` reads 0)
+    /// the read is reported to it, exactly like the baseline field handlers;
+    /// otherwise this costs one compare. Keeps a trace recorded outside any
+    /// computed valid when it later runs inside one.
+    ReactiveTrackField { object: TraceValueId, slot: u32, epoch_address: u64 },
+    /// Reactive VM: field `slot` of the tagged instance `object` was just stored.
+    /// `old` is the field's previous tagged word; a different current word bumps
+    /// the reactive epoch and notifies subscribers. Clobbers the hit epoch.
+    ReactiveFieldWritten { object: TraceValueId, slot: u32, old: TraceValueId },
+    /// Start of a `computed` getter body the trace recomputes natively: exits
+    /// (replaying the read) unless the computed of tagged instance `receiver`
+    /// with hidden cache slot `cache_slot` must run. Changes nothing visible.
+    ReactiveComputedProbe { receiver: TraceValueId, cache_slot: u32, exit: SideExitId },
+    /// End of that body: publish `value` as the computed's cached value, with
+    /// `deps` (every field and computed the body read, in order) as its edges,
+    /// exactly like the baseline collector. `nested`: read by an enclosing
+    /// recomputed body, whose own commit records this computed as a dependency;
+    /// otherwise a dependency collector running at that moment observes it.
+    /// Writes hidden instance slots (a heap barrier for forwarding).
+    ReactiveComputedCommit {
+        receiver: TraceValueId,
+        cache_slot: u32,
+        value: TraceValueId,
+        deps: Vec<TraceReactiveDep>,
+        nested: bool,
+    },
     HeapListLen { list: TraceValueId, exit: SideExitId },
     HeapListGet { list: TraceValueId, index: TraceValueId, exit: SideExitId },
     /// Keep the contract check explicit so dead-store elimination cannot erase a failing write.
@@ -362,6 +399,11 @@ impl TraceInst {
             NewObject { fields, .. } => {
                 for field in fields { f(field); }
             }
+            ReactiveComputedCommit { receiver, value, deps, .. } => {
+                f(receiver);
+                f(value);
+                for dep in deps { f(&mut dep.object); }
+            }
             Nop | LoadFrameSlot { .. } | Runtime { direct_call: None, .. } | RuntimeCall { .. }
             | LoadAbsoluteValue { .. } | IncrementProfileCounter { .. }
             | GuardMethodEpoch { .. } => {},
@@ -373,6 +415,8 @@ impl TraceInst {
             | ReadBarrier { value }
             | StoreAbsoluteValue { value, .. }
             | HeapLoadField { object: value, .. }
+            | ReactiveTrackField { object: value, .. }
+            | ReactiveComputedProbe { receiver: value, .. }
             | HeapLoadCell { cell: value, .. }
             | GuardClosure { value, .. }
             | ClosureCapture { closure: value, .. }
@@ -389,6 +433,7 @@ impl TraceInst {
             | HeapStoreField { object: lhs, value: rhs, .. }
             | HeapStoreCell { cell: lhs, value: rhs, .. }
             | HeapWriteBarrier { object: lhs, value: rhs, .. }
+            | ReactiveFieldWritten { object: lhs, old: rhs, .. }
             | HeapListPush { list: lhs, value: rhs, .. }
             | HeapListGet { list: lhs, index: rhs, .. }
             | HeapMapGetShaped { map: lhs, key: rhs, .. }
@@ -431,6 +476,7 @@ impl TraceInst {
             | HeapLoadCell { exit, .. } | HeapStoreCell { exit, .. }
             | GuardClosure { exit, .. } | ClosureCapture { exit, .. }
             | HeapWriteBarrier { exit, .. }
+            | ReactiveComputedProbe { exit, .. }
             | HeapListLen { exit, .. } | HeapListGet { exit, .. } | HeapListSet { exit, .. }
             | HeapListPush { exit, .. }
             | HeapMapLen { exit, .. } | HeapMapGetShaped { exit, .. } | HeapMapGetPic { exit, .. }

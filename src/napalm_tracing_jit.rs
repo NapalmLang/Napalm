@@ -383,6 +383,32 @@ impl TraceHeapEntry {
 /// runtime record just the stored young handle instead of the whole owner.
 pub type HeapWriteBarrierFn = unsafe extern "C" fn(*mut c_void, usize, u64);
 
+/// `(runtime, tagged instance, field slot, mode, old tagged word)`: the reactive
+/// field hook of `TraceInst::ReactiveTrackField` / `ReactiveFieldWritten`.
+/// Never allocates in the GC heap, safepoints or runs Napalm code.
+pub type NativeReactiveFieldFn = unsafe extern "C" fn(*mut c_void, u64, u64, u64, u64);
+/// `NativeReactiveFieldFn` modes.
+pub const TRACE_REACTIVE_TRACK: u64 = 0;
+pub const TRACE_REACTIVE_WRITTEN: u64 = 1;
+/// With `TRACE_REACTIVE_WRITTEN`: `old` holds the previous word, so an
+/// unchanged field notifies nobody.
+pub const TRACE_REACTIVE_OLD_KNOWN: u64 = 2;
+
+/// `(runtime, tagged instance, cache slot) -> 1` when the computed must run
+/// (`TraceInst::ReactiveComputedProbe`; 0 side-exits). Changes no Napalm-visible
+/// state; never allocates in the GC heap, safepoints or runs Napalm code.
+pub type NativeReactiveProbeFn = unsafe extern "C" fn(*mut c_void, u64, u64) -> u32;
+/// `(runtime, tagged instance, cache slot, tagged value, deps, count | flags)`
+/// for `TraceInst::ReactiveComputedCommit`. `deps` holds two words per edge:
+/// the tagged object, then the slot (`TRACE_REACTIVE_DEP_COMPUTED` marks a
+/// computed's cache slot). Never allocates in the GC heap or safepoints.
+pub type NativeReactiveCommitFn = unsafe extern "C" fn(*mut c_void, u64, u64, u64, *const u64, u64);
+pub const TRACE_REACTIVE_DEP_COMPUTED: u64 = 1 << 63;
+/// Commit flag (above the dependency count): read by an enclosing recomputed body.
+pub const TRACE_REACTIVE_COMMIT_NESTED: u64 = 1 << 32;
+/// Edges one native commit can carry (two scratch words each).
+pub const TRACE_REACTIVE_MAX_DEPS: usize = MAX_NAPALM_ARITY / 2;
+
 #[repr(C, align(16))]
 pub struct TraceActivation {
     pub method_epoch: u64,
@@ -465,6 +491,13 @@ pub struct TraceActivation {
     /// shape id / class key, slot count, pointer to the tagged slot values.
     /// Returns the new tagged object, or 0 (nothing allocated) to side-exit.
     pub new_object: NativeNewObjectFn,
+    /// Reactive field hook (see `NativeReactiveFieldFn`). Only reactive VMs
+    /// record the instructions that call it.
+    pub reactive_field: NativeReactiveFieldFn,
+    /// Native `computed` recomputation (see `NativeReactiveProbeFn` and
+    /// `NativeReactiveCommitFn`). Commits stage their edges in `direct_call_args`.
+    pub reactive_probe: NativeReactiveProbeFn,
+    pub reactive_commit: NativeReactiveCommitFn,
     /// `TRACE_EXIT_VIRTUAL_WORDS` words, written only by native side exits that
     /// materialize sunk objects (see `ExitVirtualWord`). Owned by the manager,
     /// so entering a trace never initializes them. Not a GC root: Rust consumes
@@ -475,6 +508,13 @@ pub struct TraceActivation {
 
 /// Fallback `new_object` helper: always side-exits to the interpreter.
 unsafe extern "C" fn unavailable_new_object(_: *mut c_void, _: u32, _: u64, _: u32, _: *const u64) -> u64 { 0 }
+
+/// Fallback `reactive_field` helper for runtimes without reactivity, which
+/// never record the instructions that call it.
+unsafe extern "C" fn unavailable_reactive_field(_: *mut c_void, _: u64, _: u64, _: u64, _: u64) {}
+/// Fallback probe: always side-exits (the baseline read runs instead).
+unsafe extern "C" fn unavailable_reactive_probe(_: *mut c_void, _: u64, _: u64) -> u32 { 0 }
+unsafe extern "C" fn unavailable_reactive_commit(_: *mut c_void, _: u64, _: u64, _: u64, _: *const u64, _: u64) {}
 
 /// Default `tier_up_pending` target when no upgraded tier exists.
 static NO_TIER_UP_PENDING: AtomicU32 = AtomicU32::new(0);
@@ -517,6 +557,9 @@ impl TraceActivation {
             factory_commit: inputs.factory_commit,
             list_push: inputs.list_push,
             new_object: unavailable_new_object,
+            reactive_field: unavailable_reactive_field,
+            reactive_probe: unavailable_reactive_probe,
+            reactive_commit: unavailable_reactive_commit,
             exit_virtual_words: std::ptr::null_mut(),
         }
     }
@@ -808,10 +851,22 @@ pub trait TraceRuntime {
     }
 
     /// Reactive class-field tracking is an interpreter/runtime side effect. When
-    /// enabled, field bytecodes remain runtime leaves while surrounding arithmetic
-    /// and control flow may still execute in native traces.
+    /// enabled, instance field reads and writes stay native and report to the
+    /// runtime through `trace_reactive_field_helper` (static fields remain
+    /// runtime leaves).
     fn trace_reactive_enabled(&self) -> bool { false }
     fn trace_reactive_tracking_active(&self) -> bool { false }
+    /// Address of the VM word that reads 0 exactly while a dependency collector
+    /// runs (the computed hit epoch). Required for native reactive field reads.
+    fn trace_reactive_epoch_address(&self) -> Option<usize> { None }
+    /// Helper behind `TraceInst::ReactiveTrackField` / `ReactiveFieldWritten`.
+    fn trace_reactive_field_helper(&self) -> Option<NativeReactiveFieldFn> { None }
+    /// Helpers behind `TraceInst::ReactiveComputedProbe` / `ReactiveComputedCommit`.
+    fn trace_reactive_computed_helpers(&self) -> Option<(NativeReactiveProbeFn, NativeReactiveCommitFn)> { None }
+    /// The hidden cache slot of the `computed` getter `function` on `receiver`
+    /// when reading it right now would run its body (a recording-time
+    /// prediction that changes no state).
+    fn trace_computed_needs_run(&self, _function: FuncId, _receiver: RegisterWord) -> Option<u32> { None }
     /// A read of the `computed` getter `function` on `receiver` that would be
     /// answered from the instance right now: the absolute slot of its cached
     /// value (the validation epoch sits in the next slot) and the address of
@@ -2759,6 +2814,24 @@ impl<'a> TraceRecorder<'a> {
         }
     }
 
+    /// Reactive VMs: report a native read of field `slot` of the tagged
+    /// instance `object` to the dependency collector running at that moment
+    /// (the baseline field handlers' `reactive_track_field`). Callers fall back
+    /// to a runtime leaf when the runtime offers no epoch address.
+    fn track_reactive_read<R: TraceRuntime>(
+        runtime: &R,
+        builder: &mut crate::napalm_trace_ir::TraceBuilder,
+        object: TraceValueId,
+        slot: u32,
+    ) {
+        if !runtime.trace_reactive_enabled() {
+            return;
+        }
+        if let Some(epoch_address) = runtime.trace_reactive_epoch_address() {
+            builder.emit0(TraceInst::ReactiveTrackField { object, slot, epoch_address: epoch_address as u64 });
+        }
+    }
+
     /// Native fast path for reading a `computed` property whose cached value is
     /// current. The instance keeps the value and the reactive epoch at which
     /// it was validated in two hidden slots, so a hit is two field loads and
@@ -4190,13 +4263,18 @@ impl<'a> TraceRecorder<'a> {
                     )
                 }
                 LoadField => {
+                    if runtime.trace_reactive_enabled() && runtime.trace_reactive_epoch_address().is_none() {
+                        return Err(RecordingAbort::UnsupportedCall);
+                    }
                     let object = scalar(inst.b, TraceRep::Tagged)?;
                     let slot = runtime.trace_field_slot(inst.location, inst.x);
-                    builder.emit1(
+                    let value = builder.emit1(
                         TraceInst::HeapLoadField { object, slot, exit },
                         TraceType::Any,
                         TraceRep::Tagged,
-                    )
+                    );
+                    Self::track_reactive_read(runtime, builder, object, slot);
+                    value
                 }
                 LoadCell => {
                     let cell = scalar(inst.b, TraceRep::Tagged)?;
@@ -5194,6 +5272,8 @@ impl<'a> TraceRecorder<'a> {
                     || self.record_string_invoke(runtime, op, builder)?
                 {
                     Ok(ExpectedStep::Exact(next))
+                } else if let Some(step) = self.record_computed_recompute(runtime, program, op, builder)? {
+                    Ok(step)
                 } else {
                     self.inline_or_runtime_call(runtime, program, op, builder)
                 }
@@ -5202,6 +5282,8 @@ impl<'a> TraceRecorder<'a> {
             CallDirect => {
                 if self.record_computed_hit(runtime, program, op, builder)? {
                     Ok(ExpectedStep::Exact(next))
+                } else if let Some(step) = self.record_computed_recompute(runtime, program, op, builder)? {
+                    Ok(step)
                 } else {
                     self.inline_or_runtime_call(runtime, program, op, builder)
                 }
@@ -5508,11 +5590,10 @@ impl<'a> TraceRecorder<'a> {
             }
 
             LoadField => {
-                // Reactive VMs keep field loads on the exact runtime leaf so the
-                // same compiled trace is valid both inside and outside dependency
-                // collection. Arithmetic/control-flow around the load remains in
-                // native code instead of disabling JIT entry for the whole computed.
-                if runtime.trace_reactive_enabled() {
+                // Reactive VMs read natively and report the read to the
+                // collector only while one runs, so the same compiled trace is
+                // valid both inside and outside dependency collection.
+                if runtime.trace_reactive_enabled() && runtime.trace_reactive_epoch_address().is_none() {
                     return self.runtime_leaf(
                         op,
                         builder,
@@ -5524,9 +5605,9 @@ impl<'a> TraceRecorder<'a> {
                     .map_err(|_| RecordingAbort::GuardFailedWhileRecording)?;
                 let slot = runtime.trace_field_slot(op.location, op.x);
                 let field_type = runtime.trace_field_type(object_word, slot).unwrap_or(Type::Top);
-                let object = self.read_gpr(builder, op.b, TraceType::Any, TraceRep::Tagged)?;
+                let tagged = self.read_gpr(builder, op.b, TraceType::Any, TraceRep::Tagged)?;
                 let exit = builder.add_side_exit(ExitReason::GuardValue, op.location.pc);
-                let object = self.guard_heap_object(builder, object, TraceHeapObjectKind::Instance, exit);
+                let object = self.guard_heap_object(builder, tagged, TraceHeapObjectKind::Instance, exit);
                 let (trace_ty, trace_rep) = Self::semantic_trace_layout(&field_type);
                 let result = builder.emit1(
                     TraceInst::HeapLoadField { object, slot, exit },
@@ -5536,12 +5617,13 @@ impl<'a> TraceRecorder<'a> {
                 if !matches!(field_type, Type::Top) {
                     builder.set_proven_type(result, field_type);
                 }
+                Self::track_reactive_read(runtime, builder, tagged, slot);
                 self.write_gpr(builder, op.a, result);
                 Ok(ExpectedStep::Exact(next))
             }
 
             StoreField => {
-                if runtime.trace_reactive_enabled() {
+                if runtime.trace_reactive_enabled() && runtime.trace_reactive_field_helper().is_none() {
                     return self.runtime_leaf(op, builder, &[]);
                 }
                 let object_word = runtime
@@ -5568,8 +5650,19 @@ impl<'a> TraceRecorder<'a> {
                     return self.runtime_leaf(op, builder, &[]);
                 };
                 let exit = builder.add_side_exit(ExitReason::GuardValue, op.location.pc);
+                let tagged = object;
                 let object = self.guard_heap_object(builder, object, TraceHeapObjectKind::Instance, exit);
+                // Reactive VMs: the old word decides whether the write is a
+                // visible change, exactly like the baseline handler.
+                let old = runtime.trace_reactive_enabled().then(|| builder.emit1(
+                    TraceInst::HeapLoadField { object, slot, exit },
+                    TraceType::Any,
+                    TraceRep::Tagged,
+                ));
                 builder.emit0(TraceInst::HeapStoreField { object, value, slot, exit });
+                if let Some(old) = old {
+                    builder.emit0(TraceInst::ReactiveFieldWritten { object: tagged, slot, old });
+                }
                 Ok(ExpectedStep::Exact(next))
             }
 
@@ -10609,6 +10702,13 @@ impl TracingJit {
             if let Some(helper) = runtime.trace_new_object_helper() {
                 activation.new_object = helper;
             }
+            if let Some(helper) = runtime.trace_reactive_field_helper() {
+                activation.reactive_field = helper;
+            }
+            if let Some((probe, commit)) = runtime.trace_reactive_computed_helpers() {
+                activation.reactive_probe = probe;
+                activation.reactive_commit = commit;
+            }
             activation.exit_virtual_words = self.exit_virtual_words.as_mut_ptr();
             activation.method_epoch = runtime.trace_method_epoch();
             activation.trace_entries = self.entry_table.as_ptr();
@@ -12076,8 +12176,8 @@ mod tests {
         let direct_call_scratch = std::mem::size_of::<[RegisterWord; MAX_NAPALM_ARITY]>();
         assert!(
             // +64 bytes: the six fixed Immix TLAB/factory words used by native
-            // object-factory fast paths.
-            std::mem::size_of::<TraceActivation>() <= direct_call_scratch + 256,
+            // object-factory fast paths; +32: the three reactive helper pointers.
+            std::mem::size_of::<TraceActivation>() <= direct_call_scratch + 288,
             "TraceActivation grew to {} bytes",
             std::mem::size_of::<TraceActivation>()
         );

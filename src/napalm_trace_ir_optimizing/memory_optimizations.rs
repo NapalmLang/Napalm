@@ -34,6 +34,8 @@ fn replace_result(trace: &mut Trace, node: usize, value: TraceValueId) {
 /// - a `StoreAbsoluteValue` establishes the exact value at that stable address;
 /// - `Runtime` and `RuntimeCall` invalidate both maps because runtime code may
 ///   mutate registers, globals, module state, or switch the active frame;
+/// - `ReactiveFieldWritten` invalidates the absolute map: it bumps the VM's
+///   reactive hit epoch, which computed-hit fast paths read as an absolute slot;
 /// - heap stores do not alias either namespace.
 #[derive(Default)]
 pub struct ArchitecturalLoadForwarding;
@@ -52,12 +54,14 @@ impl TraceOptimization for ArchitecturalLoadForwarding {
         let preheader = PreheaderMask::new(trace);
         let looping = !preheader.is_empty() && matches!(trace.terminator, TraceTerminator::LoopBack);
         let mut body_barrier = false;
+        let mut body_absolute_barrier = false;
         let mut body_slots = SmallSet::<FrameSlot>::default();
         let mut body_addresses = SmallSet::<u64>::default();
         if looping {
             for node in trace.nodes.iter().filter(|node| !preheader.contains(&node.id)) {
                 match &node.kind {
                     TraceInst::Runtime { .. } | TraceInst::RuntimeCall { .. } => body_barrier = true,
+                    TraceInst::ReactiveFieldWritten { .. } => body_absolute_barrier = true,
                     TraceInst::CommitFrameSlot { slot, .. } => { body_slots.insert(*slot); }
                     TraceInst::StoreAbsoluteValue { address, .. } => { body_addresses.insert(*address); }
                     _ => {}
@@ -75,7 +79,11 @@ impl TraceOptimization for ArchitecturalLoadForwarding {
                         absolute.clear();
                     } else {
                         frames.retain(|(slot, _), _| !body_slots.contains(slot));
-                        absolute.retain(|address, _| !body_addresses.contains(address));
+                        if body_absolute_barrier {
+                            absolute.clear();
+                        } else {
+                            absolute.retain(|address, _| !body_addresses.contains(address));
+                        }
                     }
                 }
             }
@@ -85,6 +93,7 @@ impl TraceOptimization for ArchitecturalLoadForwarding {
                     frames.clear();
                     absolute.clear();
                 }
+                TraceInst::ReactiveFieldWritten { .. } => absolute.clear(),
                 TraceInst::CommitFrameSlot { slot, value } => {
                     let value = trace.canonical_value(value);
                     frames.retain(|(known_slot, _), _| *known_slot != slot);

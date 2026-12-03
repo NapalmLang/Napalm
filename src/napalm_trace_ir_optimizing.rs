@@ -225,7 +225,10 @@ fn native_loop(trace: &Trace) -> bool {
         && !trace
             .nodes
             .iter()
-            .any(|n| matches!(n.kind, TraceInst::Runtime { .. } | TraceInst::RuntimeCall { .. }))
+            // A computed commit rewrites hidden instance slots that no store
+            // describes: loop-carried heap reasoning must not see past it.
+            .any(|n| matches!(n.kind, TraceInst::Runtime { .. } | TraceInst::RuntimeCall { .. }
+                | TraceInst::ReactiveComputedCommit { .. }))
 }
 
 /// Value numbering across the complete linear trace, including its preheader.

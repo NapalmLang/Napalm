@@ -156,6 +156,9 @@ fn num_word(value: f64) -> RegisterWord {
 // Scalar-only helpers: these cannot allocate, access VM state or trigger GC.
 extern "C" fn native_frem(lhs: f64, rhs: f64) -> f64 { lhs % rhs }
 extern "C" fn native_round(value: f64) -> f64 { value.round() }
+/// `num_to_u32` as an f64 (exact): the cold path of `F64ToUInt32Wrap`, for
+/// operands outside [-2^63, 2^63), NaN and infinities.
+extern "C" fn native_to_uint32(value: f64) -> f64 { crate::napalm_interpreter::num_to_u32(value) as f64 }
 extern "C" fn native_sin(value: f64) -> f64 { value.sin() }
 extern "C" fn native_cos(value: f64) -> f64 { value.cos() }
 extern "C" fn native_tan(value: f64) -> f64 { value.tan() }
@@ -2289,12 +2292,23 @@ impl<'a> TraceRecorder<'a> {
         )
     }
 
+    /// A bitwise operand (`observed` is the word seen while recording). An
+    /// exact UInt32 keeps the exact guard (its value *is* the operand, which
+    /// phi and range analyses build on). Anything else (negative, fractional,
+    /// 2^32 and above, NaN) takes Napalm's total wrapping coercion, so the
+    /// trace never speculates against the very value it recorded.
     fn num_to_u32_guard(
         &self,
         builder: &mut crate::napalm_trace_ir::TraceBuilder,
         value: TraceValueId,
+        observed: RegisterWord,
         resume: BytecodePc,
     ) -> TraceValueId {
+        let exact = word_num(observed).is_some_and(|number| number >= 0.0 && number <= u32::MAX as f64 && number.fract() == 0.0);
+        if !exact {
+            let raw = self.num_to_f64_guard(builder, value, resume);
+            return builder.emit1(TraceInst::F64ToUInt32Wrap { value: raw }, TraceType::UInt32, TraceRep::UInt32);
+        }
         let exit = builder.add_side_exit(ExitReason::GuardUnsignedInteger, resume);
         builder.emit1(
             TraceInst::GuardUInt32 { value, exit },
@@ -3405,7 +3419,7 @@ impl<'a> TraceRecorder<'a> {
                 return Ok(true);
             }
             (MethodKind::Method, 0, "~") => {
-                let raw = self.num_to_u32_guard(builder, receiver, resume);
+                let raw = self.num_to_u32_guard(builder, receiver, receiver_word, resume);
                 let result = builder.emit1(
                     TraceInst::IntUnary {
                         op: IntUnaryOp::BitNot,
@@ -3500,8 +3514,8 @@ impl<'a> TraceRecorder<'a> {
             }
 
             "&" | "|" | "^" | "<<" | ">>" => {
-                let lhs = self.num_to_u32_guard(builder, receiver, resume);
-                let rhs = self.num_to_u32_guard(builder, rhs, resume);
+                let lhs = self.num_to_u32_guard(builder, receiver, receiver_word, resume);
+                let rhs = self.num_to_u32_guard(builder, rhs, rhs_word, resume);
                 let bin = match name {
                     "&" => IntBinOp::BitAnd,
                     "|" => IntBinOp::BitOr,
@@ -7896,9 +7910,10 @@ impl CompiledTrace {
 
 /// Scalar math helpers native traces call directly: (symbol, address, arity),
 /// all `f64 -> f64` or `(f64, f64) -> f64`.
-fn scalar_helper_symbols() -> [(&'static str, usize, usize); 7] {
+fn scalar_helper_symbols() -> [(&'static str, usize, usize); 8] {
     [
         ("napalm_jit_frem", native_frem as usize, 2),
+        ("napalm_jit_to_uint32", native_to_uint32 as usize, 1),
         ("napalm_jit_round", native_round as usize, 1),
         ("napalm_jit_sin", native_sin as usize, 1),
         ("napalm_jit_cos", native_cos as usize, 1),

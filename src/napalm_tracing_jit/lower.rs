@@ -640,11 +640,18 @@ pub(crate) fn region_pass(trace: &Trace, plan: &CompiledExitPlan, slot: FrameSlo
         // guarded that word, its unboxed entry value is exactly what the
         // child's guard would produce, for compatible representations (a
         // UInt32 guard accepts -0.0, so it does not determine the F64 value).
+        // Never the guard this exit belongs to: it failed, so the word is not
+        // of its rep (and lowering it in the stub re-enters the stub). Whether
+        // another guard ran before the exit is only known while lowering
+        // (`pass_typed_entries`).
         if trace_crosses_epoch(trace) {
             return None;
         }
         return trace.values.iter().find_map(|info| {
-            let TraceValueOrigin::GuardedEntry { value: source, .. } = info.origin else { return None; };
+            let TraceValueOrigin::GuardedEntry { value: source, exit } = info.origin else { return None; };
+            if exit == plan.id {
+                return None;
+            }
             let source = trace.canonical_value(source);
             let reads_slot = matches!(
                 trace.value(source).map(|source| &source.origin),
@@ -2426,22 +2433,13 @@ impl CraneliftLoweringState<'_, '_> {
     ) -> Result<(), TracingJitError> {
         // An exit stub ends in a return or a jump to another member: it
         // dominates nothing that follows. A value first lowered while
-        // materializing it (an entry value only its snapshot names, e.g. the
-        // next typed region entry, reached from the previous entry's guard)
-        // must not stay cached for the hot path.
+        // materializing it (an entry value only its snapshot names) must not
+        // stay cached for the hot path.
         let saved_values = self.values.to_vec();
         let saved_addresses = self.heap_addresses.to_vec();
         let result = self.materialize_exit_stub(plan);
-        let lowered_here = saved_values.iter().zip(self.values.iter()).any(|(before, after)| before.is_none() && after.is_some());
         self.values.copy_from_slice(&saved_values);
         self.heap_addresses.copy_from_slice(&saved_addresses);
-        // In a region that value is typically a typed entry read inside the
-        // previous entry's guard path; lowering it again on the hot path is
-        // correct SSA, but typed region links are not yet proven correct for
-        // that shape: keep such regions out (the traces still run alone).
-        if lowered_here && self.region.is_some() {
-            return Err(self.error("region exit stub needs an entry value the member has not lowered yet"));
-        }
         result
     }
 
@@ -2530,6 +2528,14 @@ impl CraneliftLoweringState<'_, '_> {
         let Some(entries) = region.typed.get(&child) else { return Ok(()); };
         for typed in entries {
             let passed = match region_pass(self.trace, plan, typed.slot, typed.rep) {
+                // An unwritten slot passes one of this member's own guarded
+                // entries: only if its guard already ran on the way to this
+                // exit (it is cached exactly when it dominates the stub).
+                // Lowering it here would run that guard inside the stub, whose
+                // failure can lead back into the same shared stub: a native
+                // cycle that never makes progress.
+                Some(RegionPass::Value { value, boxed: false, .. })
+                    if self.cached_value(self.trace.canonical_value(value)).is_none() => None,
                 Some(RegionPass::Value { value, rep: source, boxed }) => {
                     let value = self.lower_value(value)?;
                     Some(match (source, typed.rep) {
@@ -4844,6 +4850,46 @@ impl CraneliftLoweringState<'_, '_> {
                 self.cache_value(one_result(node)?, result);
             }
 
+            F64ToUInt32Wrap { value } => {
+                // `num_to_u32`: in [-2^63, 2^63) truncation to i64 and its low
+                // 32 bits are exactly ToUInt32. Anything else (NaN fails both
+                // compares) takes the exact helper on a cold path.
+                let number = self.lower_value(*value)?;
+                let low = self.builder.ins().f64const(-9_223_372_036_854_775_808.0);
+                let high = self.builder.ins().f64const(9_223_372_036_854_775_808.0);
+                let ge_low = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, number, low);
+                let lt_high = self.builder.ins().fcmp(FloatCC::LessThan, number, high);
+                let ge_low = self.bool32(ge_low);
+                let lt_high = self.bool32(lt_high);
+                let in_range = self.bool_and(ge_low, lt_high);
+                let fast = self.builder.create_block();
+                let slow = self.builder.create_block();
+                let join = self.builder.create_block();
+                self.builder.set_cold_block(slow);
+                if self.builder.current_block().is_some_and(|block| self.builder.func.blocks[block.index()].cold) {
+                    self.builder.set_cold_block(fast);
+                    self.builder.set_cold_block(join);
+                }
+                self.builder.append_block_param(join, types::I32);
+                self.builder.ins().brif(in_range, fast, &[], slow, &[]);
+
+                self.builder.switch_to_block(fast);
+                let wide = self.builder.ins().fcvt_to_sint(types::I64, number);
+                let low_bits = self.builder.ins().ireduce(types::I32, wide);
+                self.builder.ins().jump(join, &[low_bits.into()]);
+
+                self.builder.switch_to_block(slow);
+                let exact = self.call_scalar_helper(native_to_uint32 as usize, &[number]);
+                // An integer in [0, 2^32): the signed 64-bit conversion is exact.
+                let wide = self.builder.ins().fcvt_to_sint(types::I64, exact);
+                let wrapped = self.builder.ins().ireduce(types::I32, wide);
+                self.builder.ins().jump(join, &[wrapped.into()]);
+
+                self.builder.switch_to_block(join);
+                let result = self.builder.block_params(join)[0];
+                self.cache_value(one_result(node)?, result);
+            }
+
             Int32ToUInt32 { value, exit } => {
                 let integer = self.lower_value(*value)?;
                 let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, integer, 0);
@@ -5601,5 +5647,99 @@ mod tests {
         assert!(!map0.may_alias(&instance0));
         assert!(!map0.may_alias(&cell));
         assert!(!map0.may_alias(&list));
+    }
+
+    /// Straight-line `pc`-anchored side trace: reads R1 as a UInt32 (`R1 | 1`
+    /// into R0), so its optimized form has a UInt32 `GuardedEntry` of R1.
+    fn uint32_entry_trace(id: u32) -> Trace {
+        use crate::napalm_trace_ir::{ExitReason, TraceAnchor, TraceBuilder, TraceKind, TraceTerminator};
+        let anchor = TraceAnchor { kind: TraceKind::Side, location: TraceLocation::new(FuncId(0), BytecodePc(4)) };
+        let mut builder = TraceBuilder::new(TraceId(id), anchor);
+        let word = builder.read_slot(FrameSlot::General(Reg(1)), TraceType::Any, TraceRep::Tagged);
+        let guard = builder.add_side_exit(ExitReason::GuardUnsignedInteger, BytecodePc(4));
+        let unsigned = builder.emit1(TraceInst::GuardUInt32 { value: word, exit: guard }, TraceType::UInt32, TraceRep::UInt32);
+        let one = builder.constant(TraceConstant::Int32(1));
+        let one = builder.emit1(TraceInst::Reinterpret { value: one }, TraceType::UInt32, TraceRep::UInt32);
+        let or = builder.emit1(TraceInst::IntBinary { op: IntBinOp::BitOr, lhs: unsigned, rhs: one }, TraceType::UInt32, TraceRep::UInt32);
+        let boxed = builder.emit1(TraceInst::BoxUInt32 { value: or }, TraceType::Num, TraceRep::Tagged);
+        builder.write_slot(FrameSlot::General(Reg(0)), boxed);
+        let end = builder.add_side_exit(ExitReason::GuardValue, BytecodePc(9));
+        builder.set_terminator(TraceTerminator::Exit(end));
+        let mut trace = builder.finish().expect("valid side trace");
+        crate::napalm_trace_ir_optimizing::optimization_passes().optimize_trace(&mut trace).unwrap();
+        trace
+    }
+
+    /// The exit of the UInt32 entry guard of `trace`.
+    fn uint32_entry_exit(trace: &Trace) -> SideExitId {
+        region_typed_entry_slots(trace)
+            .into_iter()
+            .find(|&(slot, rep, _)| slot == FrameSlot::General(Reg(1)) && rep == TraceRep::UInt32)
+            .map(|(_, _, exit)| exit)
+            .expect("a UInt32 GuardedEntry of R1")
+    }
+
+    /// Region H -> A -> B where A's failing UInt32 entry guard links to B,
+    /// which has the same typed entry. That link must not pass A's guarded
+    /// value (its guard just failed): lowering it inside the guard's shared
+    /// stub re-ran the guard, whose failure jumped back into that same stub.
+    /// Every member here is straight-line, so the region's CFG must be
+    /// acyclic; that cycle hung forever at run time.
+    #[test]
+    fn region_link_from_a_failed_entry_guard_never_reenters_its_stub() {
+        use crate::napalm_trace_ir::{ExitReason, TraceAnchor, TraceBuilder, TraceKind, TraceTerminator};
+        let anchor = TraceAnchor { kind: TraceKind::Loop, location: TraceLocation::new(FuncId(0), BytecodePc(0)) };
+        let mut builder = TraceBuilder::new(TraceId(0), anchor);
+        let to_a = builder.add_side_exit(ExitReason::GuardValue, BytecodePc(4));
+        builder.set_terminator(TraceTerminator::Exit(to_a));
+        let head = builder.finish().expect("valid head");
+        let (a, b) = (uint32_entry_trace(1), uint32_entry_trace(2));
+        let link = |trace: &Trace, exit: SideExitId, child: TraceId| {
+            let mut plans = trace.exits.iter().map(|exit| CompiledExitPlan::from_exit(trace, exit).unwrap()).collect::<Vec<_>>();
+            plans[exit.0 as usize].target = ExitTarget::Trace(child);
+            plans[exit.0 as usize].native_linkable = true;
+            plans
+        };
+        let head_plans = link(&head, to_a, a.id);
+        let a_plans = link(&a, uint32_entry_exit(&a), b.id);
+        let b_plans = b.exits.iter().map(|exit| CompiledExitPlan::from_exit(&b, exit).unwrap()).collect::<Vec<_>>();
+        let member = |trace: &'static Trace, exit_plans: &'static [CompiledExitPlan]| CraneliftFunctionMember {
+            trace,
+            exit_plans,
+            vm_binding_slots: collect_vm_bindings(trace).2,
+            profile: None,
+        };
+        let leak = |trace: Trace| -> &'static Trace { Box::leak(Box::new(trace)) };
+        let plans = |plans: Vec<CompiledExitPlan>| -> &'static [CompiledExitPlan] { Box::leak(plans.into_boxed_slice()) };
+        let members = [
+            member(leak(head), plans(head_plans)),
+            member(leak(a), plans(a_plans)),
+            member(leak(b), plans(b_plans)),
+        ];
+        let function = trace_lir(&members, &TracingJitOptions::default(), false).expect("region lowering");
+
+        // Depth-first search for a back edge (gray successor).
+        let successors = |block: usize| -> Vec<usize> {
+            function.blocks[block].insts.last().map_or_else(Vec::new, |&inst| {
+                function.insts[inst.index()].data.edges().iter().map(|edge| edge.block.index()).collect()
+            })
+        };
+        let mut state = vec![0u8; function.blocks.len()];
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        while let Some(&mut (block, ref mut next)) = stack.last_mut() {
+            let succ = successors(block);
+            if let Some(&target) = succ.get(*next) {
+                *next += 1;
+                assert_ne!(state[target], 1, "region CFG cycle through block {target}: a stub re-enters itself");
+                if state[target] == 0 {
+                    state[target] = 1;
+                    stack.push((target, 0));
+                }
+            } else {
+                state[block] = 2;
+                stack.pop();
+            }
+        }
     }
 }

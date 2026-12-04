@@ -161,7 +161,7 @@ pub(super) struct WholeFunctionJit {
 /// signature (pointers are `I64`). The single source for the Cranelift module
 /// imports and for the LIR every backend consumes.
 fn wf_helper_table() -> Vec<(&'static str, usize, lir::Signature)> {
-    use lir::types::{I32, I64};
+    use lir::types::{F64, I32, I64};
     let sig = |params: &[lir::Type], returns: &[lir::Type]| lir::Signature::new(params, returns, lir::CallConv::Host);
     let runtime = sig(&[I64, I32], &[I64]);
     let leaf = sig(&[I64, I64, I64], &[I64]);
@@ -210,8 +210,21 @@ fn wf_helper_table() -> Vec<(&'static str, usize, lir::Signature)> {
         ("napalm_wfjit_llvm_due", napalm_wfjit_llvm_due as usize, sig(&[I64, I32], &[])),
         // (vm, kind tag, shape/class key, slot count, values) -> object | 0
         ("napalm_wfjit_new_object", trace_new_object as usize, sig(&[I64, I32, I64, I32, I64], &[I64])),
+        // Pure Number helpers (no vm): exact ToUInt32 as f64, f64 remainder.
+        ("napalm_wfjit_to_uint32", napalm_wfjit_to_uint32 as usize, sig(&[F64], &[F64])),
+        ("napalm_wfjit_frem", napalm_wfjit_frem as usize, sig(&[F64, F64], &[F64])),
     ]
 }
+
+/// Helpers without observable effects: the LIR optimizer may merge or
+/// hoist their calls.
+const PURE_WF_HELPERS: [&str; 2] = ["napalm_wfjit_to_uint32", "napalm_wfjit_frem"];
+
+/// `num_to_u32` as an f64: the cold path of `NumBitwise` operands outside
+/// [-2^63, 2^63), NaN and infinities.
+extern "C" fn napalm_wfjit_to_uint32(value: f64) -> f64 { crate::napalm_interpreter::num_to_u32(value) as f64 }
+/// Napalm `%` (f64 remainder, sign of the dividend).
+extern "C" fn napalm_wfjit_frem(lhs: f64, rhs: f64) -> f64 { lhs % rhs }
 
 /// Import helper `name` from `wf_helper_table` into a LIR function.
 fn import_wf_helper(b: &mut lir::FunctionBuilder<'_>, table: &[(&'static str, usize, lir::Signature)], name: &str) -> lir::FuncRef {
@@ -221,7 +234,7 @@ fn import_wf_helper(b: &mut lir::FunctionBuilder<'_>, table: &[(&'static str, us
         name: (*symbol).into(),
         signature: signature.clone(),
         target: lir::FuncTarget::Address(*address),
-        pure: false,
+        pure: PURE_WF_HELPERS.contains(symbol),
     })
 }
 
@@ -280,6 +293,8 @@ fn wf_lir_unit(ir: &wf_ir::WfFunction, fast_alloc: Option<GcFastAllocationInfo>,
             string_concat: helper("napalm_wfjit_string_concat"),
             new_object: helper("napalm_wfjit_new_object"),
             llvm_due: helper("napalm_wfjit_llvm_due"),
+            to_uint32: helper("napalm_wfjit_to_uint32"),
+            frem: helper("napalm_wfjit_frem"),
         };
         wf_lower::lower_body(&mut b, ir, fast_alloc, helpers, entry_counter);
         b.finalize();
@@ -1127,22 +1142,9 @@ fn native_numeric_quick(function: &PreparedFunction, index: usize) -> Option<Num
     if (flags & QUICK_GENERIC_DISABLED) != 0 {
         return None;
     }
-    let quick = NumericQuickOp::from_flag(flags)?;
-    // Bitwise Number operators require full ToUint32 coercion. Keep those in the
-    // already-fast specialized interpreter handler until we add range feedback.
-    if matches!(
-        quick,
-        NumericQuickOp::BitNot
-            | NumericQuickOp::Rem
-            | NumericQuickOp::BitAnd
-            | NumericQuickOp::BitOr
-            | NumericQuickOp::BitXor
-            | NumericQuickOp::Shl
-            | NumericQuickOp::ShrU
-    ) {
-        return None;
-    }
-    Some(quick)
+    // Every quickened Number operator is native: bitwise ones through the
+    // total wrapping u32 coercion, `%` through the f64 remainder helper.
+    NumericQuickOp::from_flag(flags)
 }
 
 #[derive(Clone, Debug)]

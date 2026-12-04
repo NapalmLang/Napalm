@@ -457,6 +457,35 @@ fn napalm_whole_function_v2_native_number_methods() {
     assert!(stats.native_recursive_calls > 100, "{stats:?}");
 }
 
+/// Bitwise operators and `%` are native in whole-function code: the wrapping
+/// u32 coercion (negative, fractional, beyond-u32 operands inline; NaN,
+/// infinities and |x| >= 2^63 through an exact pure helper) and the f64
+/// remainder (sign of the dividend, -0, NaN).
+#[test]
+fn napalm_whole_function_v2_native_bitwise_and_remainder() {
+    let stats = whole_function_only_run(r#"
+        let one = 0;
+        one = 1;
+        function bits(n, x, y) {
+            const value = ((x | 0) + (x & 255) + (x ^ y) + (x << (n % 40)) + (x >> 3) + (~x)) % 1000003 + (y % 7);
+            if (n < one) return value;
+            return value + bits(n - one, x - 1.75, y * -2);
+        }
+        let total = 0;
+        for (let i = 0; i < 100; i++) total += bits(12, i - 50.5, i * 3000000000);
+        const edges = [];
+        for (const x of [-1, -0.5, -0.0, 0 / 0, 1 / 0, -1 / 0, 4294967296 + 3, -4294967299.75, 1e19, -1e300, 9007199254740993]) {
+            edges.push([bits(0, x, 3), bits(0, 5, x), 1 / (x % 1), x % -3]);
+        }
+        let bad: any = null;
+        try { bad = bits(0, 'wrong receiver', 1); } catch (e) { bad = 'err'; }
+        const result = [total, edges, bad];
+    "#);
+    assert!(stats.v2_compiled_functions >= 1, "{stats:?}");
+    // Native self-calls reject runtime helpers: the operators were lowered.
+    assert!(stats.native_recursive_calls > 100, "{stats:?}");
+}
+
 #[test]
 fn napalm_whole_function_v2_failed_inline_restores_nested_ir() {
     let stats = whole_function_only_run(r#"

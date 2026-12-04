@@ -1,7 +1,7 @@
 //! Optimizations on completed whole-function SSA, after ABI specialization.
 use super::wf_optimizer::*;
 use super::{
-    CANONICAL_NAN, TAG_BASE, TAG_FALSE, TAG_MASK, TAG_NULL, TAG_TRUE, WfBlock, WfDeopt, WfFloatBin,
+    CANONICAL_NAN, TAG_BASE, TAG_FALSE, TAG_MASK, TAG_NULL, TAG_TRUE, WfBitOp, WfBlock, WfDeopt, WfFloatBin,
     WfFloatCmp, WfFunction, WfInst, WfTerminator, WfValue,
 };
 use crate::napalm_collections::HashMap as Table;
@@ -62,6 +62,7 @@ fn pure(i: &WfInst) -> bool {
             | BoxBool(_)
             | Truthy(_)
             | FloatBin { .. }
+            | NumBitwise { .. }
             | FloatNeg(_)
             | FloatCmp { .. }
     )
@@ -153,11 +154,26 @@ fn fold(i: &WfInst, facts: &[Fact]) -> Fold {
                     WfFloatBin::Sub => a - b,
                     WfFloatBin::Mul => a * b,
                     WfFloatBin::Div => a / b,
+                    WfFloatBin::Rem => a % b,
                 };
                 // Raw NaN payload selection is target dependent until boxing.
                 if !r.is_nan() {
                     return Replace(ConstF64(r.to_bits()));
                 }
+            }
+        }
+        NumBitwise { op, lhs, rhs } => {
+            if let (Fact::Number(a), Fact::Number(b)) = (fact(lhs), fact(rhs)) {
+                let to_u32 = |bits: u64| crate::napalm_interpreter::num_to_u32(f64::from_bits(bits));
+                let (a, b) = (to_u32(a), to_u32(b));
+                let r = match op {
+                    WfBitOp::And => a & b,
+                    WfBitOp::Or => a | b,
+                    WfBitOp::Xor => a ^ b,
+                    WfBitOp::Shl => a.wrapping_shl(b),
+                    WfBitOp::ShrU => a.wrapping_shr(b),
+                };
+                return Replace(ConstF64((r as f64).to_bits()));
             }
         }
         FloatCmp { cc, lhs, rhs } => {
@@ -239,6 +255,7 @@ enum ExprKey {
     Truthy(WfValue),
     Neg(WfValue),
     FloatBin(u8, WfValue, WfValue),
+    NumBitwise(u8, WfValue, WfValue),
     FloatCmp(u8, WfValue, WfValue),
     UnboxNumber(WfValue),
 }
@@ -258,6 +275,7 @@ impl ExprKey {
             Truthy(v) => Self::Truthy(v),
             FloatNeg(v) => Self::Neg(v),
             FloatBin { op, lhs, rhs } => Self::FloatBin(op as u8, lhs, rhs),
+            NumBitwise { op, lhs, rhs } => Self::NumBitwise(op as u8, lhs, rhs),
             FloatCmp { cc, lhs, rhs } => Self::FloatCmp(cc as u8, lhs, rhs),
             UnboxNumber { value, .. } => Self::UnboxNumber(value),
             _ => return None,
@@ -575,6 +593,8 @@ impl WfOptimization for BlockRepresentation {
                 let safe = match inst {
                     WfInst::ConstF64(bits) => !f64::from_bits(*bits).is_nan(),
                     WfInst::FloatNeg(x) => non_nan[x.0 as usize],
+                    // A u32 as a Number: never NaN.
+                    WfInst::NumBitwise { .. } => true,
                     _ => false,
                 };
                 if safe && !non_nan[v.0 as usize] {
@@ -1896,6 +1916,7 @@ mod wf_opt_tests {
                     WfFloatBin::Sub,
                     WfFloatBin::Mul,
                     WfFloatBin::Div,
+                    WfFloatBin::Rem,
                 ] {
                     let mut f = function(
                         &[F64, F64, F64],
@@ -1923,6 +1944,7 @@ mod wf_opt_tests {
                         WfFloatBin::Sub => a - b,
                         WfFloatBin::Mul => a * b,
                         WfFloatBin::Div => a / b,
+                        WfFloatBin::Rem => a % b,
                     };
                     optimize(&mut f).unwrap();
                     if expected.is_nan() {

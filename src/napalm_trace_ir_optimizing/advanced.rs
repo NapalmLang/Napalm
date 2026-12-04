@@ -117,6 +117,7 @@ fn evaluate(kind: &TraceInst, get: impl Fn(TraceValueId) -> Option<TraceConstant
         Select { condition, if_true, if_false } => get(if i(condition)? != 0 { if_true } else { if_false })?,
         Int32ToF64 { value } => TraceConstant::F64Bits((i(value)? as f64).to_bits()),
         UInt32ToF64 { value } => TraceConstant::F64Bits((i(value)? as u32 as f64).to_bits()),
+        F64ToUInt32Wrap { value } => TraceConstant::Int32(crate::napalm_interpreter::num_to_u32(f(value)?) as i32),
         BoxInt32 { value } => TraceConstant::NumBits((i(value)? as f64).to_bits()),
         BoxUInt32 { value } => TraceConstant::NumBits((i(value)? as u32 as f64).to_bits()),
         BoxF64 { value } => {

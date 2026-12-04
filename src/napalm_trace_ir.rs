@@ -277,6 +277,11 @@ pub enum TraceInst {
     F64ToUInt32 { value: TraceValueId, exit: SideExitId },
     /// `value` (Int32) as a UInt32 with the same bits: exits when negative.
     Int32ToUInt32 { value: TraceValueId, exit: SideExitId },
+    /// Napalm's bitwise coercion (`num_to_u32`) of `value` (F64): truncates
+    /// toward zero and wraps modulo 2^32 (NaN and infinities give 0). Total:
+    /// every operand stays native. Unlike `F64ToUInt32` the result is not
+    /// `value` itself.
+    F64ToUInt32Wrap { value: TraceValueId },
     TaggedToHeapHandle { value: TraceValueId, exit: SideExitId },
     /// Prove heap tag, liveness and semantic heap kind once and return the stable
     /// TraceHeapEntry pointer. The moving object address is deliberately *not* the
@@ -423,7 +428,7 @@ impl TraceInst {
             | GuardFalsey { value, .. } | GuardNotNull { value, .. } | GuardF64 { value, .. }
             | GuardInt32 { value, .. } | GuardUInt32 { value, .. } | GuardType { value, .. } | GuardClass { value, .. } | IntUnary { value, .. }
             | F64Unary { value, .. } | F64Math { value, .. } | IsNull { value } | BoxInt32 { value } | BoxUInt32 { value } | BoxF64 { value }
-            | Int32ToF64 { value } | UInt32ToF64 { value } | F64ToInt32 { value, .. } | F64ToUInt32 { value, .. } | Int32ToUInt32 { value, .. } | TaggedToHeapHandle { value, .. } | GuardHeapObject { value, .. } | GuardNoContract { value, .. }
+            | Int32ToF64 { value } | UInt32ToF64 { value } | F64ToInt32 { value, .. } | F64ToUInt32 { value, .. } | Int32ToUInt32 { value, .. } | F64ToUInt32Wrap { value, .. } | TaggedToHeapHandle { value, .. } | GuardHeapObject { value, .. } | GuardNoContract { value, .. }
             | ReadBarrier { value }
             | StoreAbsoluteValue { value, .. }
             | HeapLoadField { object: value, .. }
@@ -474,7 +479,7 @@ impl TraceInst {
             | F64Unary { .. } | F64Math { .. } | F64Binary { .. } | IntCompare { .. }
             | F64Compare { .. } | RefEq { .. } | IsNull { .. } | Select { .. }
             | BoxInt32 { .. } | BoxUInt32 { .. } | BoxF64 { .. }
-            | Int32ToF64 { .. } | UInt32ToF64 { .. })
+            | Int32ToF64 { .. } | UInt32ToF64 { .. } | F64ToUInt32Wrap { .. })
     }
 
     pub fn exit(&self) -> Option<SideExitId> {

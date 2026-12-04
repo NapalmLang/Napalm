@@ -1571,8 +1571,15 @@ impl TraceRecorder<'_> {
                     "&" => IntBinOp::BitAnd, "|" => IntBinOp::BitOr, "^" => IntBinOp::BitXor,
                     "<<" => IntBinOp::Shl, _ => IntBinOp::ShrU,
                 };
-                let lhs = emit(builder, TraceInst::GuardUInt32 { value: left, exit }, TraceType::UInt32, TraceRep::UInt32);
-                let rhs = emit(builder, TraceInst::GuardUInt32 { value: right, exit }, TraceType::UInt32, TraceRep::UInt32);
+                // Napalm's total wrapping coercion: any Num operand stays
+                // native. Nothing was observed here, and a failed guard replays
+                // the whole outer call.
+                let operand = |builder: &mut crate::napalm_trace_ir::TraceBuilder, value: TraceValueId| {
+                    let raw = emit(builder, TraceInst::GuardF64 { value, exit }, TraceType::F64, TraceRep::F64);
+                    emit(builder, TraceInst::F64ToUInt32Wrap { value: raw }, TraceType::UInt32, TraceRep::UInt32)
+                };
+                let lhs = operand(builder, left);
+                let rhs = operand(builder, right);
                 let result = emit(builder, TraceInst::IntBinary { op, lhs, rhs }, TraceType::UInt32, TraceRep::UInt32);
                 Ok(emit(builder, TraceInst::BoxUInt32 { value: result }, TraceType::Num, TraceRep::Tagged))
             }

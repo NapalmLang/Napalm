@@ -60,6 +60,10 @@ pub(super) struct WfHelperRefs {
     pub(super) new_object: FuncRef,
     /// `(vm, function)`: the entry counter reached the LLVM tier threshold.
     pub(super) llvm_due: FuncRef,
+    /// Pure `(f64) -> f64`: exact `num_to_u32` (cold path of `NumBitwise`).
+    pub(super) to_uint32: FuncRef,
+    /// Pure `(f64, f64) -> f64`: Napalm `%`.
+    pub(super) frem: FuncRef,
 }
 
 /// Only heap-independent words can retain their *bank equality* fact after
@@ -473,6 +477,40 @@ impl Lowering<'_, '_> {
         self.b.switch_to_block(next);
     }
 
+    /// Napalm's bitwise coercion of an F64 (`num_to_u32`) as an I32. In
+    /// [-2^63, 2^63) truncation to i64 and its low 32 bits are exactly it;
+    /// anything else (NaN fails both compares) takes the exact pure helper on
+    /// a cold path. Total: never deoptimizes.
+    fn to_uint32(&mut self, number: ClValue) -> ClValue {
+        let low = self.b.ins().f64const(-9_223_372_036_854_775_808.0);
+        let high = self.b.ins().f64const(9_223_372_036_854_775_808.0);
+        let ge_low = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, number, low);
+        let lt_high = self.b.ins().fcmp(FloatCC::LessThan, number, high);
+        let in_range = self.b.ins().band(ge_low, lt_high);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.set_cold_block(slow);
+        self.b.append_block_param(join, types::I32);
+        self.b.ins().brif(in_range, fast, &[], slow, &[]);
+
+        self.b.switch_to_block(fast);
+        let wide = self.b.ins().fcvt_to_sint(types::I64, number);
+        let bits = self.b.ins().ireduce(types::I32, wide);
+        self.b.ins().jump(join, &[BlockArg::Value(bits)]);
+
+        self.b.switch_to_block(slow);
+        let call = self.b.ins().call(self.helpers.to_uint32, &[number]);
+        let exact = self.b.inst_results(call)[0];
+        // An integer in [0, 2^32): the signed 64-bit conversion is exact.
+        let wide = self.b.ins().fcvt_to_sint(types::I64, exact);
+        let bits = self.b.ins().ireduce(types::I32, wide);
+        self.b.ins().jump(join, &[BlockArg::Value(bits)]);
+
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
+    }
+
     /// Arguments of a jump to a deopt block: the bank pointer.
     fn deopt_args(&mut self, _deopt: WfDeopt, frame: ClValue) -> [BlockArg; 1] {
         [BlockArg::Value(frame)]
@@ -561,7 +599,27 @@ impl Lowering<'_, '_> {
                     WfFloatBin::Sub => self.b.ins().fsub(lhs, rhs),
                     WfFloatBin::Mul => self.b.ins().fmul(lhs, rhs),
                     WfFloatBin::Div => self.b.ins().fdiv(lhs, rhs),
+                    WfFloatBin::Rem => {
+                        let call = self.b.ins().call(self.helpers.frem, &[lhs, rhs]);
+                        self.b.inst_results(call)[0]
+                    }
                 }
+            }
+            WfInst::NumBitwise { op, lhs, rhs } => {
+                let lhs = self.value(*lhs);
+                let rhs = self.value(*rhs);
+                let (lhs, rhs) = (self.to_uint32(lhs), self.to_uint32(rhs));
+                let bits = match op {
+                    WfBitOp::And => self.b.ins().band(lhs, rhs),
+                    WfBitOp::Or => self.b.ins().bor(lhs, rhs),
+                    WfBitOp::Xor => self.b.ins().bxor(lhs, rhs),
+                    // `u32::wrapping_shl`/`wrapping_shr`: the count is taken mod 32.
+                    WfBitOp::Shl | WfBitOp::ShrU => {
+                        let count = self.b.ins().band_imm(rhs, 31);
+                        if *op == WfBitOp::Shl { self.b.ins().ishl(lhs, count) } else { self.b.ins().ushr(lhs, count) }
+                    }
+                };
+                self.b.ins().fcvt_from_uint(types::F64, bits)
             }
             WfInst::FloatNeg(value) => { let value = self.value(*value); self.b.ins().fneg(value) }
             WfInst::FloatCmp { cc, lhs, rhs } => {

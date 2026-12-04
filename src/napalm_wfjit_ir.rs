@@ -53,7 +53,12 @@ pub(super) struct WfBlock(pub(super) u32);
 pub(super) struct WfDeopt(pub(super) u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WfFloatBin { Add, Sub, Mul, Div }
+pub(super) enum WfFloatBin { Add, Sub, Mul, Div, Rem }
+
+/// Napalm bitwise operators: both operands take the wrapping u32 coercion
+/// (`num_to_u32`), the result is that u32 as a Number. `~x` is `x ^ 0xffffffff`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum WfBitOp { And, Or, Xor, Shl, ShrU }
 
 /// Builtin methods lowered natively behind a receiver class guard (see
 /// `WfInst::Primitive`). None of them collects, runs code or throws: the
@@ -178,6 +183,9 @@ pub(super) enum WfInst {
     /// Bool: the Tagged value is neither null nor false.
     Truthy(WfValue),
     FloatBin { op: WfFloatBin, lhs: WfValue, rhs: WfValue },
+    /// F64 from two F64 operands (see `WfBitOp`). Total: NaN, infinities
+    /// and huge values take an exact cold helper, nothing deoptimizes.
+    NumBitwise { op: WfBitOp, lhs: WfValue, rhs: WfValue },
     FloatNeg(WfValue),
     /// Bool from an IEEE comparison.
     FloatCmp { cc: WfFloatCmp, lhs: WfValue, rhs: WfValue },
@@ -749,7 +757,7 @@ fn classify_ops(
                         negate: site.negate,
                     }
                 } else if let Some(quick) = native_numeric_quick(function, index) {
-                    let rhs = (!matches!(quick, NumericQuickOp::Neg)).then_some(prepared.y as u8);
+                    let rhs = (!matches!(quick, NumericQuickOp::Neg | NumericQuickOp::BitNot)).then_some(prepared.y as u8);
                     OpKind::Numeric { dst: op.a, lhs: op.b, rhs, quick }
                 } else if let Some(pic) = native_map_property_pic(function, index) {
                     OpKind::MapGet {
@@ -1933,14 +1941,31 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
                 let right = match rhs { Some(rhs) => Some(builder.number(rhs, index, &mut deopt, &live)?), None => None };
                 let value = match quick {
                     NumericQuickOp::Neg => builder.emit(WfTy::F64, WfInst::FloatNeg(left)),
-                    NumericQuickOp::Add | NumericQuickOp::Sub | NumericQuickOp::Mul | NumericQuickOp::Div => {
+                    NumericQuickOp::Add | NumericQuickOp::Sub | NumericQuickOp::Mul | NumericQuickOp::Div
+                    | NumericQuickOp::Rem => {
                         let op = match quick {
                             NumericQuickOp::Add => WfFloatBin::Add,
                             NumericQuickOp::Sub => WfFloatBin::Sub,
                             NumericQuickOp::Mul => WfFloatBin::Mul,
+                            NumericQuickOp::Rem => WfFloatBin::Rem,
                             _ => WfFloatBin::Div,
                         };
                         builder.emit(WfTy::F64, WfInst::FloatBin { op, lhs: left, rhs: right.unwrap() })
+                    }
+                    NumericQuickOp::BitNot => {
+                        let all_ones = builder.emit(WfTy::F64, WfInst::ConstF64((u32::MAX as f64).to_bits()));
+                        builder.emit(WfTy::F64, WfInst::NumBitwise { op: WfBitOp::Xor, lhs: left, rhs: all_ones })
+                    }
+                    NumericQuickOp::BitAnd | NumericQuickOp::BitOr | NumericQuickOp::BitXor
+                    | NumericQuickOp::Shl | NumericQuickOp::ShrU => {
+                        let op = match quick {
+                            NumericQuickOp::BitAnd => WfBitOp::And,
+                            NumericQuickOp::BitOr => WfBitOp::Or,
+                            NumericQuickOp::BitXor => WfBitOp::Xor,
+                            NumericQuickOp::Shl => WfBitOp::Shl,
+                            _ => WfBitOp::ShrU,
+                        };
+                        builder.emit(WfTy::F64, WfInst::NumBitwise { op, lhs: left, rhs: right.unwrap() })
                     }
                     NumericQuickOp::Lt | NumericQuickOp::Le | NumericQuickOp::Gt
                     | NumericQuickOp::Ge | NumericQuickOp::Eq | NumericQuickOp::Ne => {

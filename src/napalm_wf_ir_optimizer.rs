@@ -68,7 +68,7 @@ macro_rules! operands {
                 UnboxNumber {value,..} | GuardClass {value,..} | AssumeNumber(value) |
                 AssumeBool(value) | BoxBool(value) | BoxF64(value) | Truthy(value) | FloatNeg(value) |
                 InstanceFieldGet {object:value,..} | MapPropertyGet {object:value,..} => visit(value),
-                FloatBin {lhs,rhs,..} | FloatCmp {lhs,rhs,..} | IdentityCompare {lhs,rhs,..} |
+                FloatBin {lhs,rhs,..} | NumBitwise {lhs,rhs,..} | FloatCmp {lhs,rhs,..} | IdentityCompare {lhs,rhs,..} |
                 InstanceFieldSet {object:lhs,value:rhs,..} | InstanceFieldStoreChecked {object:lhs,value:rhs,..} |
                 StringConcat {left:lhs,right:rhs,..} => { visit(lhs); visit(rhs); }
                 SelfCall {args,..} | NewObject {fields:args,..} => args.into_iter().for_each(visit),
@@ -98,7 +98,7 @@ macro_rules! snapshots {
                 NewObject {deopt,..} => Some(deopt),
                 Param(_) | ConstTagged(_) | ConstF64(_) | ConstBool(_) | LoadAbsolute(_) |
                 AssumeNumber(_) | AssumeBool(_) | BoxF64(_) | BoxBool(_) | Truthy(_) |
-                FloatBin {..} | FloatCmp {..} | FloatNeg(_) | FrameLoad(_) => None,
+                FloatBin {..} | NumBitwise {..} | FloatCmp {..} | FloatNeg(_) | FrameLoad(_) => None,
             }
         }
     };
@@ -342,7 +342,7 @@ fn verify_with_cfg(f: &WfFunction, cfg: &Cfg) -> Result<(), String> {
                 UnboxNumber { value: v, .. } | AssumeNumber(v) => (F64, ty(v) == Tagged),
                 AssumeBool(v) | Truthy(v) | GuardClass { value: v, .. } => (Bool, ty(v) == Tagged),
                 FloatNeg(v) => (F64, ty(v) == F64),
-                FloatBin { lhs, rhs, .. } => (F64, ty(lhs) == F64 && ty(rhs) == F64),
+                FloatBin { lhs, rhs, .. } | NumBitwise { lhs, rhs, .. } => (F64, ty(lhs) == F64 && ty(rhs) == F64),
                 FloatCmp { lhs, rhs, .. } => (Bool, ty(lhs) == F64 && ty(rhs) == F64),
                 IdentityCompare { lhs, rhs, .. }
                 | InstanceFieldSet {

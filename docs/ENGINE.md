@@ -230,6 +230,13 @@ Repeated generic numeric invokes can be rewritten to direct numeric handlers for
 
 This removes repeated generic Napalm method lookup on stable numeric sites.
 
+The whole-function JIT lowers every quickened numeric site natively:
+
+- **Bitwise operators** are `NumBitwise`, over F64 operands with the same total wrapping u32 coercion as traces.
+- **`%`** is `FloatBin::Rem`, through the f64 remainder helper.
+
+Both used to stay runtime calls. That also blocked native self-recursion through them.
+
 ### Method dispatch caches
 
 Generic method invokes use compact polymorphic inline caches (PICs):
@@ -553,6 +560,7 @@ The current Trace optimizer includes a broad set of loop/speculation passes, inc
 - canonicalization and copy cleanup;
 - box/guard cancellation;
 - loop representation promotion (`f64`, signed `i32`, unsigned `u32` loop phis). A Num counter used by bitwise operators also unboxes: `GuardUInt32` becomes `F64ToUInt32` (the check without the tag test). Integer induction speculation then counts that use as integer evidence, so `i` becomes an `i32` phi and `F64ToUInt32(Int32ToF64(i))` folds to `Int32ToUInt32(i)` (exit if negative). `numeric` (`(i % 7) * 0.5 - (i & 3)`): 85 → 31 ms;
+- bitwise operands follow what was recorded. An exact u32 keeps `GuardUInt32` (its value *is* the operand, which phi promotion and range facts build on). Anything else takes `F64ToUInt32Wrap`: Napalm's total coercion (`num_to_u32`, truncate and wrap mod 2^32), inline in [-2^63, 2^63), with an exact pure helper on a cold path for NaN, infinities and huge values. It has no exit, so nothing speculates against the recorded value. The inliner always uses it, because a failed guard there replays the whole outer call. `F64ToUInt32Wrap(Int32ToF64(i))` folds to a `Reinterpret` of `i`, so a counter starting at -300 used as `i | 1` runs one guard-free trace (before: 4 identical, always-failing side traces);
 - sparse conditional constant propagation (SCCP);
 - induction-variable simplification;
 - class/type propagation;
@@ -656,7 +664,7 @@ Full GC/frame-changing runtime calls remain hard synchronization epochs.
 - **Shape guard hoisting.** In an epoch-free loop, the shape guard of a shaped-Map load that opens the body moves to the preheader.
 - **PIC loads with one slot.** When every shape of a polymorphic Map load uses the same slot, the load uses that slot's alias region and forwarding.
 - **`nsw` marks.** Trace IR's proven no-signed-wrap operations carry them.
-- **Exit stubs never seed the value cache.** A stub ends in a return or a jump to another member, so it dominates nothing after it. Values first lowered while materializing one are dropped from the cache afterwards. In a region, such a value is a typed entry read inside the previous entry's guard path, and the region is rejected for now: the traces run alone. The typed-link path for that shape loops at run time once compiled (pending fix). Before this, the stub's value leaked into the hot path: invalid SSA that the Cranelift verifier rejects, and that crashed the egraph pass without the verifier (sync compilation).
+- **Exit stubs never seed the value cache.** A stub ends in a return or a jump to another member, so it dominates nothing after it. Values first lowered while materializing one are dropped from the cache afterwards. So "cached" means "dominates this point", and a typed region link uses exactly that. It passes one of the member's own guarded entries for an unwritten slot only if that guard already ran, and never the guard the exit belongs to: that guard failed. Lowering such a value inside the stub re-ran its guard, and the guard's failure jumped back into the same shared stub. The result was a native cycle with no progress and no link-budget check (it hung a loop counting up from a negative `i` and using `i | 1`). Before this, the stub's value leaked into the hot path: invalid SSA that the Cranelift verifier rejects, and that crashed the egraph pass without the verifier (sync compilation).
 
 **Not ported:** the old emitter's lifetime markers. LIR keeps loop state in SSA values instead of stack slots, so there is nothing to mark.
 

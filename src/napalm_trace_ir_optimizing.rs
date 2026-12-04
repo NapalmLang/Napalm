@@ -590,6 +590,22 @@ impl TraceCanonicalization {
                         }
                         _ => {}
                     },
+                    // The wrapping coercion of an integer is its 32 bits: an
+                    // Int32 (negative included) reinterprets, a UInt32 is itself.
+                    TraceInst::F64ToUInt32Wrap { value, .. } => match Self::producer(trace, value) {
+                        Some((_, TraceInst::Int32ToF64 { value: raw })) => {
+                            trace.nodes[index].kind = TraceInst::Reinterpret { value: raw };
+                            trace.stats.eliminated_guards += 1;
+                            changed = true;
+                        }
+                        Some((_, TraceInst::UInt32ToF64 { value: raw })) => {
+                            alias_value(trace, result, raw);
+                            trace.nodes[index].kind = TraceInst::Nop;
+                            trace.stats.eliminated_guards += 1;
+                            changed = true;
+                        }
+                        _ => {}
+                    },
                     TraceInst::BoxF64 { value } => {
                         if let Some((_, TraceInst::GuardF64 { value: tagged, .. })) =
                             Self::producer(trace, value)
@@ -1214,7 +1230,9 @@ impl TraceCanonicalization {
                     // `i & 3`: the recording also saw an exact integer. It reads
                     // `Int32ToF64(P)` like any f64 use; canonicalization then
                     // folds `F64ToUInt32(Int32ToF64(P))` to `Int32ToUInt32(P)`.
-                    TraceInst::F64ToUInt32 { .. } => {
+                    // Likewise `F64ToUInt32Wrap(Int32ToF64(P))` folds to a
+                    // reinterpret of P (a negative counter included).
+                    TraceInst::F64ToUInt32 { .. } | TraceInst::F64ToUInt32Wrap { .. } => {
                         integer_uses += 1;
                         false
                     }

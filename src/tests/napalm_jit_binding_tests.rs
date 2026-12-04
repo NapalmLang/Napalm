@@ -340,23 +340,24 @@ fn napalm_jit_objects_carried_in_module_variables_match_the_interpreter() {
 }
 
 /// A Num loop counter used by bitwise operators and `%` becomes an Int32
-/// induction variable (`F64ToUInt32` / `Int32ToUInt32`). Negative values
-/// leave through the bitwise check (the interpreter applies ToInt32) and `%`
+/// induction variable (`F64ToUInt32` / `Int32ToUInt32`, or, for a counter
+/// recorded negative, the wrapping view: a reinterpret of its bits). `%`
 /// keeps its f64 sign rules (-0).
 #[test]
 fn napalm_jit_integer_counters_with_bitwise_and_remainder_match_the_interpreter() {
-    for (source, native) in [
+    // (source, negative counter, side traces allowed)
+    for (source, negative, side_traces) in [
         ("function run() { let s = 0; for (let i = 0; i < 20000; i++) { s += (i % 7) * 0.5 - (i & 3); } return s; }
-         const result = run();", true),
+         const result = run();", false, 0),
         ("let s = 0; for (let i = 0; i < 20000; i++) { s += (i % 7) * 0.5 - (i & 3); }
-         const result = s;", true),
-        // Starts negative: the bitwise view exits until i >= 0.
+         const result = s;", false, 0),
+        // Starts negative: one trace covers both signs.
         ("function run() { let s = 0; for (let i = -300; i < 6000; i++) { s += (i | 1) + (i & 6) + (i % 5); } return s; }
-         const result = run();", true),
-        // -7 % 7 is -0: 1 / (-0) is -Infinity. Always negative: the bitwise
-        // view exits every time (the interpreter applies ToInt32).
+         const result = run();", true, 0),
+        // -7 % 7 is -0: 1 / (-0) is -Infinity. Always negative (the one side
+        // trace is the `r == 0` arm).
         ("function run() { let s = 0; for (let i = -6000; i < 0; i++) { const r = i % 7; s += (1 / (r == 0 ? r : 1)) > 0 ? 1 : 2; s += i & 1; } return s; }
-         const result = run();", false),
+         const result = run();", true, 1),
     ] {
         let (program, entry, manifest) = compile_typescript_module(source);
         let mut baseline = source_vm(&program, &manifest);
@@ -365,6 +366,76 @@ fn napalm_jit_integer_counters_with_bitwise_and_remainder_match_the_interpreter(
         let mut vm = source_vm(&program, &manifest);
         vm.run_module(entry).unwrap();
         assert_eq!(source_result(&vm), source_result(&baseline), "{source}");
-        if native { assert!(vm.jit_stats().unwrap().native_iterations > 1000, "{source}"); }
+        let stats = vm.jit_stats().unwrap();
+        assert!(stats.native_iterations > 150, "{source}\n{stats:?}");
+        // Negative operands no longer leave the trace: they used to fail the
+        // UInt32 guard every iteration and spawn identical, always-failing
+        // side traces.
+        assert!(stats.side_traces_compiled <= side_traces, "{source}\n{stats:?}");
+        if negative {
+            assert!(stats.side_exits < 100, "{source}\n{stats:?}");
+        }
+    }
+}
+
+/// Napalm's bitwise coercion (truncate toward zero, wrap modulo 2^32) runs
+/// natively for every Num operand: negative, fractional and beyond-u32
+/// values inline, and NaN, infinities and |x| >= 2^63 through the exact cold
+/// helper, in recorded operators, `~`, shifts and inlined callees. Loops
+/// without branches (`straight`) have nothing that can fail: no side traces.
+/// Every tier matches the interpreter bit for bit.
+#[test]
+fn napalm_jit_bitwise_operators_wrap_like_the_interpreter() {
+    let sources = [
+        // Every operator on a negative counter and a negative constant.
+        ("function run() { let s = 0; for (let i = -5000; i < 5000; i++) { s += (i | 1) + (i & 6) + (i ^ -3) + (i << 3) + (i >> 2) + ~i; } return s; }
+          const result = run();", true),
+        // Fractions and values beyond u32, positive and negative.
+        ("const xs = [-1.5, 2.75, -0.5, 4294967301, -4294967301.25, 1000000000000003, -1000000000000000.5, 3000000000];
+          function run() { let s = 0; for (let i = 0; i < 16000; i++) { const x = xs[i % 8] - i; s += (x | 0) + (x & 255) + (x >> 1) + (x << 2) + (~x); } return s; }
+          const result = run();", true),
+        // The cold helper now and then: NaN, infinities, 1e19, -1e300.
+        ("const odd = [0 / 0, 1 / 0, -1 / 0, 10000000000000000000, -1e300];
+          function run() { let s = 0; for (let i = -8000; i < 8000; i++) { const x = i % 97 == 0 ? odd[(i + 8000) % 5] : i * 0.75; s += (x | 0) ^ (x & 65535); } return s; }
+          const result = run();", false),
+        // An inlined callee: no observation there, the wrapping form always.
+        ("function mix(a, b) { return ((a ^ b) & 1023) + (a | 0) + (b >> 3); }
+          function run() { let s = 0; for (let i = -6000; i < 6000; i++) { s += mix(i, -i * 3 - 0.5); } return s; }
+          const result = run();", false),
+        // NaN and +-Infinity every iteration, beside ordinary values.
+        ("function run() { let s = 0; for (let i = -6000; i < 6000; i++) { s += ((i / 0) | 7) + ((0 / 0) & i) + ((i * 1e300 * 1e300) ^ i); } return s; }
+          const result = run();", true),
+    ];
+    let mut tiers: Vec<(&str, Option<TracingJitOptions>)> = vec![
+        ("default", Some(TracingJitOptions::default())),
+        ("cranelift", Some(TracingJitOptions { llvm_hot_threshold: 0, cranelift_background_compile: false, ..Default::default() })),
+    ];
+    if cfg!(feature = "llvm-jit") {
+        tiers.push(("llvm", Some(TracingJitOptions {
+            llvm_hot_threshold: 1,
+            llvm_background_compile: false,
+            cranelift_background_compile: false,
+            ..Default::default()
+        })));
+    }
+    for (source, straight) in sources {
+        let (program, entry, manifest) = compile_typescript_module(source);
+        let mut baseline = source_vm(&program, &manifest);
+        baseline.set_jit_options(None);
+        baseline.run_module(entry).unwrap();
+        let expected = source_result(&baseline);
+        for (tier, options) in &tiers {
+            let mut vm = source_vm(&program, &manifest);
+            vm.set_jit_options(options.clone());
+            vm.run_module(entry).unwrap();
+            let result = source_result(&vm);
+            let stats = vm.jit_stats().unwrap();
+            assert_eq!(result.to_bits(), expected.to_bits(), "[{tier}] {result} != {expected}\n{source}\n{stats:?}");
+            assert!(stats.native_iterations > 1000, "[{tier}] {source}\n{stats:?}");
+            if straight {
+                assert_eq!(stats.side_traces_compiled, 0, "[{tier}] {source}\n{stats:?}");
+                assert!(stats.side_exits < 100, "[{tier}] {source}\n{stats:?}");
+            }
+        }
     }
 }

@@ -45,3 +45,7 @@ fusiona en preparación (`install_superinstructions`).
 - [ ] Reenvío store→load en trazas (constructor inlineado seguido de lecturas).
 - [ ] `len2(p)` con `p` instancia de una clase `implements V`: el bind estructural no se puede demostrar no-op en la traza.
 - [ ] Desbloquear Loop Fusion y Deforestation en todos los loops, no como ahora que estan bloqueados en algunas situaciones
+- [ ] Bucles cortos enterrados en llamadas dentro de trazas (p. ej. el vaciado de effects dentro de `set()`): hoy la traza exterior no se graba o el bucle interior corre aparte, con ~400 ns fijos por llamada. Antes de elegir, instrumentar cuántos hay y cuánto varía su número de vueltas entre entradas. Opciones, complementarias:
+  1. Que las trazas entren de forma nativa en el código WFJIT de la función con el bucle.
+  2. Desenrollar en el inliner los bucles con número de vueltas estable (un guard por vuelta); es barato, pero si el número de vueltas cambia se repite en el intérprete toda la llamada exterior.
+  3. Trazas anidadas de verdad, o enlazar la traza exterior y la interior en una misma región Cranelift/LLVM.

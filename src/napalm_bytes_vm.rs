@@ -41,7 +41,44 @@ fn byte_index(value: Value) -> Result<usize, String> {
     number_to_length(value.as_num().ok_or("expected a byte index Number")?).map_err(|e| e.to_string())
 }
 
+/// The Bytes natives with an inline common case in a quickened Invoke handler.
+pub(super) const QUICK_BYTES_INDEX: u8 = 0;
+pub(super) const QUICK_BYTES_ITERATE: u8 = 1;
+pub(super) const QUICK_BYTES_LENGTH: u8 = 2;
+
+/// (quick kind, argument count) of a Bytes native with an inline common case.
+pub(super) fn quick_bytes_native(native: BytesNative) -> Option<(u8, u8)> {
+    match native {
+        BytesNative::BytesIndex | BytesNative::BytesIteratorValue => Some((QUICK_BYTES_INDEX, 1)),
+        BytesNative::BytesIterate => Some((QUICK_BYTES_ITERATE, 1)),
+        BytesNative::BytesLength => Some((QUICK_BYTES_LENGTH, 0)),
+        _ => None,
+    }
+}
+
 impl Interpreter<'_> {
+    /// The common case of a quick Bytes native (see `quick_bytes_native`), or
+    /// None where `execute_bytes_native` must answer: a non-Bytes receiver,
+    /// an index that is not an in-range integer, and every error. Only answers
+    /// exactly what `byte_index` + `at` would.
+    #[inline(always)]
+    pub(super) fn quick_bytes(&self, kind: u8, receiver: Value, arg: Value) -> Option<Value> {
+        let Some(HeapObject::Bytes(data)) = self.heap.get(receiver) else { return None; };
+        let len = data.len();
+        let in_range = |value: Value| -> Option<usize> {
+            let n = value.as_num()?;
+            (n >= 0.0 && n.fract() == 0.0 && n < len as f64).then_some(n as usize)
+        };
+        match kind {
+            QUICK_BYTES_INDEX => Some(Value::from_num(data.as_slice()[in_range(arg)?] as f64)),
+            QUICK_BYTES_ITERATE => {
+                let next = if arg.is_null() { 0 } else { in_range(arg)? + 1 };
+                Some(if next < len { Value::from_num(next as f64) } else { Value::FALSE })
+            }
+            _ => Some(Value::from_num(len as f64)),
+        }
+    }
+
     fn byte_data(&self, value: Value) -> Result<NapalmBytes, String> {
         match self.heap.get(value) {
             Some(HeapObject::Bytes(data)) => Ok(data.clone()),

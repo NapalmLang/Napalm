@@ -57,6 +57,123 @@ fn napalm_collections_hot_primitive_fast_paths_keep_full_semantics() {
          iterator must be an integer]]");
 }
 
+/// Quickened Invoke sites of stock primitives and Bytes natives run their
+/// common case in dedicated interpreter handlers. Every site here is quickened
+/// on its first fast input and then sees edge inputs (negative, fractional,
+/// NaN, out-of-range and wrongly typed indices, errors) and, after round 30, a
+/// receiver of another class (Map, String, Num, a user class overriding the
+/// same methods) that must deopt the site. Expected values come from the VM
+/// before any primitive fast path existed.
+#[test]
+fn napalm_collections_quickened_primitive_handlers_keep_full_semantics() {
+    run_napalm(r#"
+        class Box {
+          constructor(v) { this.v = v; }
+          get count() { return 100 + this.v; }
+          get isEmpty() { return "box"; }
+          push(x) { return "boxpush"; }
+          codePointAt(i) { return -i; }
+          iteratorValue(i) { return "bv" + i; }
+          iterate(i) { return i == null ? 0 : (i < 1 ? i + 1 : false); }
+        }
+        function sub(xs, i) { return xs[i]; }
+        function cp(s, i) { return s.codePointAt(i); }
+        function eq(a, b) { return a == b; }
+        function ne(a, b) { return a != b; }
+        function not(b) { return !b; }
+        function cnt(xs) { return xs.count; }
+        function empty(xs) { return xs.isEmpty; }
+        function push(xs, v) { return xs.push(v); }
+        function iterv(xs, i) { return xs.iteratorValue(i); }
+        function iter(xs, i) { return xs.iterate(i); }
+        function bsub(b, i) { return b[i]; }
+        function blen(b) { return b.length; }
+        function biter(b, i) { return b.iterate(i); }
+        function bval(b, i) { return b.iteratorValue(i); }
+        function fails(f) { try { f(); return false; } catch (e) { return true; } }
+        function attempt(f) { try { return f(); } catch (e) { return "E:" + e; } }
+
+        const out = [];
+        const xs = [10, 20, 30];
+        const m = { a: 1, b: 2 };
+        const box = new Box(5);
+        for (let round = 0; round < 40; round++) {
+          const line = [];
+          for (const i of [0, 1, 2, -1, -3, 3, -4, 7, 1.5, NaN, null]) line.push(attempt(() => sub(xs, i)));
+          for (const i of [0, 2, -1, 3, -4, 0.5]) line.push(attempt(() => sub("abc", i)));
+          for (const i of [1, -1]) line.push(attempt(() => sub("héllo", i)));
+          if (round > 30) { line.push(attempt(() => sub(m, "a"))); line.push(attempt(() => sub(xs, 1))); }
+          for (const i of [0, 1, -1, 9, 0.5, -9]) line.push(attempt(() => cp("abc", i)));
+          line.push(attempt(() => cp("aé", 1)));
+          if (round > 30) { line.push(cp(box, 4)); line.push(cp("abc", 2)); }
+          for (const [a, b] of [["a", "a"], ["a", "b"], ["ab", "a" + "b"], ["a", 1], ["a", null]]) {
+            line.push(eq(a, b)); line.push(ne(a, b));
+          }
+          if (round > 30) { line.push(eq(1, 1)); line.push(ne(box, box)); line.push(eq("x", "x")); }
+          line.push(not(true)); line.push(not(false));
+          if (round > 30) { line.push(fails(() => not(1))); line.push(not(false)); }
+          line.push(cnt(xs)); line.push(cnt([])); line.push(empty(xs)); line.push(empty([]));
+          if (round > 30) { line.push(cnt(box)); line.push(empty(box)); line.push(attempt(() => cnt("abc"))); line.push(cnt(xs)); }
+          const ys = [];
+          line.push(push(ys, round)); line.push(push(ys, "s")); line.push(ys.count);
+          if (round > 30) { line.push(push(box, 1)); line.push(push(ys, 1)); }
+          for (const i of [0, 2, -1, 3, -4, 0.5, "x"]) line.push(attempt(() => iterv(xs, i)));
+          if (round > 30) { line.push(iterv(box, 3)); line.push(iterv(xs, 0)); }
+          let it = null; let steps = [];
+          while ((it = iter(xs, it)) !== false) steps.push(it);
+          line.push(steps.join(","));
+          for (const i of [-2, 2, 5, 0.5, "y"]) line.push(attempt(() => iter(xs, i)));
+          let mk = null; let msteps = [];
+          while ((mk = iter(m, mk)) !== false) msteps.push(mk);
+          line.push(msteps.join(","));
+          if (round > 30) { line.push(iter(box, null)); line.push(iter(xs, null)); }
+          const bs = Bytes.fromUtf8("abc");
+          for (const i of [0, 2, -0, 3, -1, 0.5, NaN, "1", null]) line.push(attempt(() => bsub(bs, i)));
+          for (const i of [1, 3, -1]) line.push(attempt(() => bval(bs, i)));
+          let bi = null; let bsteps = [];
+          while ((bi = biter(bs, bi)) !== false) bsteps.push(bi);
+          line.push(bsteps.join(","));
+          for (const i of [-1, 2, 5, 0.5, "z"]) line.push(attempt(() => biter(bs, i)));
+          line.push(blen(bs)); line.push(blen(Bytes.empty()));
+          if (round > 30) { line.push(blen(xs)); line.push(attempt(() => bsub(xs, 1))); line.push(bsub(bs, 1)); line.push(blen(bs)); }
+          out.push(line.join("|"));
+        }
+        const result = [];
+        for (const line of out) { if (result.count == 0 || result[result.count - 1] != line) result.push(line); }
+    "#, concat!(
+        "[10|20|30|30|10||||E:index must be an integer|E:index must be an integer|E:index must be a Num|",
+        "a|c|c|||E:index must be an integer|é|o|",
+        "97|98|99||E:code point index must be an integer||233|",
+        "true|false|false|true|true|false|false|true|false|true|",
+        "false|true|",
+        "3|0|false|true|",
+        "1|2|2|",
+        "10|30|30|E:index out of bounds|E:index out of bounds|E:iterator must be an integer|E:iterator must be a Num|",
+        "0,1,2|false|false|false|E:iterator must be an integer|E:iterator must be a Num|0,1|",
+        "97|99|97|E:byte index 3 out of bounds for length 3|E:length must be a nonnegative safe integer, got -1|",
+        "E:length must be a nonnegative safe integer, got 0.5|E:length must be a nonnegative safe integer, got NaN|",
+        "E:expected a byte index Number|E:expected a byte index Number|",
+        "98|E:byte index 3 out of bounds for length 3|E:length must be a nonnegative safe integer, got -1|",
+        "0,1,2|E:length must be a nonnegative safe integer, got -1|false|false|",
+        "E:length must be a nonnegative safe integer, got 0.5|E:expected a byte index Number|3|0, ",
+        "10|20|30|30|10||||E:index must be an integer|E:index must be an integer|E:index must be a Num|",
+        "a|c|c|||E:index must be an integer|é|o|1|20|",
+        "97|98|99||E:code point index must be an integer||233|-4|99|",
+        "true|false|false|true|true|false|false|true|false|true|true|false|true|",
+        "false|true|true|true|",
+        "3|0|false|true|105|box|3|3|",
+        "1|2|2|boxpush|3|",
+        "10|30|30|E:index out of bounds|E:index out of bounds|E:iterator must be an integer|E:iterator must be a Num|bv3|10|",
+        "0,1,2|false|false|false|E:iterator must be an integer|E:iterator must be a Num|0,1|0|0|",
+        "97|99|97|E:byte index 3 out of bounds for length 3|E:length must be a nonnegative safe integer, got -1|",
+        "E:length must be a nonnegative safe integer, got 0.5|E:length must be a nonnegative safe integer, got NaN|",
+        "E:expected a byte index Number|E:expected a byte index Number|",
+        "98|E:byte index 3 out of bounds for length 3|E:length must be a nonnegative safe integer, got -1|",
+        "0,1,2|E:length must be a nonnegative safe integer, got -1|false|false|",
+        "E:length must be a nonnegative safe integer, got 0.5|E:expected a byte index Number|3|0|3|20|98|3]",
+    ));
+}
+
 #[test]
 fn napalm_collections_list_slice_search_and_reorder() {
     run_napalm(r#"

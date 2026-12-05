@@ -6272,6 +6272,7 @@ impl HostContext<'_> {
     /// String content equality; `None` unless both values are Strings. Two
     /// interned Strings (script text, object keys) compare by id; otherwise the
     /// cached hashes reject most mismatches before the bytes are touched.
+    #[inline]
     pub fn strings_equal(&self, left: Value, right: Value) -> Option<bool> {
         if left.raw_bits() == right.raw_bits() {
             return matches!(self.heap.get(left), Some(HeapObject::String(_))).then_some(true);
@@ -6298,6 +6299,7 @@ impl HostContext<'_> {
     /// String is one byte (the cached code-point count equals the byte
     /// length) and the addressed byte is ASCII; `None` defers to the general
     /// path (multi-byte text, or a stray byte that must keep its UTF-8 error).
+    #[inline]
     pub fn string_code_point_fast(&self, value: Value, index: i64) -> Option<Value> {
         let Some(HeapObject::String(string)) = self.heap.get(value) else { return None; };
         let bytes = string.as_ref();
@@ -6887,8 +6889,148 @@ impl HostContext<'_> {
     }
 }
 
+/// `value` as the stock `integer()` coercion returns it, or None where that
+/// coercion fails (non-Num, fractional, NaN or infinite).
+#[inline(always)]
+pub(crate) fn exact_integer(value: Value) -> Option<i64> {
+    value.as_num().filter(|n| n.is_finite() && n.fract() == 0.0).map(|n| n as i64)
+}
+
+/// Stock host primitives whose common case is cheap enough to run straight
+/// from a quickened Invoke handler: no `RuntimeError`, no `dyn Host` call, no
+/// argument staging. A host certifies a binding with [`Host::quick_primitive`]
+/// only when its implementation is exactly the stock one.
+///
+/// [`HostContext::quick_primitive`] answers the common case or returns None,
+/// having changed nothing; the caller then makes the ordinary primitive call,
+/// which computes the very same result (and every error) from scratch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum QuickPrimitive {
+    ObjectEq,
+    ObjectNe,
+    BoolNot,
+    StringEq,
+    StringNe,
+    ListCount,
+    ListIsEmpty,
+    ListIterate,
+    MapIterate,
+    ListIteratorValue,
+    ListSubscript,
+    StringCodePointAt,
+    StringSubscript,
+    ListPush,
+}
+
+impl QuickPrimitive {
+    pub const COUNT: usize = 14;
+    const ALL: [QuickPrimitive; Self::COUNT] = {
+        use QuickPrimitive::*;
+        [
+            ObjectEq, ObjectNe, BoolNot, StringEq, StringNe, ListCount, ListIsEmpty,
+            ListIterate, MapIterate, ListIteratorValue, ListSubscript, StringCodePointAt,
+            StringSubscript, ListPush,
+        ]
+    };
+
+    #[inline(always)]
+    const fn from_index(index: u8) -> Self { Self::ALL[index as usize] }
+
+    /// Arguments besides the receiver.
+    #[inline(always)]
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::BoolNot | Self::ListCount | Self::ListIsEmpty => 0,
+            _ => 1,
+        }
+    }
+
+    /// May grow the heap (List storage, a fresh one-character String), so the
+    /// interpreter keeps the GC poll the generic primitive call makes.
+    #[inline(always)]
+    const fn allocates(self) -> bool { matches!(self, Self::ListPush | Self::StringSubscript) }
+}
+
+impl HostContext<'_> {
+    /// The common case of a stock primitive, or None (with no effect at all)
+    /// where the full implementation must answer: wrong argument count or
+    /// types, slow paths, and every error.
+    #[inline(always)]
+    pub fn quick_primitive(&mut self, op: QuickPrimitive, this: Value, args: &[Value]) -> Option<Value> {
+        use QuickPrimitive::*;
+        if args.len() != op.arity() {
+            return None;
+        }
+        let iterate = |len: Option<usize>, cursor: Value| -> Option<Value> {
+            let len = len?;
+            let next = if cursor.is_null() { 0 } else { exact_integer(cursor)? + 1 };
+            Some(if next >= 0 && (next as usize) < len { Value::from_num(next as f64) } else { Value::FALSE })
+        };
+        match op {
+            ObjectEq => Some(Value::from_bool(this.raw_bits() == args[0].raw_bits())),
+            ObjectNe => Some(Value::from_bool(this.raw_bits() != args[0].raw_bits())),
+            BoolNot => this.as_bool().map(|value| Value::from_bool(!value)),
+            // Dispatch already made the receiver a String: a non-String
+            // argument is simply unequal.
+            StringEq => Some(Value::from_bool(self.strings_equal(this, args[0]).unwrap_or(false))),
+            StringNe => Some(Value::from_bool(!self.strings_equal(this, args[0]).unwrap_or(false))),
+            ListCount => self.list_len(this).map(|len| Value::from_num(len as f64)),
+            ListIsEmpty => self.list_len(this).map(|len| Value::from_bool(len == 0)),
+            ListIterate => iterate(self.list_len(this), args[0]),
+            MapIterate => iterate(self.map_len(this), args[0]),
+            ListIteratorValue => {
+                let len = self.list_len(this)? as i64;
+                let raw = exact_integer(args[0])?;
+                let index = if raw < 0 { len + raw } else { raw };
+                if index < 0 || index >= len { return None; }
+                self.list_get(this, index as usize)
+            }
+            // One plain integer index into a List (not a Map, not a Range).
+            ListSubscript => {
+                if self.map_len(this).is_some() { return None; }
+                let len = self.list_len(this)? as i64;
+                let raw = exact_integer(args[0])?;
+                let index = if raw < 0 { len + raw } else { raw };
+                Some(if index < 0 || index >= len {
+                    Value::NULL
+                } else {
+                    self.list_get(this, index as usize).unwrap_or(Value::NULL)
+                })
+            }
+            StringCodePointAt => self.string_code_point_fast(this, exact_integer(args[0])?),
+            StringSubscript => {
+                let raw = exact_integer(args[0])?;
+                let byte = self.ascii_string_bytes(this).map(|bytes| {
+                    let len = bytes.len() as i64;
+                    let index = if raw < 0 { len + raw } else { raw };
+                    (0..len).contains(&index).then(|| bytes[index as usize])
+                })?;
+                Some(match byte {
+                    None => Value::NULL,
+                    Some(byte) => match self.ascii_char_string(byte) {
+                        Some(shared) => shared,
+                        None => self.allocate_bytes([byte]),
+                    },
+                })
+            }
+            // A failed element-contract check happens before any mutation, so
+            // the full call reproduces exactly that error.
+            ListPush => {
+                let len = self.list_len(this)?;
+                self.list_push(this, args[0]).ok()?;
+                Some(Value::from_num((len + 1) as f64))
+            }
+        }
+    }
+}
+
 pub trait Host {
     fn standard_numeric_method(&self, _primitive: PrimitiveId, _name: &str, _arity: u8) -> bool { false }
+    /// Certify a primitive binding whose implementation is exactly the stock
+    /// one behind `QuickPrimitive`, so a monomorphic Invoke of it can run the
+    /// common case inline. Semantics depend on the implementation alone.
+    fn quick_primitive(&self, _primitive: PrimitiveId) -> Option<QuickPrimitive> { None }
     /// Opt in only for the stock List `length` / `[]` implementations, whose
     /// in-bounds integer fast path the tracing JIT may replay natively.
     fn standard_list_method(
@@ -15988,6 +16130,17 @@ impl Interpreter<'_> {
                 .and_then(|signature| self.string_names.get(signature.name.0 as usize).copied()),
             _ => None,
         };
+        // (handler, arity) of a dedicated quick handler for the target, if any.
+        let quick_handler = match target {
+            CallTarget::Primitive(primitive) => self
+                .host
+                .quick_primitive(primitive)
+                .map(|quick| (QUICK_PRIMITIVE_HANDLERS[quick as usize], quick.arity())),
+            CallTarget::NativeBuiltin(NativeBuiltin::Bytes(native)) => bytes_vm::quick_bytes_native(native)
+                .map(|(kind, arity)| (QUICK_BYTES_HANDLERS[kind as usize], arity as usize)),
+            _ => None,
+        }
+        .filter(|_| !self.invoke_site_may_redirect_string_right_add(function_index, index));
 
         let Some(function) = self.prepared.functions.get_mut(function_index as usize) else { return; };
         if index >= function.handlers.len() || index >= function.ops.len() { return; }
@@ -15998,6 +16151,10 @@ impl Interpreter<'_> {
             let property = &mut function.quick_map_properties[index];
             property.key = Some(key);
             h_invoke_mono_map_property_get
+        } else if let Some((handler, _)) =
+            quick_handler.filter(|&(_, arity)| function.ops[index].c as usize == arity)
+        {
+            handler
         } else {
             match target {
                 CallTarget::Bytecode(_) => match function.ops[index].c {
@@ -16194,6 +16351,27 @@ impl Interpreter<'_> {
         }
         !matches!(self.heap.get(Value::from_word(receiver)), Some(HeapObject::String(_)))
             && matches!(self.heap.get(rhs), Some(HeapObject::String(_)))
+    }
+
+    /// Whether `should_redirect_string_right_add` could ever fire at this Invoke
+    /// site: its method is a one-argument `+`. Decided by name, like the
+    /// redirect's own method set, so it holds whenever the helper is bound.
+    fn invoke_site_may_redirect_string_right_add(&self, function_index: u32, op_index: usize) -> bool {
+        let Some(op) = self
+            .prepared
+            .functions
+            .get(function_index as usize)
+            .and_then(|function| function.ops.get(op_index))
+        else {
+            return true;
+        };
+        let metadata = &self.program.metadata;
+        self.program
+            .functions
+            .get(function_index as usize)
+            .and_then(|function| function.chunk.inline_caches.get(op.x as usize))
+            .and_then(|descriptor| metadata.method(descriptor.method))
+            .is_none_or(|signature| signature.arity == 1 && metadata.string(signature.name) == Some("+"))
     }
 
     fn invoke_target(
@@ -18677,6 +18855,7 @@ fn is_unfused_monomorphic_invoke_handler(handler: Handler) -> bool {
         || same_handler(handler, h_invoke_mono_bytecode_small::<3> as Handler)
         || same_handler(handler, h_invoke_mono_bytecode_small::<4> as Handler)
         || is_profiled_direct_invoke_handler(handler)
+        || QUICK_PRIMITIVE_HANDLERS.iter().chain(&QUICK_BYTES_HANDLERS).any(|&quick| same_handler(handler, quick))
 }
 
 fn is_profiled_direct_invoke_handler(handler: Handler) -> bool {
@@ -19334,6 +19513,72 @@ unsafe fn h_invoke_mono(vm:&mut Interpreter, ptr:*const PreparedOp){
     }
     invoke_args_and_target(vm,&op,site.target,receiver);
 }
+
+/// Monomorphic Invoke of a stock host primitive (`QuickPrimitive` number `Q`,
+/// certified by the host at quickening; the arity matches `op.c`). The common
+/// case runs inline: no target match, no argument staging, no `dyn Host` call,
+/// and no GC poll unless the primitive can grow the heap. Anything else takes
+/// the ordinary call, which recomputes the same result or error.
+unsafe fn h_invoke_quick_primitive<const Q: u8>(vm:&mut Interpreter, ptr:*const PreparedOp){
+    let op=*ptr;
+    let receiver=vm.reg(op.b);
+    let site=vm.current_quick_invoke();
+    if unlikely(!vm.receiver_matches_class(Value::from_word(receiver),site.class)) {
+        vm.disable_current_monomorphic_invoke();
+        h_invoke(vm,ptr);
+        return;
+    }
+    let quick=QuickPrimitive::from_index(Q);
+    let mut args=[Value::NULL;1];
+    if quick.arity()==1 {
+        args[0]=Value::from_word(vm.reg(Interpreter::packed_call_reg(&op,0)));
+    }
+    if quick.allocates() {
+        vm.mark_gc_point(&op);
+        vm.stage_invoke_args(receiver,&[args[0].word()][..quick.arity()]);
+        vm.maybe_collect();
+    }
+    let result=HostContext{heap:&mut vm.heap}.quick_primitive(quick,Value::from_word(receiver),&args[..quick.arity()]);
+    match result {
+        Some(value)=>{vm.set_reg(op.a,value.word());vm.advance(&op);}
+        None=>{cold_path();invoke_args_and_target(vm,&op,site.target,receiver);}
+    }
+}
+
+/// Monomorphic Invoke of a Bytes native with an inline common case (kind `K`
+/// from `quick_bytes_native`; the arity matches `op.c`). Non-allocating, so no
+/// GC poll; anything else takes the ordinary native call.
+unsafe fn h_invoke_quick_bytes<const K: u8>(vm:&mut Interpreter, ptr:*const PreparedOp){
+    let op=*ptr;
+    let receiver=vm.reg(op.b);
+    let site=vm.current_quick_invoke();
+    if unlikely(!vm.receiver_matches_class(Value::from_word(receiver),site.class)) {
+        vm.disable_current_monomorphic_invoke();
+        h_invoke(vm,ptr);
+        return;
+    }
+    let arg=if K==bytes_vm::QUICK_BYTES_LENGTH { Value::NULL } else {
+        Value::from_word(vm.reg(Interpreter::packed_call_reg(&op,0)))
+    };
+    match vm.quick_bytes(K,Value::from_word(receiver),arg) {
+        Some(value)=>{vm.set_reg(op.a,value.word());vm.advance(&op);}
+        None=>{cold_path();invoke_args_and_target(vm,&op,site.target,receiver);}
+    }
+}
+
+const QUICK_BYTES_HANDLERS: [Handler; 3] = [
+    h_invoke_quick_bytes::<{ bytes_vm::QUICK_BYTES_INDEX }>,
+    h_invoke_quick_bytes::<{ bytes_vm::QUICK_BYTES_ITERATE }>,
+    h_invoke_quick_bytes::<{ bytes_vm::QUICK_BYTES_LENGTH }>,
+];
+
+const QUICK_PRIMITIVE_HANDLERS: [Handler; QuickPrimitive::COUNT] = [
+    h_invoke_quick_primitive::<0>, h_invoke_quick_primitive::<1>, h_invoke_quick_primitive::<2>,
+    h_invoke_quick_primitive::<3>, h_invoke_quick_primitive::<4>, h_invoke_quick_primitive::<5>,
+    h_invoke_quick_primitive::<6>, h_invoke_quick_primitive::<7>, h_invoke_quick_primitive::<8>,
+    h_invoke_quick_primitive::<9>, h_invoke_quick_primitive::<10>, h_invoke_quick_primitive::<11>,
+    h_invoke_quick_primitive::<12>, h_invoke_quick_primitive::<13>,
+];
 
 unsafe fn h_invoke_mono_bytecode_small<const N: usize>(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=*ptr;

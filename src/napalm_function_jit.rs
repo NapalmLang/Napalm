@@ -1331,12 +1331,15 @@ fn typed_array_site(function: &PreparedFunction, bytecode: &BytecodeFunction, in
 
 /// Compile a target after it has become hot and execute it immediately if a
 /// native entry is available. Auto-memoized targets are never compiled: their
-/// normal call path remains authoritative.
+/// normal call path remains authoritative. Inline up to the tier check, so
+/// interpreter-only execution pays one branch per call, not a call.
+#[inline]
 pub(super) unsafe fn try_direct_call(
     vm: &mut Interpreter<'_>,
     op: &PreparedOp,
     sources: &[RegisterWord],
 ) -> bool {
+    if vm.whole_function_jit.is_none() { return false; }
     let Some(entry) = (unsafe { compiled_entry(vm, op.x) }) else { return false; };
     unsafe { execute_native_direct_call(vm, *op, sources, op.x, entry) };
     true
@@ -1348,13 +1351,15 @@ pub(super) unsafe fn try_direct_call(
 /// Run that frame natively when the target is compiled (or has just become
 /// hot). Nothing happens if no frame was pushed (async, memo hit, error). On a
 /// bailout the frame stays in place and baseline dispatch resumes it.
+#[inline]
 pub(super) unsafe fn try_run_pushed_call(
     vm: &mut Interpreter<'_>,
     target: u32,
     caller_fiber: u32,
     caller_depth: usize,
 ) {
-    if vm.run_state != RunState::Running
+    if vm.whole_function_jit.is_none()
+        || vm.run_state != RunState::Running
         || vm.current_fiber != caller_fiber
         || vm.fiber(caller_fiber).frames.len() != caller_depth + 1
         || vm.hot_function_index != target

@@ -246,6 +246,17 @@ The full primitive dispatcher (`execute_primitive_full`, ~140 arms) and the full
 
 On the LSP parser (interpreter) that is ~40 M primitive calls; the parser runs 4–7% faster. `should_redirect_string_right_add` runs on every 1-argument builtin Invoke. It checks cheapest first: arity, then the argument's tag, then the interned `+` symbol, and only then the two heap lookups.
 
+**Quick primitive handlers.** Even with the small entry, a monomorphic Invoke of a primitive walked `h_invoke_mono` → `invoke_target` (target match, `+` redirect check) → argument staging → GC poll → `dyn Host::call_primitive` → manifest lookup → `execute_primitive`. The quickened site now skips all of that:
+
+- **Certification:** at quickening the host certifies the binding with `Host::quick_primitive` (`QuickPrimitive`: the same hot set as above). Semantics depend on the implementation alone; the arity must match `op.c`, and one-argument `+` sites are excluded so the right-String concatenation redirect still applies.
+- **Handler:** the site gets `h_invoke_quick_primitive::<Q>`, one monomorphized handler per primitive. It does the class guard and then runs `HostContext::quick_primitive` inline. That is the same function `execute_primitive` uses, so there is one copy of the semantics.
+- **GC:** only primitives that can grow the heap (`push`, one-character `String[]`) keep the GC poll.
+- **Bytes natives:** `[]`/`iteratorValue`, `iterate` and `length` get `h_invoke_quick_bytes::<K>` the same way. `Interpreter::quick_bytes` answers only what `byte_index` + `at` would.
+- **Fallback:** on a None answer (other types, slow paths, every error) the handler makes the ordinary call, which recomputes the result. A class miss deopts the site as usual.
+- **Visible to the JITs:** the handlers are in `is_unfused_monomorphic_invoke_handler`, so the WFJIT generic-Invoke helper and trace recording reuse them.
+
+Interpreter-only execution also checks `whole_function_jit.is_none()` inline in `try_direct_call`/`try_run_pushed_call`, so bytecode calls no longer pay an out-of-line call to find there is no native tier. Together: the LSP parser runs another 7–11% faster in the interpreter (2–3% with the JITs on); numeric code is unaffected.
+
 ### Method dispatch caches
 
 Generic method invokes use compact polymorphic inline caches (PICs):

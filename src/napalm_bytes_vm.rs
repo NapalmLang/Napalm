@@ -73,6 +73,9 @@ impl Interpreter<'_> {
         }
     }
 
+    /// Out of line: inlined into `invoke_native_builtin`, its frame made
+    /// that small entry pay stack probing on every native call.
+    #[inline(never)]
     pub(super) fn execute_bytes_native(
         &mut self,
         op: &PreparedOp,

@@ -9296,6 +9296,8 @@ pub struct Interpreter<'p> {
     instance_protocol: Vec<(MethodSymbol, NativeBuiltin)>,
     /// Hidden core helper for the runtime-only `anything + String` coercion arm.
     string_right_add: Option<u32>,
+    /// The interned `+`/1 method symbols (see `should_redirect_string_right_add`).
+    string_right_add_methods: SmallVec<[MethodSymbol; 1]>,
     /// Constants pre-resolved to physical register words once at VM startup.
     /// Hot LOAD_CONST never reinterprets Constant or performs metadata lookup.
     resolved_constants: Vec<Vec<RegisterWord>>,
@@ -9904,6 +9906,7 @@ impl<'p> Interpreter<'p> {
             builtin_static_methods: vec![vec![None; program.metadata.methods.len()]; BuiltinId::COUNT],
             instance_protocol,
             string_right_add: None,
+            string_right_add_methods: SmallVec::new(),
             resolved_constants,
             fibers: vec![Some(main)],
             free_fibers: Vec::new(),
@@ -10311,6 +10314,15 @@ impl<'p> Interpreter<'p> {
         self.note_builtin_rebinding();
         self.string_right_add = Some(*self.prepared.function_by_id.get(&function)
             .expect("string right-add helper must exist in the compiled program"));
+        // Methods are interned by signature, so `+` with one argument is
+        // normally one symbol (none when no call site names it: then nothing
+        // redirects). Keep every match in case linked metadata repeats it.
+        let metadata = &self.program.metadata;
+        self.string_right_add_methods = metadata.methods.iter().enumerate().filter(|(_, signature)| {
+            signature.kind == crate::napalm_ir::MethodKind::Method
+                && signature.arity == 1
+                && metadata.string(signature.name) == Some("+")
+        }).map(|(index, _)| MethodSymbol(index as u32)).collect();
     }
 
     pub fn bind_builtin_function(&mut self, class: BuiltinClass, method: MethodSymbol, function: FuncId) {
@@ -16151,6 +16163,11 @@ impl Interpreter<'_> {
         Some(result)
     }
 
+    /// Whether a builtin/native `receiver + string` falls back to the
+    /// JavaScript-like right-String concatenation. Runs on every 1-argument
+    /// non-bytecode Invoke (`list.push(x)`, `map.get(k)`...), so the checks go
+    /// cheapest first: arity and tag, then the interned `+` symbol, and only
+    /// then the two heap lookups (handle-table misses).
     #[inline]
     fn should_redirect_string_right_add(
         &self,
@@ -16158,34 +16175,25 @@ impl Interpreter<'_> {
         receiver: RegisterWord,
         args: &[RegisterWord],
     ) -> bool {
-        use crate::napalm_ir::MethodKind;
-
-        if args.len() != 1 || self.string_right_add.is_none() {
-            return false;
-        }
-        let receiver = Value::from_word(receiver);
-        if matches!(self.heap.get(receiver), Some(HeapObject::String(_))) {
+        if args.len() != 1 || self.string_right_add.is_none() || self.string_right_add_methods.is_empty() {
             return false;
         }
         let rhs = Value::from_word(args[0]);
-        if !matches!(self.heap.get(rhs), Some(HeapObject::String(_))) {
+        if !rhs.is_heap() {
             return false;
         }
         let function_index = unsafe { (*self.hot_frame).function as usize };
-        let Some(descriptor) = self
+        let is_plus = self
             .program
             .functions
             .get(function_index)
             .and_then(|function| function.chunk.inline_caches.get(op.x as usize))
-        else {
+            .is_some_and(|descriptor| self.string_right_add_methods.contains(&descriptor.method));
+        if !is_plus {
             return false;
-        };
-        let Some(signature) = self.program.metadata.method(descriptor.method) else {
-            return false;
-        };
-        signature.kind == MethodKind::Method
-            && signature.arity == 1
-            && self.program.metadata.string(signature.name) == Some("+")
+        }
+        !matches!(self.heap.get(Value::from_word(receiver)), Some(HeapObject::String(_)))
+            && matches!(self.heap.get(rhs), Some(HeapObject::String(_)))
     }
 
     fn invoke_target(
@@ -16646,7 +16654,73 @@ impl Interpreter<'_> {
         Ok(context.allocate_list(keys))
     }
 
+    /// Native builtin entry. The hottest natives (measured on the LSP parser:
+    /// `Bytes` indexing/slicing and shaped-object property reads/writes) go
+    /// straight to their implementation; the full dispatcher's ~6 KB frame
+    /// made every call pay Windows' `__chkstk` page probing.
     fn invoke_native_builtin(
+        &mut self,
+        op: &PreparedOp,
+        native: NativeBuiltin,
+        receiver: RegisterWord,
+        args: &[RegisterWord],
+    ) {
+        match native {
+            NativeBuiltin::Bytes(bytes) => self.execute_bytes_native(op, bytes, receiver, args),
+            NativeBuiltin::MapPropertyGet(_) | NativeBuiltin::MapPropertySet(_) => {
+                self.invoke_map_property(op, native, receiver, args)
+            }
+            _ => self.invoke_native_builtin_full(op, native, receiver, args),
+        }
+    }
+
+    /// `obj.name` / `obj.name = v` / `obj.name(...)` on a Map receiver.
+    #[inline(never)]
+    fn invoke_map_property(
+        &mut self,
+        op: &PreparedOp,
+        native: NativeBuiltin,
+        receiver: RegisterWord,
+        args: &[RegisterWord],
+    ) {
+        let (NativeBuiltin::MapPropertyGet(method) | NativeBuiltin::MapPropertySet(method)
+            | NativeBuiltin::MapPropertyCall(method)) = native
+        else {
+            unreachable!("invoke_map_property on {native:?}")
+        };
+        let signature = &self.program.metadata.methods[method.0 as usize];
+        let name = self.string_names[signature.name.0 as usize];
+        let map = Value::from_word(receiver);
+        let result = if matches!(native, NativeBuiltin::MapPropertySet(_)) {
+            let item = args.first().copied().map(Value::from_word).unwrap_or(Value::NULL);
+            self.heap.remember_if_reference(map, item);
+            // Only writes need an owned key; reads/calls probe borrowed.
+            let key = MapKey::String(MapStringKey::interned(name));
+            self.heap.map_set_encoded(map, key, item, None).map(|structural| {
+                if structural {
+                    if let Some(bytes) = self.heap.map_external_bytes(map) {
+                        self.heap.set_external_bytes(map, bytes);
+                    }
+                    self.heap.refresh_jit_view(map);
+                }
+                item
+            })
+        } else { self.heap.map_get_ref(map, MapKeyRef::interned(name)) };
+        match result {
+            Ok(value) if matches!(native, NativeBuiltin::MapPropertyCall(_)) => {
+                let function = match self.heap.get(value) {
+                    Some(HeapObject::Closure { function_index, .. }) => *function_index,
+                    _ => { self.fail_at(op, "object property is not a function"); return; }
+                };
+                self.enter_bytecode_call(op, function, None, args, Some(value));
+            }
+            Ok(value) => unsafe { self.set_reg(op.a, value.word()); self.advance(op); },
+            Err(error) => self.fail_at(op, error.message),
+        }
+    }
+
+    #[inline(never)]
+    fn invoke_native_builtin_full(
         &mut self,
         op: &PreparedOp,
         native: NativeBuiltin,
@@ -16908,36 +16982,8 @@ impl Interpreter<'_> {
                 };
                 self.enter_bytecode_call(op, function, None, args, Some(value));
             }
-            NativeBuiltin::MapPropertyGet(method) | NativeBuiltin::MapPropertySet(method) | NativeBuiltin::MapPropertyCall(method) => {
-                let signature = &self.program.metadata.methods[method.0 as usize];
-                let name = self.string_names[signature.name.0 as usize];
-                let map = Value::from_word(receiver);
-                let result = if matches!(native, NativeBuiltin::MapPropertySet(_)) {
-                    let item = arg(0);
-                    self.heap.remember_if_reference(map, item);
-                    // Only writes need an owned key; reads/calls probe borrowed.
-                    let key = MapKey::String(MapStringKey::interned(name));
-                    self.heap.map_set_encoded(map, key, item, None).map(|structural| {
-                        if structural {
-                            if let Some(bytes) = self.heap.map_external_bytes(map) {
-                                self.heap.set_external_bytes(map, bytes);
-                            }
-                            self.heap.refresh_jit_view(map);
-                        }
-                        item
-                    })
-                } else { self.heap.map_get_ref(map, MapKeyRef::interned(name)) };
-                match result {
-                    Ok(value) if matches!(native, NativeBuiltin::MapPropertyCall(_)) => {
-                        let function = match self.heap.get(value) {
-                            Some(HeapObject::Closure { function_index, .. }) => *function_index,
-                            _ => { self.fail_at(op, "object property is not a function"); return; }
-                        };
-                        self.enter_bytecode_call(op, function, None, args, Some(value));
-                    }
-                    Ok(value) => unsafe { self.set_reg(op.a, value.word()); self.advance(op); },
-                    Err(error) => self.fail_at(op, error.message),
-                }
+            NativeBuiltin::MapPropertyGet(_) | NativeBuiltin::MapPropertySet(_) | NativeBuiltin::MapPropertyCall(_) => {
+                self.invoke_map_property(op, native, receiver, args);
             }
             NativeBuiltin::UniversalToString => {
                 let receiver = Value::from_word(receiver);

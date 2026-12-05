@@ -2972,7 +2972,100 @@ fn slice_bounds(
     Ok((start, start.abs_diff(end) + 1, end < start))
 }
 
+/// `value` as `integer()` would return it, or None where `integer()` fails.
+#[inline(always)]
+fn exact_integer(value: Value) -> Option<i64> {
+    value.as_num().filter(|n| n.is_finite() && n.fract() == 0.0).map(|n| n as i64)
+}
+
+/// The hot primitives' common cases, ahead of `execute_primitive_full`.
+///
+/// Measured on the LSP parser (interpreter): ~40 M primitive calls, almost
+/// all `StringEq`, list iteration, `codePointAt`, subscripts and a few more
+/// trivial ones. The full dispatcher's frame is ~7.6 KB, so every call paid
+/// Windows' `__chkstk` page probing on top of the prologue. This one stays
+/// small: it never builds a `RuntimeError`. Anything it does not answer
+/// (other primitives, wrong types, slow paths, every error) goes to the full
+/// dispatcher, which computes the very same result from scratch. The JITs'
+/// host-primitive calls take this path too.
 fn execute_primitive(
+    op: BuiltinPrimitive,
+    context: &mut HostContext<'_>,
+    args: &[Value],
+    started: Instant,
+) -> Result<Value, RuntimeError> {
+    use BuiltinPrimitive::*;
+    if let Some(&this) = args.first() {
+        // The same `list_push` as the full arm (a contract error is its error).
+        if matches!(op, ListPush) && args.len() == 2 && context.list_len(this).is_some() {
+            context.list_push(this, args[1])?;
+            let len = context.list_len(this).ok_or_else(|| RuntimeError::new("receiver is not List"))?;
+            return Ok(Value::from_num(len as f64));
+        }
+        let iterate =|len: Option<usize>, cursor: Option<&Value>| -> Option<Value> {
+            let len = len?;
+            let cursor = *cursor?;
+            let next = if cursor.is_null() { 0 } else { exact_integer(cursor)? + 1 };
+            Some(if next >= 0 && (next as usize) < len { Value::from_num(next as f64) } else { Value::FALSE })
+        };
+        let fast = match op {
+            ObjectEq => args.get(1).map(|rhs| Value::from_bool(this.raw_bits() == rhs.raw_bits())),
+            ObjectNe => args.get(1).map(|rhs| Value::from_bool(this.raw_bits() != rhs.raw_bits())),
+            BoolNot => this.as_bool().map(|value| Value::from_bool(!value)),
+            StringEq | StringNe => args.get(1).map(|&rhs| {
+                let equal = context.strings_equal(this, rhs).unwrap_or(false);
+                Value::from_bool(if matches!(op, StringEq) { equal } else { !equal })
+            }),
+            ListCount => context.list_len(this).map(|len| Value::from_num(len as f64)),
+            ListIsEmpty => context.list_len(this).map(|len| Value::from_bool(len == 0)),
+            ListIterate => iterate(context.list_len(this), args.get(1)),
+            MapIterate => iterate(context.map_len(this), args.get(1)),
+            ListIteratorValue => (|| {
+                let len = context.list_len(this)? as i64;
+                let raw = exact_integer(*args.get(1)?)?;
+                let index = if raw < 0 { len + raw } else { raw };
+                if index < 0 || index >= len { return None; }
+                context.list_get(this, index as usize)
+            })(),
+            // One plain index into a List (not a Map, not a Range, not nested).
+            ListSubscript if args.len() == 2 && context.map_len(this).is_none() => (|| {
+                let len = context.list_len(this)? as i64;
+                let raw = exact_integer(args[1])?;
+                let index = if raw < 0 { len + raw } else { raw };
+                Some(if index < 0 || index >= len {
+                    Value::NULL
+                } else {
+                    context.list_get(this, index as usize).unwrap_or(Value::NULL)
+                })
+            })(),
+            StringCodePointAt => args.get(1).copied().and_then(exact_integer)
+                .and_then(|index| context.string_code_point_fast(this, index)),
+            StringSubscript => (|| {
+                let raw = exact_integer(*args.get(1)?)?;
+                let byte = context.ascii_string_bytes(this).map(|bytes| {
+                    let len = bytes.len() as i64;
+                    let index = if raw < 0 { len + raw } else { raw };
+                    (0..len).contains(&index).then(|| bytes[index as usize])
+                })?;
+                Some(match byte {
+                    None => Value::NULL,
+                    Some(byte) => match context.ascii_char_string(byte) {
+                        Some(shared) => shared,
+                        None => context.allocate_bytes([byte]),
+                    },
+                })
+            })(),
+            _ => None,
+        };
+        if let Some(value) = fast {
+            return Ok(value);
+        }
+    }
+    execute_primitive_full(op, context, args, started)
+}
+
+#[inline(never)]
+fn execute_primitive_full(
     op: BuiltinPrimitive,
     context: &mut HostContext<'_>,
     args: &[Value],

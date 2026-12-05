@@ -876,6 +876,88 @@ fn run_napalm_pipeline(source: &str, expected: &str, require_native: bool, build
     }
 }
 
+/// Paths (up to `limit`) where two JSON values differ.
+fn json_differences(a: &serde_json::Value, b: &serde_json::Value, path: String, out: &mut Vec<String>, limit: usize) {
+    use serde_json::Value;
+    if out.len() >= limit || a == b { return; }
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for (key, left) in x {
+                match y.get(key) {
+                    Some(right) => json_differences(left, right, format!("{path}.{key}"), out, limit),
+                    None => out.push(format!("{path}.{key}: missing on the right")),
+                }
+            }
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            for (index, (left, right)) in x.iter().zip(y).enumerate() {
+                json_differences(left, right, format!("{path}[{index}]"), out, limit);
+            }
+        }
+        _ => {
+            let show = |value: &Value| { let text = value.to_string(); text.chars().take(160).collect::<String>() };
+            out.push(format!("{path}: {} != {}", show(a), show(b)));
+        }
+    }
+}
+
+/// Compiling the same source twice yields the same program (normal and
+/// `--build` pipelines), so `.burning` artifacts are reproducible. Hash
+/// containers are seeded per instance: any id assigned while iterating one
+/// differs between compilations.
+#[test]
+fn napalm_compilation_is_deterministic() {
+    let source = r#"
+        class Shape { constructor(name) { this.name = name; } area() { return 0; } describe() { return this.name + this.area(); } }
+        class Circle extends Shape { constructor(r) { super('circle'); this.r = r; } area() { return 3 * this.r * this.r; } }
+        class Square extends Shape { constructor(s) { super('square'); this.s = s; } area() { return this.s * this.s; } get side() { return this.s; } }
+        const shapes = [new Circle(2), new Square(3)];
+        const m = { alpha: 1, beta: 2, gamma: 3 };
+        let text = '';
+        for (const s of shapes) { text += s.describe(); }
+        for (const k of m) { text += k; }
+        const result = text + shapes[1].side + [1, 2, 3].map(x => x * 2).filter(x => x > 2).length;
+    "#;
+    let compile = |build: bool| {
+        let parsed = crate::napalm_front_main::parse("test.nap", source);
+        assert!(!parsed.has_errors(), "{:#?}", parsed.diagnostics);
+        let mut hir = Program::new();
+        let _manifest = napalm_builtin::install_hir_builtins(&mut hir);
+        let output = lower_module(&mut hir, "test.nap", source, "test", &parsed.module);
+        assert!(!output.has_errors(), "{:#?}", output.diagnostics);
+        let program = if build {
+            crate::napalm_build_pipeline::compile_program(&mut hir).unwrap()
+        } else {
+            compile_program(&mut hir).unwrap()
+        };
+        serde_json::to_value(&program).unwrap()
+    };
+    for build in [false, true] {
+        let (first, second) = (compile(build), compile(build));
+        let mut differences = Vec::new();
+        json_differences(&first, &second, String::new(), &mut differences, 12);
+        assert!(differences.is_empty(), "build={build}: two compilations differ:\n{}", differences.join("\n"));
+    }
+
+    // The CLI path: module graph (imports, prelude) plus the bootstrap manifest.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in ["scripts/reactive_bench.napalm", "lsp/scripts/parser_selfhost.napalm"] {
+        let compile = || {
+            let mut hir = Program::new();
+            let manifest = napalm_builtin::install_hir_builtins(&mut hir);
+            crate::napalm_modules::compile_module_graph(&mut hir, &root.join(file))
+                .unwrap_or_else(|_| panic!("{file} compiles"));
+            let program = crate::napalm_build_pipeline::compile_program(&mut hir).unwrap();
+            (serde_json::to_value(&program).unwrap(), serde_json::to_value(&manifest).unwrap())
+        };
+        let (first, second) = (compile(), compile());
+        let mut differences = Vec::new();
+        json_differences(&first.0, &second.0, "program".into(), &mut differences, 12);
+        json_differences(&first.1, &second.1, "manifest".into(), &mut differences, 12);
+        assert!(differences.is_empty(), "{file}: two compilations differ:\n{}", differences.join("\n"));
+    }
+}
+
 #[test]
 fn napalm_spread_and_destructuring_in_native_loops_with_gc() {
     run_napalm_checked(r#"

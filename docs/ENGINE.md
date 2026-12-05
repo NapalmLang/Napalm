@@ -237,6 +237,15 @@ The whole-function JIT lowers every quickened numeric site natively:
 
 Both used to stay runtime calls. That also blocked native self-recursion through them.
 
+### Host primitive and native calls
+
+The full primitive dispatcher (`execute_primitive_full`, ~140 arms) and the full native dispatcher (`invoke_native_builtin_full`) have stack frames of 6–8 KB. On Windows, any frame over one page pays `__chkstk` page probing on every call. Two small entries sit in front of them, and both keep frames under 300 B:
+
+- **`execute_primitive`:** answers only the common cases of the measured-hot primitives (`StringEq`/`Ne`, List iteration, `codePointAt`, subscripts, `count`, `push`, `!`, identity `==`). It never builds a `RuntimeError`. Anything else, every error and every slow path included, goes to the full dispatcher, which computes the same result from scratch.
+- **`invoke_native_builtin`:** routes `Bytes` natives and Map property reads and writes straight to their implementations.
+
+On the LSP parser (interpreter) that is ~40 M primitive calls; the parser runs 4–7% faster. `should_redirect_string_right_add` runs on every 1-argument builtin Invoke. It checks cheapest first: arity, then the argument's tag, then the interned `+` symbol, and only then the two heap lookups.
+
 ### Method dispatch caches
 
 Generic method invokes use compact polymorphic inline caches (PICs):

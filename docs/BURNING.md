@@ -28,6 +28,12 @@ The output lives beside the entry source, with its extension replaced by
 separate output files. `--build` precedes the source path. Arguments after the
 source path keep their existing `Process.args` meaning in normal execution.
 
+Builds are reproducible: the same sources produce a byte-identical artifact.
+Hash containers are seeded per instance, so no compiler stage may number
+methods, strings or other ids while iterating one. Such loops sort first.
+`napalm_compilation_is_deterministic` compiles single modules and module
+graphs twice and compares the results.
+
 Compilation errors retain exit code 1, usage errors 2, and file I/O errors 3.
 Success returns 0. Serialization finishes before the output file is opened, so
 compilation or serialization failures leave an existing artifact untouched.

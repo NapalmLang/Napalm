@@ -19,6 +19,44 @@ fn napalm_collections_join_separators_values_and_empty_slots() {
     "#, "true");
 }
 
+/// The hot primitives' fast paths (`execute_primitive`) answer only their
+/// common cases and leave everything else to the full dispatcher: negative
+/// and out-of-range indices, non-ASCII Strings, mixed-type equality, and every
+/// error (fractional indices, bad iterators) must behave exactly as before.
+#[test]
+fn napalm_collections_hot_primitive_fast_paths_keep_full_semantics() {
+    run_napalm(r#"
+        const xs = [10, 20, 30];
+        const out = [];
+        function add(v) { out.push(v); }
+        add(xs[0]); add(xs[2]); add(xs[-1]); add(xs[-3]); add(xs[3]); add(xs[-4]);
+        add("abc"[0]); add("abc"[-1]); add("abc"[3]); add("abc"[-4]); add("héllo"[1]); add("héllo"[-1]);
+        add("abc".codePointAt(1)); add("aé".codePointAt(1)); add("abc".codePointAt(-1)); add("abc".codePointAt(9));
+        add("a" == "a"); add("a" != "a"); add("a" == "b"); add("a" != "b"); add("a" == 1);
+        add(!true); add(!false);
+        add(xs.count); add([].isEmpty); add(xs.isEmpty);
+        let sum = 0;
+        for (const x of xs) { sum += x; }
+        add(sum);
+        const m = { a: 1, b: 2 };
+        let keys = "";
+        for (const k of m) { keys += k; }
+        add(keys);
+        const ys = [];
+        add(ys.push(7)); add(ys.push(8)); add(ys.count);
+        const caught = [];
+        try { xs[1.5]; } catch (e) { caught.push(e); }
+        try { "abc"[0.5]; } catch (e) { caught.push(e); }
+        try { "abc".codePointAt(0.5); } catch (e) { caught.push(e); }
+        try { xs.iteratorValue(7); } catch (e) { caught.push(e); }
+        try { xs.iteratorValue(0.5); } catch (e) { caught.push(e); }
+        const result = [out, caught];
+    "#, "[[10, 30, 30, 10, null, null, a, c, null, null, é, o, 98, 233, 99, null, true, false, false, true, \
+         false, false, true, 3, true, false, 60, a: 1b: 2, 1, 2, 2], [index must be an integer, \
+         index must be an integer, code point index must be an integer, index out of bounds, \
+         iterator must be an integer]]");
+}
+
 #[test]
 fn napalm_collections_list_slice_search_and_reorder() {
     run_napalm(r#"

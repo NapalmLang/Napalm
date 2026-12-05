@@ -2408,8 +2408,12 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
 
         // Public property names by slot: a declared `x: T` field is stored as
         // `_x` behind `x` accessors, so it is reported as `x`.
+        // Interned in slot order: `fields` is a hash map, and string ids are
+        // numbered in interning order (reproducible builds).
         let mut field_names = vec![ir::StringId(0); fields.len()];
-        for (name, slot) in &fields {
+        let mut by_slot: Vec<_> = fields.iter().collect();
+        by_slot.sort_unstable_by_key(|(_, slot)| slot.0);
+        for (name, slot) in by_slot {
             let public = name.strip_prefix('_').unwrap_or(name);
             field_names[slot.0 as usize] = self.program.intern_string(public);
         }
@@ -2515,6 +2519,11 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
             arity: 1,
         });
 
+        // A fixed order: the set's hasher is seeded per process, and symbols
+        // are numbered in interning order, so iterating it directly made every
+        // compilation of the same source number methods differently.
+        let mut keys: Vec<MethodKey> = keys.into_iter().collect();
+        keys.sort_unstable_by(|a, b| (a.name.as_str(), a.kind as u8, a.arity).cmp(&(b.name.as_str(), b.kind as u8, b.arity)));
         for key in keys {
             let symbol = self.program.intern_method(&key.name, key.kind, key.arity);
             self.symbols.methods.insert(key, symbol);
@@ -2551,7 +2560,10 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         // dedicated import lookup instead of overwriting string_ids: the program
         // may legitimately contain an ordinary string literal whose bytes equal
         // an import specifier, and that literal must preserve its source value.
-        for (source_spelling, canonical) in &self.options.import_map {
+        // Sorted: the map's hasher is seeded per instance (reproducible builds).
+        let mut imports: Vec<_> = self.options.import_map.iter().collect();
+        imports.sort_unstable();
+        for (source_spelling, canonical) in imports {
             let id = self.program.intern_string(canonical);
             self.string_ids.insert(canonical.to_compact_string(), id);
             self.import_ids.insert(source_spelling.to_compact_string(), id);

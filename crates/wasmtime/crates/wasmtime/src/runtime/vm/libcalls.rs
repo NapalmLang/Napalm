@@ -61,7 +61,9 @@ use crate::runtime::store::{Asyncness, InstanceId, StoreOpaque};
 use crate::runtime::vm::VMGcRef;
 #[cfg(all(feature = "gc", feature = "stack-switching"))]
 use crate::runtime::vm::provenance::VmPtr;
-use crate::runtime::vm::{self, HostResultHasUnwindSentinel, VMStore, f32x4, f64x2, i8x16};
+use crate::runtime::vm::{
+    self, HostResultHasUnwindSentinel, VMStore, f32x4, f64x2, i8x16, with_call_hooks,
+};
 #[cfg(all(feature = "gc", feature = "stack-switching"))]
 use crate::vm::vmcontext::VMRawContObj;
 use core::convert::Infallible;
@@ -69,7 +71,8 @@ use core::convert::Infallible;
 use core::time::Duration;
 use wasmtime_core::math::WasmFloat;
 use wasmtime_environ::{
-    CompiledTrap, DefinedMemoryIndex, DefinedTableIndex, PassiveElemIndex, TableIndex, Trap,
+    CompiledTrap, DefinedMemoryIndex, DefinedTableIndex, PassiveElemIndex, RrCallKind, TableIndex,
+    Trap,
 };
 #[cfg(feature = "wmemcheck")]
 use wasmtime_wmemcheck::AccessError::{
@@ -261,6 +264,12 @@ fn memory_grow(
             .await?
             .map(|size_in_bytes| AllocationSize(size_in_bytes >> page_size_log2));
 
+        // Whether growth fails depends on the host, so replay must reproduce
+        // the failure, but the trace does not represent it yet.
+        if result.is_none() {
+            store.rr.poison("failed guest memory growth");
+        }
+
         Ok(result)
     })?
 }
@@ -302,24 +311,84 @@ unsafe impl HostResultHasUnwindSentinel for Option<AllocationSize> {
     }
 }
 
+/// Return value of `table_grow`, configured to be pretty much just an
+/// `Option<AllocationSize>` except that built-in call hooks are disabled and
+/// they're manually managed below.
+struct TableGrowResult(Option<AllocationSize>);
+
+unsafe impl HostResultHasUnwindSentinel for TableGrowResult {
+    type Abi = <Option<AllocationSize> as HostResultHasUnwindSentinel>::Abi;
+    const SENTINEL: Self::Abi = <Option<AllocationSize> as HostResultHasUnwindSentinel>::SENTINEL;
+    const CALL_HOOKS: bool = false;
+
+    fn into_abi(self) -> Self::Abi {
+        self.0.into_abi()
+    }
+}
+
 /// Implementation of `table.grow`.
 unsafe fn table_grow(
     store: &mut dyn VMStore,
     instance: InstanceId,
     defined_table_index: u32,
     delta: u64,
-) -> Result<Option<AllocationSize>> {
+) -> Result<TableGrowResult> {
     let defined_table_index = DefinedTableIndex::from_u32(defined_table_index);
-    let (mut limiter, store) = store.resource_limiter_and_store_opaque();
-    let limiter = limiter.as_mut();
-    block_on!(store, async |store, _| unsafe {
-        let result = store
-            .instance_mut(instance)
-            .defined_table_grow(defined_table_index, limiter, delta)
-            .await?
-            .map(AllocationSize);
-        Ok(result)
-    })?
+
+    // Note that call hooks are manually managed here as the `TableGrowResult`
+    // return value disables auto management. This is done because after growth
+    // succeeds below it's required that wasm executes to actually fill in
+    // tables (e.g. in the case of non-nullable tables). Note that call hooks
+    // are required here because an async resource limiter might `await` here
+    // and the `block_on!` will yield back to the host meaning hooks need
+    // running for hosts to have a consistent view.
+    //
+    // Here this just checks that table growth is allowed to happen an proceed
+    // before actually performing it below.
+    //
+    // SAFETY: all local variables are `Send` and this function as a libcall is
+    // prepared to be suspended here (see the `block_on!` macro and usage in
+    // this file too).
+    let new_size = unsafe {
+        with_call_hooks(store, |store| {
+            let (mut limiter, store) = store.resource_limiter_and_store_opaque();
+            let limiter = limiter.as_mut();
+            block_on!(store, async |store, _| {
+                store
+                    .instance_mut(instance)
+                    .defined_table_grow_check(defined_table_index, limiter, delta)
+                    .await
+            })?
+        })?
+    };
+
+    // Next actually resize the table.
+    let result = match new_size {
+        Some(new_size) => {
+            let (mut limiter, store) = store.resource_limiter_and_store_opaque();
+            // SAFETY: compiled code fills in the new elements after this
+            // libcall returns.
+            unsafe {
+                store.instance_mut(instance).defined_table_grow_unchecked(
+                    defined_table_index,
+                    limiter.as_mut(),
+                    new_size,
+                )?
+            }
+        }
+        None => None,
+    };
+
+    // NB: from this point onwards this function must return successfully and
+    // cannot fail. Call hooks being explicitly disabled as part of
+    // `TableGrowResult` is part of that.
+
+    // Whether growth fails depends on the host, so replay must reproduce the
+    // failure, but the trace does not represent it yet.
+    if result.is_none() {
+        store.rr.poison("failed guest table growth");
+    }
+    Ok(TableGrowResult(result.map(AllocationSize)))
 }
 
 fn passive_elem_segment_len(
@@ -420,17 +489,14 @@ fn table_get_lazy_init_func_ref(
 fn drop_gc_ref(store: &mut dyn VMStore, _instance: InstanceId, gc_ref: u32) {
     log::trace!("libcalls::drop_gc_ref({gc_ref:#x})");
     let gc_ref = VMGcRef::from_raw_u32(gc_ref).expect("non-null VMGcRef");
-    store
-        .store_opaque_mut()
-        .unwrap_gc_store_mut()
-        .drop_gc_ref(gc_ref);
+    store.unwrap_gc_store_mut().drop_gc_ref(gc_ref);
 }
 
 /// Force a DRC GC cycle.
 #[cfg(feature = "gc-drc")]
 #[inline]
 fn force_gc(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
-    let store = store.store_opaque_mut();
+    let store = &mut **store;
     block_on!(store, async |store, asyncness| {
         store.gc(None, None, None, asyncness).await?;
         Ok::<(), Error>(())
@@ -520,7 +586,7 @@ fn gc_alloc_raw(
 
     // Fast path: when the GC store already exists, try to allocate directly to
     // skip the async/fiber machinery.
-    let opaque = store.store_opaque_mut();
+    let opaque = &mut **store;
     if let Some(gc_store) = opaque.try_gc_store_mut() {
         if let Ok(gc_ref) = gc_store.alloc_raw(header, layout)? {
             let raw = gc_store.expose_gc_ref_to_wasm(gc_ref)?;
@@ -557,7 +623,7 @@ unsafe fn intern_func_ref_for_gc_heap(
     use crate::{store::AutoAssertNoGc, vm::SendSyncPtr};
     use core::ptr::NonNull;
 
-    let mut store = AutoAssertNoGc::new(store.store_opaque_mut());
+    let mut store = AutoAssertNoGc::new(&mut **store);
 
     let func_ref = func_ref.cast::<VMFuncRef>();
     let func_ref = NonNull::new(func_ref).map(SendSyncPtr::new);
@@ -587,7 +653,7 @@ fn get_interned_func_ref(
     use crate::store::AutoAssertNoGc;
     use wasmtime_environ::{ModuleInternedTypeIndex, packed_option::ReservedValue};
 
-    let store = AutoAssertNoGc::new(store.store_opaque_mut());
+    let store = AutoAssertNoGc::new(&mut **store);
 
     let func_ref_id = match FuncRefTableId::from_raw(func_ref_id) {
         Some(id) => id,
@@ -626,7 +692,7 @@ unsafe fn intern_contref_for_gc_heap(
 ) -> Result<u32> {
     use crate::store::AutoAssertNoGc;
 
-    let mut store = AutoAssertNoGc::new(store.store_opaque_mut());
+    let mut store = AutoAssertNoGc::new(&mut **store);
     let contobj = unsafe { crate::vm::VMContObj::from_raw_parts(contref, revision.addr()) };
     let id = unsafe { store.require_gc_store_mut()?.cont_ref_table.intern(contobj) };
     Ok(id)
@@ -646,7 +712,7 @@ unsafe fn get_interned_contref(
     use crate::store::AutoAssertNoGc;
     use core::ptr::NonNull;
 
-    let store = AutoAssertNoGc::new(store.store_opaque_mut());
+    let store = AutoAssertNoGc::new(&mut **store);
     let contobj = store.unwrap_gc_store().cont_ref_table.get(contref_id)?;
     let raw = match contobj {
         Some(contobj) => VMRawContObj {
@@ -733,7 +799,7 @@ fn memory_atomic_wait64(
 
 // Hook for when an instance runs out of fuel.
 fn out_of_gas(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
-    block_on!(store, async |store, _| {
+    let result = block_on!(store, async |store, _| {
         if !store.refuel() {
             return Err(Trap::OutOfFuel.into());
         }
@@ -742,7 +808,15 @@ fn out_of_gas(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
             store.yield_now().await;
         }
         Ok(())
-    })?
+    })
+    .and_then(|r| r);
+    // Running out of fuel, or being cancelled while yielding, stops the guest
+    // at a point between two of its calls to or returns from the host, which
+    // the trace cannot represent.
+    if result.is_err() {
+        store.rr.poison("guest execution stopping at a fuel check");
+    }
+    result
 }
 
 // Hook for when an instance observes that the epoch has changed.
@@ -756,7 +830,7 @@ fn new_epoch(store: &mut dyn VMStore, _instance: InstanceId) -> Result<NextEpoch
     }
 
     let update_deadline = store.new_epoch_updated_deadline()?;
-    block_on!(store, async move |store, asyncness| {
+    let result = block_on!(store, async move |store, asyncness| {
         #[cfg(not(feature = "async"))]
         let _ = asyncness;
 
@@ -795,7 +869,17 @@ fn new_epoch(store: &mut dyn VMStore, _instance: InstanceId) -> Result<NextEpoch
         // the Wasm code doesn't have to reload it.
         store.set_epoch_deadline(delta);
         Ok(NextEpoch(store.get_epoch_deadline()))
-    })?
+    })
+    .and_then(|r| r);
+    // An epoch interruption trap, or cancellation while yielding, stops the
+    // guest at a point between two of its calls to or returns from the host,
+    // which the trace cannot represent.
+    if result.is_err() {
+        store
+            .rr
+            .poison("guest execution stopping at an epoch check");
+    }
+    result
 }
 
 struct NextEpoch(u64);
@@ -996,28 +1080,18 @@ fn i8x16_swizzle(_store: &mut dyn VMStore, _instance: InstanceId, a: i8x16, b: i
         // index, rather than the x86 pshufb semantics, since Wasmtime uses
         // this to implement `i8x16.swizzle`.
         let select = |arr: &[u8; 16], byte: u8| {
-            if byte >= 16 { 0x00 } else { arr[byte as usize] }
+            // Safety: arr is known to have a size of 16,
+            //         and (byte & 0xf) = (byte % 16) < 16
+            let index = byte & 0xf;
+            core::hint::select_unpredictable(
+                byte != index,
+                0x00,
+                *arr.get_unchecked(index as usize),
+            )
         };
 
         U {
-            mem: [
-                select(&a, b[0]),
-                select(&a, b[1]),
-                select(&a, b[2]),
-                select(&a, b[3]),
-                select(&a, b[4]),
-                select(&a, b[5]),
-                select(&a, b[6]),
-                select(&a, b[7]),
-                select(&a, b[8]),
-                select(&a, b[9]),
-                select(&a, b[10]),
-                select(&a, b[11]),
-                select(&a, b[12]),
-                select(&a, b[13]),
-                select(&a, b[14]),
-                select(&a, b[15]),
-            ],
+            mem: core::array::from_fn(move |i| select(&a, b[i])),
         }
         .reg
     }
@@ -1051,34 +1125,21 @@ fn i8x16_shuffle(
         // index, rather than the x86 pshufb semantics, since Wasmtime uses
         // this to implement `i8x16.shuffle`.
         let select = |arr: &[[u8; 16]; 2], byte: u8| {
-            if byte >= 32 {
-                0x00
-            } else if byte >= 16 {
-                arr[1][byte as usize - 16]
-            } else {
-                arr[0][byte as usize]
-            }
+            // Safety: arr is known to have a byte count of 32,
+            //         and (byte & 0x1f) = (byte % 32) < 32
+            let index = byte & 0x1f;
+            core::hint::select_unpredictable(
+                byte != index,
+                0x00,
+                // [[u8; 16]; 2] will be laid out as arr[0] then arr[1] directly in memory
+                // so index directly into arr at the index, index >= 16 indexes into arr[1]
+                // and index < 16 index into arr[0]
+                *arr.as_ptr().cast::<u8>().add(index as usize),
+            )
         };
 
         U {
-            mem: [
-                select(&ab, c[0]),
-                select(&ab, c[1]),
-                select(&ab, c[2]),
-                select(&ab, c[3]),
-                select(&ab, c[4]),
-                select(&ab, c[5]),
-                select(&ab, c[6]),
-                select(&ab, c[7]),
-                select(&ab, c[8]),
-                select(&ab, c[9]),
-                select(&ab, c[10]),
-                select(&ab, c[11]),
-                select(&ab, c[12]),
-                select(&ab, c[13]),
-                select(&ab, c[14]),
-                select(&ab, c[15]),
-            ],
+            mem: core::array::from_fn(move |i| select(&ab, c[i])),
         }
         .reg
     }
@@ -1095,6 +1156,21 @@ fn i8x16_shuffle(
     unreachable!()
 }
 
+#[inline(always)]
+fn canonical_f32(val: f32) -> f32 {
+    core::hint::select_unpredictable(val.is_nan(), f32::NAN, val)
+}
+
+#[inline(always)]
+fn canonical_f64(val: f64) -> f64 {
+    core::hint::select_unpredictable(val.is_nan(), f64::NAN, val)
+}
+
+// The FMA intrinsics are used when the target has no native FMA, to provide
+// the deterministic semantics of relaxed SIMD's `madd`/`nmadd`. NaN results
+// are canonical, like those of the rounding intrinsics above, so that they
+// match the native lowering's under NaN canonicalization, as record/replay
+// requires.
 fn fma_f32x4(
     _store: &mut dyn VMStore,
     _instance: InstanceId,
@@ -1113,12 +1189,7 @@ fn fma_f32x4(
         let z = U { reg: z }.mem;
 
         U {
-            mem: [
-                x[0].wasm_mul_add(y[0], z[0]),
-                x[1].wasm_mul_add(y[1], z[1]),
-                x[2].wasm_mul_add(y[2], z[2]),
-                x[3].wasm_mul_add(y[3], z[3]),
-            ],
+            mem: core::array::from_fn(move |i| canonical_f32(x[i].wasm_mul_add(y[i], z[i]))),
         }
         .reg
     }
@@ -1142,7 +1213,7 @@ fn fma_f64x2(
         let z = U { reg: z }.mem;
 
         U {
-            mem: [x[0].wasm_mul_add(y[0], z[0]), x[1].wasm_mul_add(y[1], z[1])],
+            mem: core::array::from_fn(move |i| canonical_f64(x[i].wasm_mul_add(y[i], z[i]))),
         }
         .reg
     }
@@ -1166,6 +1237,13 @@ fn raise(store: &mut dyn VMStore, _instance: InstanceId) {
     // already been entered. It's a dynamic safety precondition that the trap
     // information has already been arranged to be present.
     unsafe { crate::runtime::vm::traphandlers::raise_preexisting_trap(store) }
+}
+
+/// Records a stack-overflow trap, which the trampoline then raises.
+///
+/// See the `stack_overflow` builtin's documentation for how this is reached.
+fn stack_overflow(_store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
+    Err(Trap::StackOverflow.into())
 }
 
 // Builtins for continuations. These are thin wrappers around the
@@ -1271,7 +1349,7 @@ fn watched_write(
     len: u64,
     value: Option<u128>,
 ) -> Result<()> {
-    let opaque = store.store_opaque_mut();
+    let opaque = &mut **store;
     let store_id = opaque.id();
     let memory = match opaque
         .instance_mut(instance)
@@ -1305,6 +1383,42 @@ fn watched_write(
     }
     let _ = (bits, value);
     Ok(())
+}
+
+/// Records a call across the guest boundary, for the trampolines of
+/// record/replay engines while their store records.
+fn rr_enter(
+    store: &mut dyn VMStore,
+    _instance: InstanceId,
+    func: *mut u8,
+    values: *mut u8,
+    kind: u8,
+) -> Result<u32> {
+    let func = core::ptr::NonNull::new(func.cast()).unwrap();
+    let Some(kind) = RrCallKind::from_u8(kind) else {
+        bail_bug!("invalid record/replay call kind");
+    };
+    // SAFETY: trampolines pass the callee's live function reference, which the
+    // store owns, and its initialized arguments.
+    unsafe { store.rr_enter(func, values.cast(), kind) }
+}
+
+/// Records the return of a call from `rr_enter`.
+fn rr_leave(
+    store: &mut dyn VMStore,
+    _instance: InstanceId,
+    call: u32,
+    values: *mut u8,
+    kind: u8,
+    succeeded: u8,
+) -> Result<()> {
+    let Some(kind) = RrCallKind::from_u8(kind) else {
+        bail_bug!("invalid record/replay call kind");
+    };
+    // SAFETY: trampolines pass the ID that `rr_enter` returned for this call
+    // and the initialized results of successful calls, and the error of failed
+    // calls is pending in TLS.
+    unsafe { store.rr_leave(call, values.cast(), kind, succeeded != 0) }
 }
 
 fn breakpoint(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {

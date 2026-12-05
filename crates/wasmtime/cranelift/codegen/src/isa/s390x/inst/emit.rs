@@ -1,6 +1,6 @@
 //! S390x ISA: binary code emission.
 
-use crate::ir::{self, LibCall, MemFlagsData, TrapCode};
+use crate::ir::{LibCall, MemFlagsData, TrapCode};
 use crate::isa::CallConv;
 use crate::isa::s390x::abi::REG_SAVE_AREA_SIZE;
 use crate::isa::s390x::inst::*;
@@ -231,7 +231,7 @@ pub fn mem_emit(
     opcode_rxy: Option<u16>,
     opcode_ril: Option<u16>,
     add_trap: bool,
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
 ) {
@@ -274,12 +274,12 @@ pub fn mem_emit(
             );
         }
         &MemArg::Label { target } => {
-            sink.use_label_at_offset(sink.cur_offset(), target, LabelUse::BranchRIL);
+            let use_offset = sink.cur_offset();
+            sink.use_label_at_offset(use_offset, target, LabelUse::BranchRIL);
             put(sink, &enc_ril_b(opcode_ril.unwrap(), rd, 0));
         }
         &MemArg::Constant { constant } => {
-            let target = sink.get_label_for_constant(constant);
-            sink.use_label_at_offset(sink.cur_offset(), target, LabelUse::BranchRIL);
+            sink.use_constant(sink.cur_offset() + 2, constant, Reloc::S390xPCRel32Dbl, 2);
             put(sink, &enc_ril_b(opcode_ril.unwrap(), rd, 0));
         }
         &MemArg::Symbol {
@@ -305,7 +305,7 @@ pub fn mem_rs_emit(
     opcode_rs: Option<u16>,
     opcode_rsy: Option<u16>,
     add_trap: bool,
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
 ) {
@@ -356,7 +356,7 @@ pub fn mem_imm8_emit(
     opcode_si: u16,
     opcode_siy: u16,
     add_trap: bool,
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
 ) {
@@ -403,7 +403,7 @@ pub fn mem_imm16_emit(
     mem: &MemArg,
     opcode_sil: u16,
     add_trap: bool,
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
 ) {
@@ -445,7 +445,7 @@ pub fn mem_vrx_emit(
     opcode: u16,
     m3: u8,
     add_trap: bool,
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
 ) {
@@ -1398,15 +1398,16 @@ pub struct EmitState {
     /// for functions using the tail-call ABI.
     pub(crate) incoming_args_size: u32,
 
-    /// The user stack map for the upcoming instruction, as provided to
-    /// `pre_safepoint()`.
-    user_stack_map: Option<ir::UserStackMap>,
+    /// Tracks user stack maps for safepoint instructions.
+    stack_maps: StackMapEmitter<Inst>,
 
     /// Only used during fuzz-testing. Otherwise, it is a zero-sized struct and
     /// optimized away at compiletime. See [cranelift_control].
     ctrl_plane: ControlPlane,
 
     frame_layout: FrameLayout,
+
+    post_call_debug_tag_offset: Option<CodeOffset>,
 }
 
 impl MachInstEmitState<Inst> for EmitState {
@@ -1420,14 +1421,15 @@ impl MachInstEmitState<Inst> for EmitState {
             nominal_sp_offset: 0,
             outgoing_sp_offset: 0,
             incoming_args_size,
-            user_stack_map: None,
+            stack_maps: StackMapEmitter::default(),
             ctrl_plane,
             frame_layout: abi.frame_layout().clone(),
+            post_call_debug_tag_offset: None,
         }
     }
 
-    fn pre_safepoint(&mut self, user_stack_map: Option<ir::UserStackMap>) {
-        self.user_stack_map = user_stack_map;
+    fn stack_map_emitter(&mut self) -> &mut StackMapEmitter<Inst> {
+        &mut self.stack_maps
     }
 
     fn ctrl_plane_mut(&mut self) -> &mut ControlPlane {
@@ -1441,15 +1443,9 @@ impl MachInstEmitState<Inst> for EmitState {
     fn frame_layout(&self) -> &FrameLayout {
         &self.frame_layout
     }
-}
 
-impl EmitState {
-    fn take_stack_map(&mut self) -> Option<ir::UserStackMap> {
-        self.user_stack_map.take()
-    }
-
-    fn clear_post_insn(&mut self) {
-        self.user_stack_map = None;
+    fn post_call_debug_tag_offset_mut(&mut self) -> &mut Option<CodeOffset> {
+        &mut self.post_call_debug_tag_offset
     }
 }
 
@@ -1468,7 +1464,7 @@ impl MachInstEmit for Inst {
     type State = EmitState;
     type Info = EmitInfo;
 
-    fn emit(&self, sink: &mut MachBuffer<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
+    fn emit(&self, sink: &mut MachBuffers<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
         self.emit_with_alloc_consumer(sink, emit_info, state)
     }
 
@@ -1480,7 +1476,7 @@ impl MachInstEmit for Inst {
 impl Inst {
     fn emit_with_alloc_consumer(
         &self,
-        sink: &mut MachBuffer<Inst>,
+        sink: &mut MachBuffers<Inst>,
         emit_info: &EmitInfo,
         state: &mut EmitState,
     ) {
@@ -2276,11 +2272,8 @@ impl Inst {
 
                             // If CC 1, branch to larger than
                             let opcode = 0xc04; // BCRL
-                            sink.use_label_at_offset(
-                                sink.cur_offset(),
-                                lg_label,
-                                LabelUse::BranchRIL,
-                            );
+                            let use_offset = sink.cur_offset();
+                            sink.use_label_at_offset(use_offset, lg_label, LabelUse::BranchRIL);
                             put(sink, &enc_ril_c(opcode, 4, 0));
 
                             // If CC not 1, write new value
@@ -2305,8 +2298,9 @@ impl Inst {
 
                             // Now jump past the other branch
                             let opcode = 0xc04; // BCRL
+                            let use_offset = sink.cur_offset();
                             sink.use_label_at_offset(
-                                sink.cur_offset(),
+                                use_offset,
                                 cmp_end_label,
                                 LabelUse::BranchRIL,
                             );
@@ -2370,7 +2364,8 @@ impl Inst {
 
                 // If the comparison was not equal, try again
                 let opcode = 0xc04; // BCRL
-                sink.use_label_at_offset(sink.cur_offset(), loop_label, LabelUse::BranchRIL);
+                let use_offset = sink.cur_offset();
+                sink.use_label_at_offset(use_offset, loop_label, LabelUse::BranchRIL);
                 put(sink, &enc_ril_c(opcode, 4, 0));
             }
             &Inst::Loop { ref body, cond } => {
@@ -2387,11 +2382,8 @@ impl Inst {
                         // Replace a CondBreak with a branch to done_label.
                         &Inst::CondBreak { cond } => {
                             let opcode = 0xc04; // BCRL
-                            sink.use_label_at_offset(
-                                sink.cur_offset(),
-                                done_label,
-                                LabelUse::BranchRIL,
-                            );
+                            let use_offset = sink.cur_offset();
+                            sink.use_label_at_offset(use_offset, done_label, LabelUse::BranchRIL);
                             put(sink, &enc_ril_c(opcode, cond.bits(), 0));
                         }
                         _ => inst.emit_with_alloc_consumer(sink, emit_info, state),
@@ -2399,7 +2391,8 @@ impl Inst {
                 }
 
                 let opcode = 0xc04; // BCRL
-                sink.use_label_at_offset(sink.cur_offset(), loop_label, LabelUse::BranchRIL);
+                let use_offset = sink.cur_offset();
+                sink.use_label_at_offset(use_offset, loop_label, LabelUse::BranchRIL);
                 put(sink, &enc_ril_c(opcode, cond.bits(), 0));
 
                 // Emit label at the end of the loop.
@@ -2743,7 +2736,7 @@ impl Inst {
             } => {
                 // Helper: emit  BRAS %r1, 12 ; .8byte <reloc> ; LG rd, 0(%r1)
                 let mut emit_bras_literal =
-                    |sink: &mut MachBuffer<Inst>,
+                    |sink: &mut MachBuffers<Inst>,
                      reloc: Reloc,
                      name: &ExternalName,
                      addend: i64| {
@@ -3786,11 +3779,11 @@ impl Inst {
                         &enc_rr(opcode, link.to_reg(), *reg)
                     }
                 };
-                if let Some(s) = state.take_stack_map() {
-                    let offset = sink.cur_offset() + enc.len() as u32;
-                    sink.push_user_stack_map(state, offset, s);
-                }
                 put(sink, enc);
+                if let Some(s) = state.stack_maps.take(sink) {
+                    let offset = sink.cur_offset();
+                    state.stack_maps.push(sink, &state.frame_layout, offset, s);
+                }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
                     sink.add_try_call_site(
@@ -3800,12 +3793,14 @@ impl Inst {
                 } else {
                     sink.add_call_site();
                 }
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
                 state.nominal_sp_offset -= info.callee_pop_size;
                 assert_eq!(state.nominal_sp_offset, 0);
 
                 if info.patchable {
-                    sink.add_patchable_call_site(sink.cur_offset() - start);
+                    let call_len = sink.cur_offset() - start;
+                    sink.add_patchable_call_site(call_len);
                 } else {
                     state.outgoing_sp_offset = info.callee_pop_size;
                     for inst in S390xMachineDeps::gen_retval_loads(info) {
@@ -3864,6 +3859,7 @@ impl Inst {
 
                 put(sink, &enc_ril_b(opcode, gpr(14), 0));
                 sink.add_call_site();
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
             }
             &Inst::Args { .. } => {}
             &Inst::Rets { .. } => {}
@@ -3940,7 +3936,8 @@ impl Inst {
 
                 // Branch to the default target if the given default condition is true.
                 let opcode = 0xc04; // BCRL
-                sink.use_label_at_offset(sink.cur_offset(), default, LabelUse::BranchRIL);
+                let use_offset = sink.cur_offset();
+                sink.use_label_at_offset(use_offset, default, LabelUse::BranchRIL);
                 put(sink, &enc_ril_c(opcode, default_cond.bits(), 0));
 
                 // Set temp register to address of jump table.
@@ -3981,6 +3978,22 @@ impl Inst {
                 }
             }
 
+            Inst::StackLimitJump { limit, handler } => {
+                // Generate the following code:
+                //         clgr  %r15, limit
+                //         jgle  handler        ;; `%r15 <= limit`: overflow; tail call
+                Inst::CmpRR {
+                    op: CmpOp::CmpL64,
+                    rn: stack_reg(),
+                    rm: *limit,
+                }
+                .emit(sink, emit_info, state);
+                let opcode = 0xc04; // BCRL
+                let cond = Cond::from_intcc(crate::ir::condcodes::IntCC::UnsignedLessThanOrEqual);
+                let offset = sink.cur_offset() + 2;
+                sink.add_reloc_at_offset(offset, Reloc::S390xPLTRel32Dbl, &**handler, 2);
+                put(sink, &enc_ril_c(opcode, cond.bits(), 0));
+            }
             Inst::StackProbeLoop {
                 probe_count,
                 guard_size,
@@ -4007,7 +4020,8 @@ impl Inst {
 
                 // brct PROBE_COUNT, LOOP_START
                 let opcode = 0xa76; // BRCT
-                sink.use_label_at_offset(sink.cur_offset(), loop_start, LabelUse::BranchRI);
+                let use_offset = sink.cur_offset();
+                sink.use_label_at_offset(use_offset, loop_start, LabelUse::BranchRI);
                 put(sink, &enc_ri_b(opcode, probe_count.to_reg(), 0));
             }
 
@@ -4029,7 +4043,5 @@ impl Inst {
                 // Nothing.
             }
         }
-
-        state.clear_post_insn();
     }
 }

@@ -10,7 +10,6 @@ mod call_hook;
 mod cli_tests;
 mod compile_time_builtins;
 mod component_model;
-mod constant_pool;
 mod coredump;
 mod cross_engine;
 mod custom_code_memory;
@@ -54,6 +53,8 @@ mod piped_tests;
 mod pooling_allocator;
 mod profiling;
 mod pulley;
+#[cfg(feature = "rr")]
+mod record_replay;
 mod relocs;
 mod stack_creator;
 mod stack_overflow;

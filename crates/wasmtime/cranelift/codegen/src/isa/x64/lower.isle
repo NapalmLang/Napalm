@@ -200,6 +200,35 @@
                    (result MultiReg (with_flags_chained lo_inst hi_inst of_inst)))
                   (multi_reg_to_pair_and_single result)))))
 
+;;;; Add with carry-in and subtract with borrow-in ;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; NEG sets CF iff the entire input byte is nonzero, as required by CLIF.
+(decl carry_in_flags (Value) ProducesFlags)
+(rule (carry_in_flags input)
+      (asm_produce_flags_side_effect (x64_neg_raw $I8 input)))
+
+(decl lower_carry_op (bool Value AssemblerOutputs CC) InstOutput)
+(rule (lower_carry_op false input arith _)
+      (output_pair (with_flags (carry_in_flags input) (asm_consumes_flags_returns_gpr arith))
+                   (value_regs_invalid)))
+(rule (lower_carry_op true input arith cc)
+      (carry_op_results (with_flags_chained (carry_in_flags input)
+                                            (asm_chain_flags arith)
+                                            (x64_setcc cc))))
+
+(decl carry_op_results (MultiReg) InstOutput)
+(rule (carry_op_results (MultiReg.Two result flag))
+      (output_pair result flag))
+
+(rule (lower i @ (uadd_overflow_cin (fits_in_64 ty) x y c))
+      (lower_carry_op (second_result_used i) c (x64_adc_raw ty x y) (CC.B)))
+(rule (lower i @ (sadd_overflow_cin (fits_in_64 ty) x y c))
+      (lower_carry_op (second_result_used i) c (x64_adc_raw ty x y) (CC.O)))
+(rule (lower i @ (usub_overflow_bin (fits_in_64 ty) x y b))
+      (lower_carry_op (second_result_used i) b (x64_sbb_raw ty x y) (CC.B)))
+(rule (lower i @ (ssub_overflow_bin (fits_in_64 ty) x y b))
+      (lower_carry_op (second_result_used i) b (x64_sbb_raw ty x y) (CC.O)))
+
 ;;;; Rules for `uadd_overflow` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; The flags output of a `uadd_overflow` that is not demanded as a materialized
@@ -1276,12 +1305,12 @@
 (rule (lower (ineg $I64X2 x))
       (x64_psubq (imm $I64X2 0) x))
 
-;;;; Rules for `avg_round` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;; Rules for `uavg_round` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule (lower (avg_round (multi_lane 8 16) x y))
+(rule (lower (uavg_round (multi_lane 8 16) x y))
       (x64_pavgb x y))
 
-(rule (lower (avg_round (multi_lane 16 8) x y))
+(rule (lower (uavg_round (multi_lane 16 8) x y))
       (x64_pavgw x y))
 
 ;;;; Rules for `imul` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -1383,7 +1412,18 @@
 
 ;; SSE.
 
-;; (No i8x16 multiply.)
+;; Use word multiplies for the even and odd bytes. The low byte of each
+;; word product depends only on the low bytes of its inputs.
+(rule (lower (imul (multi_lane 8 16) x y))
+      ;; Both inputs are used twice, so neither may be sunk into PMULLW.
+      (let ((x Xmm x)
+            (y Xmm y)
+            (even Xmm (x64_pmullw x y))
+            (x_odd Xmm (x64_psrlw x (xmi_imm 8)))
+            (y_odd Xmm (x64_psrlw y (xmi_imm 8)))
+            (odd Xmm (x64_psllw (x64_pmullw x_odd y_odd) (xmi_imm 8)))
+            (mask XmmMem128 (emit_xmm_mem_128_le_const 0x00ff_00ff_00ff_00ff_00ff_00ff_00ff_00ff)))
+        (x64_por (x64_pand even mask) odd)))
 
 (rule (lower (imul (multi_lane 16 8) x y))
       (x64_pmullw x y))
@@ -1464,14 +1504,34 @@
             (hi Xmm (x64_pmulhw x2 y2)))
         (x64_punpckhwd lo hi)))
 
+;; Helper to prepare an `i32x4` operand for `pmuldq`/`pmuludq` (which multiply
+;; lanes 0 and 2). When the operand is a 32-bit `splat` (including through up to
+;; two no-op XMM-to-XMM `bitcast`s, such as the `i32x4 -> i8x16 -> i32x4`
+;; roundtrips emitted for Wasm `v128` locals), all four 32-bit lanes are
+;; identical so the `pshufd` is redundant.
+(decl x64_pshufd_i32x4 (Value u8) Xmm)
+(rule 0 (x64_pshufd_i32x4 val imm)
+        (x64_pshufd val imm))
+(rule 1 (x64_pshufd_i32x4 val @ (splat (multi_lane 32 4) _) _imm)
+        val)
+(rule 1 (x64_pshufd_i32x4 val @ (bitcast (is_xmm_type _) _
+                                         (splat (multi_lane 32 4) _))
+                          _imm)
+        val)
+(rule 1 (x64_pshufd_i32x4 val @ (bitcast (is_xmm_type _) _
+                                         (bitcast (is_xmm_type _) _
+                                                  (splat (multi_lane 32 4) _)))
+                          _imm)
+        val)
+
 ;; Special case for `i64x2.extmul_high_i32x4_s`.
 (rule 1 (lower (imul (multi_lane 64 2) (swiden_high _ (and (value_type (multi_lane 32 4))
                                                x))
                              (swiden_high _ (and (value_type (multi_lane 32 4))
                                                y))))
       (if-let true (has_sse41))
-      (let ((x2 Xmm (x64_pshufd x 0xFA))
-            (y2 Xmm (x64_pshufd y 0xFA)))
+      (let ((x2 Xmm (x64_pshufd_i32x4 x 0xFA))
+            (y2 Xmm (x64_pshufd_i32x4 y 0xFA)))
         (x64_pmuldq x2 y2)))
 
 ;; Special case for `i32x4.extmul_low_i16x8_s`.
@@ -1491,8 +1551,8 @@
                              (swiden_low _ (and (value_type (multi_lane 32 4))
                                               y))))
       (if-let true (has_sse41))
-      (let ((x2 Xmm (x64_pshufd x 0x50))
-            (y2 Xmm (x64_pshufd y 0x50)))
+      (let ((x2 Xmm (x64_pshufd_i32x4 x 0x50))
+            (y2 Xmm (x64_pshufd_i32x4 y 0x50)))
         (x64_pmuldq x2 y2)))
 
 ;; Special case for `i32x4.extmul_high_i16x8_u`.
@@ -1511,8 +1571,8 @@
                                                x))
                              (uwiden_high _ (and (value_type (multi_lane 32 4))
                                                y))))
-      (let ((x2 Xmm (x64_pshufd x 0xFA))
-            (y2 Xmm (x64_pshufd y 0xFA)))
+      (let ((x2 Xmm (x64_pshufd_i32x4 x 0xFA))
+            (y2 Xmm (x64_pshufd_i32x4 y 0xFA)))
         (x64_pmuludq x2 y2)))
 
 ;; Special case for `i32x4.extmul_low_i16x8_u`.
@@ -1531,8 +1591,8 @@
                                               x))
                              (uwiden_low _ (and (value_type (multi_lane 32 4))
                                               y))))
-      (let ((x2 Xmm (x64_pshufd x 0x50))
-            (y2 Xmm (x64_pshufd y 0x50)))
+      (let ((x2 Xmm (x64_pshufd_i32x4 x 0x50))
+            (y2 Xmm (x64_pshufd_i32x4 y 0x50)))
         (x64_pmuludq x2 y2)))
 
 ;;;; Rules for `iabs` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -1660,6 +1720,13 @@
              (x64_psrlq (vector_all_ones) (xmi_imm 1))))
 
 ;;;; Rules for `fneg` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Negating an absolute value sets the sign bit and preserves all other bits.
+(rule 1 (lower (fneg $F32 (fabs $F32 x)))
+      (x64_orps x (xmm_new (imm $F32 0x80000000))))
+
+(rule 1 (lower (fneg $F64 (fabs $F64 x)))
+      (x64_orpd x (xmm_new (imm $F64 0x8000000000000000))))
 
 (rule (lower (fneg $F32 x))
       (x64_xorps x (xmm_new (imm $F32 0x80000000))))
@@ -2136,6 +2203,8 @@
         (x64_por x_is_max y_is_max)))
 
 (decl flip_high_bit_mask (Type) Xmm)
+(rule (flip_high_bit_mask $I8X16)
+      (x64_movdqu_load (emit_xmm_mem_128_le_const 0x80808080_80808080_80808080_80808080)))
 (rule (flip_high_bit_mask $I16X8)
       (x64_movdqu_load (emit_xmm_mem_128_le_const 0x8000_8000_8000_8000_8000_8000_8000_8000)))
 (rule (flip_high_bit_mask $I32X4)
@@ -2729,7 +2798,10 @@
         final))
 
 
-(rule 2 (lower (popcnt $I8X16 src))
+(decl vec_popcnt_bytes (Xmm) Xmm)
+(rule (lower (popcnt $I8X16 x)) (vec_popcnt_bytes x))
+
+(rule 2 (vec_popcnt_bytes src)
       (if-let true (has_avx512vl))
       (if-let true (has_avx512bitalg))
       (x64_vpopcntb src))
@@ -2754,7 +2826,7 @@
 ;; __m128i lookup = _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
 
 
-(rule 1 (lower (popcnt $I8X16 src))
+(rule 1 (vec_popcnt_bytes src)
       (if-let true (has_ssse3))
       (let ((low_mask XmmMem128 (emit_xmm_mem_128_le_const 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f))
             (low_nibbles Xmm (x64_pand src low_mask))
@@ -2769,8 +2841,11 @@
             (bit_counts_high Xmm (x64_pshufb lookup high_nibbles)))
         (x64_paddb bit_counts_low bit_counts_high)))
 
-;; A modified version of the popcnt method from Hacker's Delight.
-(rule (lower (popcnt $I8X16 src))
+;; The SSE2 fallback groups the bits of each byte into two nibbles.
+;; Subtracting the three masked shifts from the original value leaves
+;; each nibble's population count in that nibble. Add the two counts
+;; and keep the low nibble of each byte.
+(rule (vec_popcnt_bytes src)
       (let ((mask1 XmmMem128 (emit_xmm_mem_128_le_const 0x77777777777777777777777777777777))
             (src Xmm src)
             (shifted Xmm (x64_pand (x64_psrlq src (xmi_imm 1)) mask1))
@@ -2781,6 +2856,117 @@
             (src Xmm (x64_psubb src shifted))
             (src Xmm (x64_paddb src (x64_psrlw src (xmi_imm 4)))))
         (x64_pand src (emit_xmm_mem_128_le_const 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f))))
+
+;; Start with a popcount in every byte. Shifting the counts by 8 bits
+;; and adding sums adjacent bytes, and repeating with 16 and 32 bits
+;; doubles the group size at each step. Keep only the low byte of each
+;; lane, which contains that lane's total. Even the largest total is
+;; only 64, so no partial sum can carry into its neighbor.
+(decl vec_popcnt (Type Xmm) Xmm)
+(rule (vec_popcnt $I8X16 x) (vec_popcnt_bytes x))
+(rule (vec_popcnt $I16X8 x)
+      (let ((n Xmm (vec_popcnt_bytes x))
+            (sum Xmm (x64_paddw n (x64_psrlw n (xmi_imm 8)))))
+        (x64_pand sum (emit_xmm_mem_128_le_const 0x00ff00ff_00ff00ff_00ff00ff_00ff00ff))))
+(rule (vec_popcnt $I32X4 x)
+      (let ((n Xmm (vec_popcnt_bytes x))
+            (n Xmm (x64_paddd n (x64_psrld n (xmi_imm 8))))
+            (sum Xmm (x64_paddd n (x64_psrld n (xmi_imm 16)))))
+        (x64_pand sum (emit_xmm_mem_128_le_const 0x000000ff_000000ff_000000ff_000000ff))))
+(rule (vec_popcnt $I64X2 x)
+      (let ((n Xmm (vec_popcnt_bytes x))
+            (n Xmm (x64_paddq n (x64_psrlq n (xmi_imm 8))))
+            (n Xmm (x64_paddq n (x64_psrlq n (xmi_imm 16))))
+            (sum Xmm (x64_paddq n (x64_psrlq n (xmi_imm 32)))))
+        (x64_pand sum (emit_xmm_mem_128_le_const 0x00000000_000000ff_00000000_000000ff))))
+(rule (lower (popcnt $I16X8 x)) (vec_popcnt $I16X8 x))
+(rule (lower (popcnt $I32X4 x)) (vec_popcnt $I32X4 x))
+(rule (lower (popcnt $I64X2 x)) (vec_popcnt $I64X2 x))
+
+;; For CLZ, OR each lane with itself shifted right by 1, 2, 4, ... bits.
+;; Each step doubles the reach of the highest set bit, filling every
+;; bit below it with ones. After inversion the original leading zeros
+;; are the only ones, and the lane popcount gives their count. In the
+;; byte case PSRLW shifts 16-bit words, so mask off any bits shifted in
+;; from the neighboring byte before each OR.
+(decl vec_fill_down (Type Xmm u32) Xmm)
+(rule (vec_fill_down $I16X8 x n) (x64_por x (x64_psrlw x (xmi_imm n))))
+(rule (vec_fill_down $I32X4 x n) (x64_por x (x64_psrld x (xmi_imm n))))
+(rule (vec_fill_down $I64X2 x n) (x64_por x (x64_psrlq x (xmi_imm n))))
+
+(decl vec_clz (Type Xmm) Xmm)
+(rule (vec_clz $I8X16 x)
+      (let ((x Xmm (x64_por x (x64_pand (x64_psrlw x (xmi_imm 1))
+                    (emit_xmm_mem_128_le_const 0x7f7f7f7f_7f7f7f7f_7f7f7f7f_7f7f7f7f))))
+            (x Xmm (x64_por x (x64_pand (x64_psrlw x (xmi_imm 2))
+                    (emit_xmm_mem_128_le_const 0x3f3f3f3f_3f3f3f3f_3f3f3f3f_3f3f3f3f))))
+            (x Xmm (x64_por x (x64_pand (x64_psrlw x (xmi_imm 4))
+                    (emit_xmm_mem_128_le_const 0x0f0f0f0f_0f0f0f0f_0f0f0f0f_0f0f0f0f)))))
+        (vec_popcnt_bytes (x64_pxor x (vector_all_ones)))))
+
+(decl vec_fill_down_to_16 (Type Xmm) Xmm)
+(rule (vec_fill_down_to_16 ty x)
+      (vec_fill_down ty
+        (vec_fill_down ty (vec_fill_down ty (vec_fill_down ty x 1) 2) 4) 8))
+
+(rule (vec_clz ty @ $I16X8 x)
+      (vec_popcnt ty (x64_pxor (vec_fill_down_to_16 ty x) (vector_all_ones))))
+(rule (vec_clz ty @ $I32X4 x)
+      (vec_popcnt ty (x64_pxor (vec_fill_down ty (vec_fill_down_to_16 ty x) 16) (vector_all_ones))))
+(rule (vec_clz ty @ $I64X2 x)
+      (let ((filled Xmm (vec_fill_down ty (vec_fill_down_to_16 ty x) 16)))
+        (vec_popcnt ty (x64_pxor (vec_fill_down ty filled 32) (vector_all_ones)))))
+(rule 3 (lower (clz (ty_vec128_int ty) x)) (vec_clz ty x))
+
+;; Doubling shifts each lane left by one. XOR marks the upper bit of
+;; each adjacent pair that differs. The zeros above the first mark count
+;; the redundant sign bits. Set the low bit so CLZ returns width minus
+;; one for a lane of all zeros or all ones.
+(decl vec_mark_sign_changes (Type Xmm) Xmm)
+(rule (vec_mark_sign_changes $I8X16 x)
+      (x64_por (x64_pxor x (x64_paddb x x))
+               (emit_xmm_mem_128_le_const 0x01010101_01010101_01010101_01010101)))
+(rule (vec_mark_sign_changes $I16X8 x)
+      (x64_por (x64_pxor x (x64_paddw x x))
+               (emit_xmm_mem_128_le_const 0x00010001_00010001_00010001_00010001)))
+(rule (vec_mark_sign_changes $I32X4 x)
+      (x64_por (x64_pxor x (x64_paddd x x))
+               (emit_xmm_mem_128_le_const 0x00000001_00000001_00000001_00000001)))
+(rule (vec_mark_sign_changes $I64X2 x)
+      (x64_por (x64_pxor x (x64_paddq x x))
+               (emit_xmm_mem_128_le_const 0x00000000_00000001_00000000_00000001)))
+(rule 3 (lower (cls (ty_vec128_int ty) x)) (vec_clz ty (vec_mark_sign_changes ty x)))
+
+;; Reverse bits inside each byte by swapping adjacent groups of 1, 2,
+;; then 4 bits. In each step the mask selects the lower group of each
+;; pair. Shift it up, shift the upper group down into the same mask,
+;; and combine the results. The masks also contain the word shifts
+;; within each byte. Wider lanes then reverse the order of their bytes.
+(decl vec_reverse_bits_step (Xmm u32 u128) Xmm)
+(rule (vec_reverse_bits_step x n bits)
+      (let ((mask XmmMem128 (emit_xmm_mem_128_le_const bits))
+            (lo Xmm (x64_psllw (x64_pand x mask) (xmi_imm n)))
+            (hi Xmm (x64_pand (x64_psrlw x (xmi_imm n)) mask)))
+        (x64_por lo hi)))
+
+(decl vec_reverse_bits_by_byte (Xmm) Xmm)
+(rule (vec_reverse_bits_by_byte x)
+      (let ((x Xmm (vec_reverse_bits_step x 1 0x55555555_55555555_55555555_55555555))
+            (x Xmm (vec_reverse_bits_step x 2 0x33333333_33333333_33333333_33333333)))
+        (vec_reverse_bits_step x 4 0x0f0f0f0f_0f0f0f0f_0f0f0f0f_0f0f0f0f)))
+
+(decl vec_reverse_bytes_in_words (Xmm) Xmm)
+(rule (vec_reverse_bytes_in_words x)
+      (x64_por (x64_psllw x (xmi_imm 8)) (x64_psrlw x (xmi_imm 8))))
+(decl vec_reverse_bytes_in_dwords (Xmm) Xmm)
+(rule (vec_reverse_bytes_in_dwords x)
+      (let ((x Xmm (vec_reverse_bytes_in_words x)))
+        (x64_por (x64_pslld x (xmi_imm 16)) (x64_psrld x (xmi_imm 16)))))
+(rule (lower (bitrev $I8X16 x)) (vec_reverse_bits_by_byte x))
+(rule (lower (bitrev $I16X8 x)) (vec_reverse_bytes_in_words (vec_reverse_bits_by_byte x)))
+(rule (lower (bitrev $I32X4 x)) (vec_reverse_bytes_in_dwords (vec_reverse_bits_by_byte x)))
+(rule (lower (bitrev $I64X2 x))
+      (x64_pshufd (vec_reverse_bytes_in_dwords (vec_reverse_bits_by_byte x)) 0xb1))
 
 ;; Rules for `bitrev` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -3712,7 +3898,7 @@
 
 (rule (lower (atomic_cas (and (fits_in_64 ty) (ty_int _)) (little_or_native_endian flags) address expected replacement))
       (x64_cmpxchg ty expected replacement (to_amode flags address (zero_offset))))
-(rule 1 (lower (atomic_cas $I128 (mem_flags_data flags) address expected replacement))
+(rule 1 (lower (atomic_cas $I128 (little_or_native_endian flags) address expected replacement))
         (if-let true (has_cmpxchg16b))
         (x64_cmpxchg16b expected replacement (to_amode flags address (zero_offset))))
 
@@ -5577,3 +5763,77 @@
 (rule (lower (sequence_point))
       (side_effect
        (x64_sequence_point)))
+
+;;;; Integer averages and absolute differences ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl avg_xmm_bin (AvgBinOp Type Xmm Xmm) Xmm)
+
+(rule (avg_bin op (ty_vec128 ty) x y)
+      (avg_xmm_bin op ty x y))
+
+(rule (avg_xmm_bin (AvgBinOp.And) _ x y) (x64_pand x y))
+
+(rule (avg_xmm_bin (AvgBinOp.AndNot) _ x y) (x64_pandn y x))
+
+(rule (avg_xmm_bin (AvgBinOp.Or) _ x y) (x64_por x y))
+
+(rule (avg_xmm_bin (AvgBinOp.Xor) _ x y) (x64_pxor x y))
+
+(rule (savg_half $I8X16 x)
+      (let ((x Xmm x))
+        (x64_packsswb (x64_psraw (x64_punpcklbw x x) (xmi_imm 9))
+                      (x64_psraw (x64_punpckhbw x x) (xmi_imm 9)))))
+
+(rule (uavg_half $I8X16 x)
+      (x64_pand (x64_psrlw x (xmi_imm 1)) (ushr_i8x16_mask_for_const 1)))
+
+(rule 1 (savg_half $I64X2 x)
+      (if-let true (has_avx512vl))
+      (if-let true (has_avx512f))
+      (let ((x Xmm x)) (x64_vpsraq_imm x 1)))
+
+(rule (savg_half $I64X2 x) (lower_i64x2_sshr_imm x 1))
+
+(rule (avg_xmm_bin (AvgBinOp.Add) $I8X16 x y) (x64_paddb x y))
+
+(rule (avg_xmm_bin (AvgBinOp.Sub) $I8X16 x y) (x64_psubb x y))
+
+(rule (avg_xmm_bin (AvgBinOp.Add) $I16X8 x y) (x64_paddw x y))
+
+(rule (avg_xmm_bin (AvgBinOp.Sub) $I16X8 x y) (x64_psubw x y))
+
+(rule (uavg_half $I16X8 x) (x64_psrlw x (xmi_imm 1)))
+
+(rule (savg_half $I16X8 x) (x64_psraw x (xmi_imm 1)))
+
+(rule (avg_xmm_bin (AvgBinOp.Add) $I32X4 x y) (x64_paddd x y))
+
+(rule (avg_xmm_bin (AvgBinOp.Sub) $I32X4 x y) (x64_psubd x y))
+
+(rule (uavg_half $I32X4 x) (x64_psrld x (xmi_imm 1)))
+
+(rule (savg_half $I32X4 x) (x64_psrad x (xmi_imm 1)))
+
+(rule (avg_xmm_bin (AvgBinOp.Add) $I64X2 x y) (x64_paddq x y))
+
+(rule (avg_xmm_bin (AvgBinOp.Sub) $I64X2 x y) (x64_psubq x y))
+
+(rule (uavg_half $I64X2 x) (x64_psrlq x (xmi_imm 1)))
+
+(rule (sabs_diff_reg (ty_vec128 ty) x y)
+      (let ((x Xmm x)
+            (y Xmm y)
+            (lt Xmm (x64_pcmpgt ty y x)))
+        (x64_abs_diff ty x y lt)))
+
+(rule (uabs_diff_reg (ty_vec128 ty) x y)
+      (let ((x Xmm x)
+            (y Xmm y)
+            (sign Xmm (flip_high_bit_mask ty))
+            (lt Xmm (x64_pcmpgt ty (x64_pxor y sign) (x64_pxor x sign))))
+        (x64_abs_diff ty x y lt)))
+
+(decl x64_abs_diff (Type Xmm Xmm Xmm) Xmm)
+(rule (x64_abs_diff ty x y lt)
+      (x64_por (x64_pand lt (avg_xmm_bin (AvgBinOp.Sub) ty y x))
+               (x64_pandn lt (avg_xmm_bin (AvgBinOp.Sub) ty x y))))

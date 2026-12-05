@@ -298,6 +298,15 @@ impl Instance {
         module: &Module,
         imports: Imports<'_>,
     ) -> Result<(Instance, bool)> {
+        // The trace cannot yet represent GC references.
+        if module.env_module().needs_gc_heap {
+            store.rr.reject("GC or exception-using modules")?;
+        }
+        // Other threads may write to shared memories at any time, which the
+        // trace cannot represent.
+        if module.env_module().memories.values().any(|m| m.shared) {
+            store.rr.reject("shared memories")?;
+        }
         if !Engine::same(store.engine(), module.engine()) {
             bail!("cross-`Engine` instantiation is not currently supported");
         }
@@ -339,6 +348,7 @@ impl Instance {
         // completed (e.g. active data/element segments) and the `start`
         // function additionally has not yet been invoked. That's the
         // responsibility of the caller to handle, however.
+        store.rr_created_instance(instance, module)?;
         Ok((instance, needs_startup))
     }
 
@@ -1100,6 +1110,14 @@ where
         "cross-`Engine` instantiation is not currently supported"
     );
     let env_module = module.compiled_module().module();
+
+    // If this `Module` is actually internally to some other component then its
+    // compiled code may be specialized to that component's own imports, so we
+    // can't instantiate it here with arbitrary runtime-provided imports.
+    ensure!(
+        !env_module.component_internal,
+        "cannot instantiate a core module that is internal to a component"
+    );
     let expected_len = env_module.imports().count();
     let actual_len = import_args.len();
     if expected_len != actual_len {

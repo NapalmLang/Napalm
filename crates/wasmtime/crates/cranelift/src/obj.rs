@@ -27,9 +27,20 @@ use wasmtime_environ::{Compiler as _, FuncKey, TripleExt, obj};
 
 const TEXT_SECTION_NAME: &[u8] = b".text";
 
-/// Alignment of the constants section and of its size, which is also the
-/// largest alignment of a function's constant pool.
+/// The alignment of the constants section and of its size. No constant needs a
+/// larger alignment.
 const CONSTANTS_ALIGN: usize = 16;
+
+/// The alignment that a constant has at `offset` in a buffer aligned to
+/// `buffer_align`.
+fn constant_align(offset: u32, buffer_align: u32) -> u32 {
+    assert!(buffer_align as usize <= CONSTANTS_ALIGN);
+    if offset == 0 {
+        buffer_align
+    } else {
+        (1 << offset.trailing_zeros()).min(buffer_align)
+    }
+}
 
 fn text_align(compiler: &Compiler) -> u64 {
     // text pages will not be made executable with pulley, so the section
@@ -64,8 +75,12 @@ pub struct ModuleTextBuilder<'a> {
     /// build to resolve relocations (calls) between functions.
     text: Box<dyn TextSectionBuilder>,
 
-    /// All functions' separate constant pools, placed after `.text`.
-    constants: Vec<u8>,
+    /// The number of functions. `text` numbers the constants after the functions.
+    num_funcs: usize,
+
+    /// The alignment and bytes of each separate constant. `finish` writes the
+    /// constants to their own section.
+    constants: Vec<(u32, &'a [u8])>,
 
     ctrl_plane: ControlPlane,
 }
@@ -81,6 +96,7 @@ impl<'a> ModuleTextBuilder<'a> {
         obj: &'a mut Object<'static>,
         compiler: &'a Compiler,
         text: Box<dyn TextSectionBuilder>,
+        num_funcs: usize,
     ) -> Self {
         // Entire code (functions and trampolines) will be placed
         // in the ".text" section.
@@ -107,6 +123,7 @@ impl<'a> ModuleTextBuilder<'a> {
             text_section,
             unwind_info: Default::default(),
             text,
+            num_funcs,
             constants: Vec::new(),
             ctrl_plane: ControlPlane::default(),
         }
@@ -199,28 +216,29 @@ impl<'a> ModuleTextBuilder<'a> {
             panic!("failed to resolve relocation: {r:?} -> {target}");
         }
 
-        // With `separate_constant_pool` the function's constants are kept out
-        // of its code and appended to the constants section instead.
-        let pool = compiled_func.buffer.constant_pool();
-        if !pool.is_empty() {
-            let align = usize::try_from(compiled_func.buffer.constant_pool_align()).unwrap();
-            assert!(align <= CONSTANTS_ALIGN);
-            let pool_offset = self.constants.len().next_multiple_of(align);
-            self.constants.resize(pool_offset, 0);
-            self.constants.extend_from_slice(pool);
-            for r in compiled_func.buffer.constant_pool_relocs() {
-                let constant_offset =
-                    u64::try_from(pool_offset).unwrap() + u64::from(r.constant_offset);
-                let resolved = self.text.resolve_constant_reloc(
+        // Each constant gets its own label in `text`, numbered after the
+        // functions. A reference to a constant is resolved like a call.
+        if let Some(constants) = &compiled_func.constants {
+            let data = constants.buffer.data();
+            let first = self.num_funcs + self.constants.len();
+            let ends = constants.offsets[1..]
+                .iter()
+                .copied()
+                .chain([u32::try_from(data.len()).unwrap()]);
+            for (&start, end) in constants.offsets.iter().zip(ends) {
+                self.constants.push((
+                    constant_align(start, constants.buffer.min_alignment),
+                    &data[start as usize..end as usize],
+                ));
+            }
+            for r in &constants.refs {
+                let resolved = self.text.resolve_reloc(
                     off + u64::from(r.offset),
                     r.kind,
                     r.addend,
-                    constant_offset,
+                    first + r.constant,
                 );
-                assert!(
-                    resolved,
-                    "failed to resolve constant pool relocation: {r:?}"
-                );
+                assert!(resolved, "failed to resolve constant relocation: {r:?}");
             }
         }
 
@@ -254,15 +272,34 @@ impl<'a> ModuleTextBuilder<'a> {
     /// Note that this will also write out the unwind information sections if
     /// necessary.
     pub fn finish(mut self, postprocess_text: impl FnOnce(&mut [u8])) {
-        // Finish up the text section now that we're done adding functions.
-        let mut text = self.text.finish(&mut self.ctrl_plane);
         let align = text_align(self.compiler);
 
-        // The constants, if any, are placed right after the text section once
-        // it is padded to a page boundary, so no executable page holds one.
-        // Their offset is known now, so point the code at them.
-        let constants_offset = u64::try_from(text.len()).unwrap().next_multiple_of(align);
-        self.text.patch_constant_refs(&mut text, constants_offset);
+        // The constants are placed in `.wasmtime.constants`, which comes after
+        // `.text` and is page-aligned.
+        let mut constants_range = None;
+        if !self.constants.is_empty() {
+            let start = self.text.append(
+                false,
+                &[],
+                u32::try_from(align).unwrap(),
+                &mut self.ctrl_plane,
+            );
+            let mut end = start;
+            for (align, data) in &self.constants {
+                let offset = self.text.append(true, data, *align, &mut self.ctrl_plane);
+                end = offset + u64::try_from(data.len()).unwrap();
+            }
+            constants_range = Some(start..end);
+        }
+
+        // Finish up the text section now that we're done adding functions.
+        let mut text = self.text.finish(&mut self.ctrl_plane);
+        let constants = constants_range.map(|range| {
+            assert_eq!(u64::try_from(text.len()).unwrap(), range.end);
+            let mut constants = text.split_off(usize::try_from(range.start).unwrap());
+            constants.resize(constants.len().next_multiple_of(CONSTANTS_ALIGN), 0);
+            constants
+        });
 
         postprocess_text(&mut text[..]);
 
@@ -270,14 +307,10 @@ impl<'a> ModuleTextBuilder<'a> {
             .section_mut(self.text_section)
             .set_data(text, align);
 
-        // This write pads the text section to a page boundary and returns the
-        // offset at that point, which is where the constants start.
+        // Pad `.text` to a page boundary. The result is the padded size.
         let mut text_section_size = self.obj.append_section_data(self.text_section, &[], align);
-        assert_eq!(text_section_size, constants_offset);
 
-        if !self.constants.is_empty() {
-            let mut constants = core::mem::take(&mut self.constants);
-            constants.resize(constants.len().next_multiple_of(CONSTANTS_ALIGN), 0);
+        if let Some(constants) = constants {
             let segment = self.obj.segment_name(StandardSegment::Data).to_vec();
             let section = self.obj.add_section(
                 segment,
@@ -286,9 +319,8 @@ impl<'a> ModuleTextBuilder<'a> {
             );
             self.obj
                 .append_section_data(section, &constants, CONSTANTS_ALIGN as u64);
-            // The unwind information follows without further padding, since
-            // only the text section has to end on a page boundary. Its offset
-            // from the start of the text section includes the constants.
+            // The unwind information comes after the constants. The constants
+            // do not have to end on a page boundary.
             text_section_size += u64::try_from(constants.len()).unwrap();
         }
 
@@ -435,12 +467,11 @@ impl<'a> UnwindInfoBuilder<'a> {
     /// Appends the unwind information section, if any, to the `obj` specified.
     ///
     /// This function must be called immediately after the text section was
-    /// added to a builder. The unwind information section must trail the text
-    /// section immediately, apart from the constants section when there is
-    /// one.
+    /// added to a builder. The unwind information section must directly follow
+    /// the text section, or the constants section if there is one.
     ///
-    /// `text_section_size` is the offset from the start of `.text` at which
-    /// the unwind sections will be placed.
+    /// `text_section_size` is the offset of the unwind information from the
+    /// start of `.text`.
     fn append_section(&self, compiler: &Compiler, obj: &mut Object<'_>, text_section_size: u64) {
         if self.windows_xdata.len() > 0 {
             assert!(self.systemv_unwind_info.len() == 0);

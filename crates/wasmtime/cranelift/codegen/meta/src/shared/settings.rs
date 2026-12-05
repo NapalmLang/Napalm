@@ -68,6 +68,26 @@ pub(crate) fn define() -> SettingGroup {
     );
 
     settings.add_bool(
+        "enable_licm",
+        "Hoist loop-invariant computations out of loops.",
+        r#"
+            This enables loop-invariant code motion (LICM) during egraph
+            elaboration, which moves pure computations whose operands are
+            available outside a loop into the loop's preheader.
+
+            Note that this hoisting is speculative: a computation needed only
+            on a path within the loop that is never taken may be hoisted and
+            executed anyway on every entry to the loop. Embedders that meter
+            execution in terms of the operations actually executed (e.g., by
+            counting "fuel") may wish to disable this, as otherwise the amount
+            of unmetered work performed can be large.
+
+            Only effective when `opt_level` is `speed` or `speed_and_size`.
+        "#,
+        true,
+    );
+
+    settings.add_bool(
         "enable_verifier",
         "Run the Cranelift IR verifier at strategic times during compilation.",
         r#"
@@ -165,16 +185,13 @@ pub(crate) fn define() -> SettingGroup {
 
     settings.add_bool(
         "separate_constant_pool",
-        "Return each function's constants as a separate blob instead of in its code.",
+        "Emit a function's constants into a separate buffer instead of its code.",
         r#"
-            Constants are then reached through relocations that the embedder
-            resolves once it places the blob, for example in a read-only,
-            non-executable section. See `MachBufferFinalized::constant_pool`.
+            The constants are in `CompiledCode::constants`. The embedder places
+            the constants and resolves the relocations that refer to them.
 
-            This is currently supported on x86_64 and aarch64. Other targets
-            return an error when it is enabled, as do `cranelift-jit` and
-            `cranelift-object` for a function that has constants. Jump tables
-            and other data that is not a constant stay in the function's code.
+            `cranelift-jit` and `cranelift-object` return an error for a
+            function that has constants. Jump tables stay in the code.
         "#,
         false,
     );

@@ -1285,6 +1285,19 @@ impl<'a> TrampolineCompiler<'a> {
             slot,
         );
 
+        // The trampoline that we're compiling already did this on entry, but by
+        // being here in `exit_sync_call_inline` it means that a wasm destructor
+        // was previously invoked. In that situation the wasm might have made
+        // its own host call which clobbered the saved fp/pc. Restore the fp/pc
+        // here to what it should be before calling back into the host.
+        let vm_store_context = self.load_vm_store_context();
+        super::save_last_wasm_exit_fp_and_pc(
+            &mut self.builder,
+            self.isa.pointer_type(),
+            &mut self.alias_regions,
+            vm_store_context,
+        );
+
         let call = self.call_libcall(vmctx, host::exit_sync_call, &[vmctx]);
         let result = self.builder.func.dfg.inst_results(call).get(0).copied();
         self.raise_if_host_trapped(result.unwrap());
@@ -1652,6 +1665,7 @@ impl ComponentCompiler for Compiler {
                     sig,
                     symbol,
                     wasmtime_environ::component::VMCOMPONENT_MAGIC,
+                    None,
                     |alias_regions, _pointer_type, cursor, vmctx| {
                         alias_regions
                             .vmcomponent()
@@ -1731,6 +1745,7 @@ impl ComponentCompiler for Compiler {
                     &wasm_func_ty,
                     symbol,
                     wasmtime_environ::component::VMCOMPONENT_MAGIC,
+                    None,
                     |alias_regions, _pointer_type, cursor, vmctx| {
                         alias_regions
                             .vmcomponent()
@@ -1933,11 +1948,28 @@ impl TrampolineCompiler<'_> {
             }
 
             Transcode::Utf8ToUtf16
-            | Transcode::Utf16ToCompactProbablyUtf16
             | Transcode::Utf8ToCompactUtf16
             | Transcode::Utf16ToCompactUtf16 => {
                 self.raise_if_transcode_trapped(results[0]);
                 raw_results.push(self.cast_from_pointer(results[0], to64));
+            }
+
+            Transcode::Utf16ToCompactProbablyUtf16 => {
+                self.raise_if_transcode_trapped(results[0]);
+                let mut len = self.cast_from_pointer(results[0], to64);
+
+                // The libcall's utf16 tag is not the high bit of a 64-bit
+                // memory's pointer width, so move it there.
+                if to64 {
+                    let tag = Transcode::UTF16_TO_COMPACT_PROBABLY_UTF16_TAG;
+                    let tag_bit = self.builder.ins().band_imm_u(len, i64::from(tag));
+                    let untagged = self.builder.ins().bxor(len, tag_bit);
+                    let shift = i64::from(63 - tag.trailing_zeros());
+                    let new_tag_bit = self.builder.ins().ishl_imm_u(tag_bit, shift);
+                    len = self.builder.ins().bor(untagged, new_tag_bit);
+                }
+
+                raw_results.push(len);
             }
 
             Transcode::Latin1ToUtf8

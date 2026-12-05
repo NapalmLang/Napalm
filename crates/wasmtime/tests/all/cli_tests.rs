@@ -176,6 +176,25 @@ fn assert_trap_code(status: &ExitStatus) {
     assert_eq!(code, 3);
 }
 
+#[cfg(feature = "wast")]
+#[test]
+fn wast_reports_unexpected_trap() -> Result<()> {
+    let script = "tests/all/cli_tests/unexpected_trap.wast";
+    let output = wasmtime(&["wast", script])?.output()?;
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("failed directive on {script}:4")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("wasm `unreachable` instruction executed"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 // Run a simple WASI hello world, snapshot0 edition.
 #[test]
 fn hello_wasi_snapshot0() -> Result<()> {
@@ -2437,7 +2456,8 @@ start a print 1234
             cmd.arg("-Scli");
         })?;
         test_rfc_9112_sec_3_2(&server).await?;
-        server.finish()?;
+        let (_, stderr) = server.finish()?;
+        assert!(!stderr.contains("worker failed"), "{stderr}");
         Ok(())
     }
 
@@ -2449,7 +2469,8 @@ start a print 1234
             cmd.arg("-Sp3,cli");
         })?;
         test_rfc_9112_sec_3_2(&server).await?;
-        server.finish()?;
+        let (_, stderr) = server.finish()?;
+        assert!(!stderr.contains("worker failed"), "{stderr}");
         Ok(())
     }
 

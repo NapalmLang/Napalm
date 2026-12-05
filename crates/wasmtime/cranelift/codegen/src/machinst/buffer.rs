@@ -199,16 +199,17 @@
 //!   all longer-range fixups to later.
 
 use crate::binemit::{Addend, CodeOffset, Reloc};
+use crate::ir;
 use crate::ir::function::FunctionParameters;
 use crate::ir::{
     DebugTag, ExceptionTag, ExternalName, MaybeRelSourceLoc, RelSourceLoc, SourceLoc, TrapCode,
 };
 use crate::isa::unwind::UnwindInst;
 use crate::machinst::{
-    BlockIndex, MachInstLabelUse, TextSectionBuilder, VCodeConstant, VCodeConstants, VCodeInst,
+    BlockIndex, FrameLayout, MachInstLabelUse, TextSectionBuilder, VCodeConstant, VCodeConstants,
+    VCodeInst,
 };
 use crate::trace;
-use crate::{MachInstEmitState, ir};
 use crate::{VCodeConstantData, timing};
 use alloc::boxed::Box;
 use alloc::collections::BinaryHeap;
@@ -381,14 +382,6 @@ pub struct MachBuffer<I: VCodeInst> {
     /// Indicates when a patchable region is currently open, to guard that it's
     /// not possible to nest patchable regions.
     open_patchable: bool,
-    /// Whether constants go to a separate pool instead of islands in the code.
-    separate_constants: bool,
-    /// With `separate_constants`, the constant each constant label stands for.
-    separate_constant_labels: crate::FxHashMap<MachLabel, VCodeConstant>,
-    /// With `separate_constants`, the constants in order of first use.
-    separate_constant_order: SmallVec<[VCodeConstant; 16]>,
-    /// With `separate_constants`, label uses that refer to constants.
-    separate_constant_fixups: SmallVec<[(CodeOffset, VCodeConstant, I::LabelUse); 16]>,
 }
 
 /// Bulk data that is common between `MachBuffer` and
@@ -446,35 +439,6 @@ pub struct MachBufferInner {
     pub(crate) srclocs: SmallVec<[MachSrcLoc; 64]>,
     /// The required alignment of this buffer.
     pub min_alignment: u32,
-    /// With `separate_constant_pool`, the function's constants, kept out of `data`.
-    pub(crate) constant_pool: Vec<u8>,
-    /// Required alignment of `constant_pool`.
-    pub(crate) constant_pool_align: u32,
-    /// References from `data` into `constant_pool`.
-    pub(crate) constant_pool_relocs: Vec<MachConstantReloc>,
-}
-
-/// A reference from code to a constant in a function's separate constant pool
-/// (see the `separate_constant_pool` setting).
-///
-/// It is resolved like a [`MachReloc`] whose target is the constant's address,
-/// except that, as for a label use, the result is added to the bytes already
-/// at `offset`. On x86-64 they hold minus the size of any immediate after the
-/// displacement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "enable-serde",
-    derive(serde_derive::Serialize, serde_derive::Deserialize)
-)]
-pub struct MachConstantReloc {
-    /// Offset of the reference in the code.
-    pub offset: CodeOffset,
-    /// The kind of relocation to apply.
-    pub kind: Reloc,
-    /// The addend, as for `MachReloc::addend`.
-    pub addend: Addend,
-    /// Offset of the referenced constant within the function's constant pool.
-    pub constant_offset: u32,
 }
 
 impl<I: VCodeInst> Deref for MachBuffer<I> {
@@ -605,9 +569,6 @@ impl<I: VCodeInst> MachBuffer<I> {
             frame_layout: None,
             srclocs: SmallVec::new(),
             min_alignment: I::function_alignment().minimum,
-            constant_pool: Vec::new(),
-            constant_pool_align: 1,
-            constant_pool_relocs: Vec::new(),
         });
         MachBuffer {
             inner,
@@ -626,27 +587,12 @@ impl<I: VCodeInst> MachBuffer<I> {
             constants: Default::default(),
             used_constants: Default::default(),
             open_patchable: false,
-            separate_constants: false,
-            separate_constant_labels: Default::default(),
-            separate_constant_order: Default::default(),
-            separate_constant_fixups: Default::default(),
         }
-    }
-
-    /// Keep constants out of the code and return them as a separate pool
-    /// with relocations (the `separate_constant_pool` setting).
-    pub fn set_separate_constants(&mut self, enable: bool) {
-        self.separate_constants = enable;
-    }
-
-    /// Whether `label` refers to a constant in the separate constant pool.
-    pub fn is_separate_constant_label(&self, label: MachLabel) -> bool {
-        self.separate_constant_labels.contains_key(&label)
     }
 
     /// Current offset from start of buffer.
     pub fn cur_offset(&self) -> CodeOffset {
-        self.data.len() as CodeOffset
+        CodeOffset::try_from(self.data.len()).expect("code offset exceeds 4 GiB")
     }
 
     /// Add a byte.
@@ -802,40 +748,6 @@ impl<I: VCodeInst> MachBuffer<I> {
         }
     }
 
-    /// Lays out the separate constant pool and turns constant label uses into
-    /// relocations into it.
-    fn finish_separate_constants(&mut self, constants: &VCodeConstants) {
-        if self.separate_constant_order.is_empty() {
-            return;
-        }
-        let mut offsets = SecondaryMap::<VCodeConstant, u32>::new();
-        let mut pool = Vec::new();
-        let mut pool_align = 1;
-        for &c in self.separate_constant_order.iter() {
-            let data = constants.get(c);
-            let align = data.alignment() as usize;
-            pool_align = pool_align.max(data.alignment());
-            pool.resize(pool.len().next_multiple_of(align), 0);
-            offsets[c] = u32::try_from(pool.len()).unwrap();
-            pool.extend_from_slice(data.as_slice());
-        }
-        let mut relocs = Vec::with_capacity(self.separate_constant_fixups.len());
-        for &(offset, c, kind) in self.separate_constant_fixups.iter() {
-            let (kind, addend) = kind
-                .to_reloc()
-                .unwrap_or_else(|| panic!("no relocation for constant label use {kind:?}"));
-            relocs.push(MachConstantReloc {
-                offset,
-                kind,
-                addend,
-                constant_offset: offsets[c],
-            });
-        }
-        self.inner.constant_pool = pool;
-        self.inner.constant_pool_align = pool_align;
-        self.inner.constant_pool_relocs = relocs;
-    }
-
     /// Returns a label that can be used to refer to the `constant` provided.
     ///
     /// This will automatically defer a new constant to be emitted for
@@ -855,13 +767,6 @@ impl<I: VCodeInst> MachBuffer<I> {
         }
 
         let label = self.get_label();
-        if self.separate_constants {
-            // The label is never bound: its uses become constant pool relocations.
-            self.separate_constant_labels.insert(label, constant);
-            self.separate_constant_order.push(constant);
-            self.constants[constant].upcoming_label = Some(label);
-            return label;
-        }
         trace!(
             "defer constant: eventually emit {size} bytes aligned \
              to {align} at label {label:?}",
@@ -941,11 +846,6 @@ impl<I: VCodeInst> MachBuffer<I> {
             "MachBuffer: use_label_at_offset: offset {} label {:?} kind {:?}",
             offset, label, kind
         );
-
-        if let Some(&constant) = self.separate_constant_labels.get(&label) {
-            self.separate_constant_fixups.push((offset, constant, kind));
-            return;
-        }
 
         // Add the fixup, and update the worst-case island size based on a
         // veneer for this label use.
@@ -1788,7 +1688,6 @@ impl<I: VCodeInst> MachBuffer<I> {
 
         self.finish_emission_maybe_forcing_veneers(ForceVeneers::No, ctrl_plane);
         self.finish_constants(constants);
-        self.finish_separate_constants(constants);
 
         // Resolve all labels to their offsets.
         let mut relocs = core::mem::take(&mut self.relocs);
@@ -1869,13 +1768,13 @@ impl<I: VCodeInst> MachBuffer<I> {
         target: &T,
         addend: Addend,
     ) {
-        self.add_reloc_at_offset(self.data.len() as CodeOffset, kind, target, addend);
+        self.add_reloc_at_offset(self.cur_offset(), kind, target, addend);
     }
 
     /// Add a trap record at the current offset.
     pub fn add_trap(&mut self, code: TrapCode) {
         self.inner.traps.push(MachTrap {
-            offset: self.inner.data.len() as CodeOffset,
+            offset: self.cur_offset(),
             code,
         });
     }
@@ -1898,7 +1797,7 @@ impl<I: VCodeInst> MachBuffer<I> {
         let exception_handler_range = start..end;
 
         self.inner.call_sites.push(MachCallSite {
-            ret_addr: self.inner.data.len() as CodeOffset,
+            ret_addr: self.cur_offset(),
             frame_offset,
             exception_handler_range,
         });
@@ -1960,11 +1859,11 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// Stack maps must be pushed in strictly increasing `pc` order.
     pub fn push_user_stack_map(
         &mut self,
-        emit_state: &I::State,
+        frame_layout: &FrameLayout,
         pc: CodeOffset,
         mut stack_map: ir::UserStackMap,
     ) {
-        let span = emit_state.frame_layout().active_size();
+        let span = frame_layout.active_size();
         trace!("Adding user stack map @ {pc:#x} spanning {span} bytes: {stack_map:?}");
 
         debug_assert!(
@@ -1976,7 +1875,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             pc,
         );
 
-        stack_map.finalize(emit_state.frame_layout().sp_to_sized_stack_slots());
+        stack_map.finalize(frame_layout.sp_to_sized_stack_slots());
         self.user_stack_maps.push((pc, span, stack_map));
     }
 
@@ -1999,12 +1898,31 @@ impl<I: VCodeInst> MachBuffer<I> {
 
     /// Push a debug tag associated with the current buffer offset.
     pub fn push_debug_tags(&mut self, pos: MachDebugTagPos, tags: &[DebugTag]) {
-        trace!("debug tags at offset {}: {tags:?}", self.cur_offset());
+        self.push_debug_tags_at(self.cur_offset(), pos, tags);
+    }
+
+    /// Push debug tags associated with the given offset, which must
+    /// be at or before the current offset and at or after the offset
+    /// of any previously-pushed debug tags.
+    pub fn push_debug_tags_at(
+        &mut self,
+        offset: CodeOffset,
+        pos: MachDebugTagPos,
+        tags: &[DebugTag],
+    ) {
+        trace!("debug tags at offset {offset}: {tags:?}");
+        debug_assert!(offset <= self.cur_offset());
+        debug_assert!(
+            self.inner
+                .debug_tags
+                .last()
+                .map_or(true, |last| last.offset <= offset)
+        );
         let start = u32::try_from(self.debug_tag_pool.len()).unwrap();
         self.debug_tag_pool.extend(tags.iter().cloned());
         let end = u32::try_from(self.debug_tag_pool.len()).unwrap();
         self.inner.debug_tags.push(MachDebugTags {
-            offset: self.cur_offset(),
+            offset,
             pos,
             range: start..end,
         });
@@ -2055,7 +1973,7 @@ impl MachBufferFinalized {
 
     /// Get the total required size for the code.
     pub fn total_size(&self) -> CodeOffset {
-        self.data.len() as CodeOffset
+        CodeOffset::try_from(self.data.len()).expect("code offset exceeds 4 GiB")
     }
 
     /// Return the code in this mach buffer as a hex string for testing purposes.
@@ -2094,21 +2012,6 @@ impl MachBufferFinalized {
     /// Get the list of external relocations for this code.
     pub fn relocs(&self) -> &[MachReloc] {
         &self.relocs[..]
-    }
-
-    /// The separate constant pool (empty unless `separate_constant_pool` is set).
-    pub fn constant_pool(&self) -> &[u8] {
-        &self.constant_pool[..]
-    }
-
-    /// Required alignment of the separate constant pool.
-    pub fn constant_pool_align(&self) -> u32 {
-        self.constant_pool_align
-    }
-
-    /// References from the code into the separate constant pool.
-    pub fn constant_pool_relocs(&self) -> &[MachConstantReloc] {
-        &self.constant_pool_relocs[..]
     }
 
     /// Get the list of trap records for this code.
@@ -2553,7 +2456,7 @@ pub(crate) struct MachDebugTags {
 /// address after the call. If the stack is walked and interpreted
 /// with debug tags upon a trap of the following instruction, it will
 /// be the PC of that instruction -- which is the same PC! Thus to
-/// disambiguate which tags we want, we attach a "pre/post" flag to
+/// disambiguate which tags we want, we attach a "pre/post-call" flag to
 /// every group of tags at an offset; and when we look up tags, we
 /// look them up for an offset and "position" at that offset.
 ///
@@ -2562,7 +2465,7 @@ pub(crate) struct MachDebugTags {
 ///
 /// ```plain
 /// 0: call ...
-///                          4, post: <tag1, tag2>
+///                          4, post-call: <tag1, tag2>
 ///                          4, pre: <tag3, tag4>
 /// 4: trapping_store ...
 /// ```
@@ -2572,11 +2475,14 @@ pub(crate) struct MachDebugTags {
     derive(serde_derive::Serialize, serde_derive::Deserialize)
 )]
 pub enum MachDebugTagPos {
-    /// Tags attached after the instruction that ends at this offset.
+    /// Tags attached to a call whose return address is this offset.
     ///
     /// This is used to attach tags to a call, because the PC we see
-    /// when walking the stack is the *return point*.
-    Post,
+    /// when walking the stack is the *return point*. Note that the
+    /// return address need not be the end of the call instruction as
+    /// emitted: e.g., a `try_call` is followed by a jump to its
+    /// continuation block.
+    PostCall,
     /// Tags attached before the instruction that starts at this offset.
     ///
     /// This is used to attach tags to every other kind of
@@ -2591,8 +2497,9 @@ pub struct MachBufferDebugTagList<'a> {
     /// Offset at which this tag applies.
     pub offset: CodeOffset,
 
-    /// Position at this offset ("post", attaching to prior
-    /// instruction, or "pre", attaching to next instruction).
+    /// Position at this offset ("post-call", attaching to the call
+    /// whose return address this is, or "pre", attaching to next
+    /// instruction).
     pub pos: MachDebugTagPos,
 
     /// The underlying tags.
@@ -2610,10 +2517,6 @@ pub struct MachTextSectionBuilder<I: VCodeInst> {
     buf: MachBuffer<I>,
     next_func: usize,
     force_veneers: ForceVeneers,
-    /// References to constants, as the offset of the reference in the text,
-    /// how to patch it and the offset of the constant in the constants
-    /// section.
-    constant_refs: Vec<(CodeOffset, I::LabelUse, u64)>,
 }
 
 impl<I: VCodeInst> MachTextSectionBuilder<I> {
@@ -2626,7 +2529,6 @@ impl<I: VCodeInst> MachTextSectionBuilder<I> {
             buf,
             next_func: 0,
             force_veneers: ForceVeneers::No,
-            constant_refs: Vec::new(),
         }
     }
 }
@@ -2675,43 +2577,6 @@ impl<I: VCodeInst> TextSectionBuilder for MachTextSectionBuilder<I> {
         }
     }
 
-    fn resolve_constant_reloc(
-        &mut self,
-        offset: u64,
-        reloc: Reloc,
-        addend: Addend,
-        constant_offset: u64,
-    ) -> bool {
-        match I::LabelUse::from_reloc(reloc, addend) {
-            Some(label_use) => {
-                let offset = u32::try_from(offset).unwrap();
-                self.constant_refs
-                    .push((offset, label_use, constant_offset));
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn patch_constant_refs(&self, text: &mut [u8], constants_offset: u64) {
-        for &(offset, label_use, constant_offset) in &self.constant_refs {
-            let target = constants_offset + constant_offset;
-            let distance = target as i64 - i64::from(offset);
-            assert!(
-                distance <= i64::from(label_use.max_pos_range())
-                    && distance >= -i64::from(label_use.max_neg_range()),
-                "constant at {target:#x} is out of range of the reference at {offset:#x}"
-            );
-            let start = offset as usize;
-            let end = start + label_use.patch_size() as usize;
-            label_use.patch(
-                &mut text[start..end],
-                offset,
-                u32::try_from(target).unwrap(),
-            );
-        }
-    }
-
     fn force_veneers(&mut self) {
         self.force_veneers = ForceVeneers::Yes;
     }
@@ -2743,7 +2608,7 @@ mod test {
     use crate::isa::aarch64;
     use crate::isa::aarch64::inst::{BranchTarget, CondBrKind, EmitInfo, Inst};
     use crate::isa::aarch64::inst::{OperandSize, xreg};
-    use crate::machinst::{MachInst, MachInstEmit, MachInstEmitState};
+    use crate::machinst::{MachBuffers, MachInst, MachInstEmit, MachInstEmitState};
     use crate::settings;
 
     fn label(n: u32) -> MachLabel {
@@ -2769,7 +2634,7 @@ mod test {
         buf.reserve_labels_for_blocks(2);
         buf.bind_label(label(0), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(1) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let buf = buf.finish(&constants, state.ctrl_plane_mut());
         assert_eq!(0, buf.total_size());
@@ -2790,15 +2655,15 @@ mod test {
             taken: target(1),
             not_taken: target(2),
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(3) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(3) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
 
@@ -2821,17 +2686,17 @@ mod test {
             taken: target(1),
             not_taken: target(2),
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         let inst = Inst::Udf {
             trap_code: TrapCode::STACK_OVERFLOW,
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
 
@@ -2843,9 +2708,9 @@ mod test {
             kind: CondBrKind::NotZero(xreg(0), OperandSize::Size64),
             trap_code: TrapCode::STACK_OVERFLOW,
         };
-        inst.emit(&mut buf2, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf2), &info, &mut state);
         let inst = Inst::Nop4;
-        inst.emit(&mut buf2, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf2), &info, &mut state);
 
         let buf2 = buf2.finish(&constants, state.ctrl_plane_mut());
 
@@ -2867,7 +2732,7 @@ mod test {
             taken: target(2),
             not_taken: target(3),
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         while buf.cur_offset() < 2000000 {
@@ -2875,16 +2740,16 @@ mod test {
                 buf.emit_island(0, state.ctrl_plane_mut());
             }
             let inst = Inst::Nop4;
-            inst.emit(&mut buf, &info, &mut state);
+            inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
         }
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         let buf = buf.finish(&constants, state.ctrl_plane_mut());
 
@@ -2914,7 +2779,7 @@ mod test {
             // go directly to the target.
             not_taken: BranchTarget::ResolvedOffset(2000000 + 4 - 4),
         };
-        inst.emit(&mut buf2, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf2), &info, &mut state);
 
         let buf2 = buf2.finish(&constants, state.ctrl_plane_mut());
 
@@ -2932,16 +2797,16 @@ mod test {
 
         buf.bind_label(label(0), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         while buf.cur_offset() < 2000000 {
             let inst = Inst::Nop4;
-            inst.emit(&mut buf, &info, &mut state);
+            inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
         }
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
@@ -2950,7 +2815,7 @@ mod test {
             taken: target(0),
             not_taken: target(1),
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         let buf = buf.finish(&constants, state.ctrl_plane_mut());
 
@@ -2963,11 +2828,11 @@ mod test {
             taken: BranchTarget::ResolvedOffset(8),
             not_taken: BranchTarget::ResolvedOffset(4 - (2000000 + 4)),
         };
-        inst.emit(&mut buf2, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf2), &info, &mut state);
         let inst = Inst::Jump {
             dest: BranchTarget::ResolvedOffset(-(2000000 + 8)),
         };
-        inst.emit(&mut buf2, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf2), &info, &mut state);
 
         let buf2 = buf2.finish(&constants, state.ctrl_plane_mut());
 
@@ -3022,38 +2887,38 @@ mod test {
             taken: target(1),
             not_taken: target(2),
         };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(3) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
         let inst = Inst::Jump { dest: target(0) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(4) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(4), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(5) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(5), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(7) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(6), state.ctrl_plane_mut());
         let inst = Inst::Nop4;
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(7), state.ctrl_plane_mut());
         let inst = Inst::Ret {};
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         let buf = buf.finish(&constants, state.ctrl_plane_mut());
 
@@ -3095,23 +2960,23 @@ mod test {
 
         buf.bind_label(label(0), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(1) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(1), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(2) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(2), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(3) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(3), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(4) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         buf.bind_label(label(4), state.ctrl_plane_mut());
         let inst = Inst::Jump { dest: target(1) };
-        inst.emit(&mut buf, &info, &mut state);
+        inst.emit(&mut MachBuffers::text_only(&mut buf), &info, &mut state);
 
         let buf = buf.finish(&constants, state.ctrl_plane_mut());
 
@@ -3206,7 +3071,7 @@ mod test {
         let lookahead = Inst::worst_case_size() + Inst::worst_case_island_growth();
         if buf.island_needed(lookahead) {
             let jump_around = buf.get_label();
-            Inst::gen_jump(jump_around).emit(buf, &emit_info(), state);
+            Inst::gen_jump(jump_around).emit(&mut MachBuffers::text_only(buf), &emit_info(), state);
             buf.emit_island(0, state.ctrl_plane_mut());
             buf.bind_label(jump_around, state.ctrl_plane_mut());
         }
@@ -3281,7 +3146,7 @@ mod test {
                 taken: target(1),
                 not_taken: target(0),
             };
-            inst.emit(buf, &emit_info(), state);
+            inst.emit(&mut MachBuffers::text_only(buf), &emit_info(), state);
         });
 
         for &handle in &handles {
@@ -3318,7 +3183,11 @@ mod test {
 
         let before = buf.cur_offset();
         let jump_around = buf.get_label();
-        Inst::gen_jump(jump_around).emit(&mut buf, &emit_info(), &mut state);
+        Inst::gen_jump(jump_around).emit(
+            &mut MachBuffers::text_only(&mut buf),
+            &emit_info(),
+            &mut state,
+        );
         buf.emit_island(0, state.ctrl_plane_mut());
         buf.bind_label(jump_around, state.ctrl_plane_mut());
         let after = buf.cur_offset();
@@ -3333,79 +3202,5 @@ mod test {
 
         let buf = buf.finish(&constants, state.ctrl_plane_mut());
         let _ = buf.total_size();
-    }
-
-    #[test]
-    fn test_separate_constants() {
-        use crate::ir::MemFlagsData;
-        use crate::isa::aarch64::inst::{AMode, writable_vreg, writable_xreg};
-
-        let info = emit_info();
-        let mut state = <Inst as MachInstEmit>::State::default();
-        let mut buf = MachBuffer::new();
-        buf.set_separate_constants(true);
-        let mut constants = VCodeConstants::with_capacity(1);
-        let constant = constants.insert(VCodeConstantData::U64([1, 2, 3, 4, 5, 6, 7, 8]));
-        buf.register_constants(&constants);
-
-        // `adrp x0, <page of constant>` and `ldr d0, [x0, <offset in page>]`.
-        Inst::AdrpConst {
-            rd: writable_xreg(0),
-            constant,
-        }
-        .emit(&mut buf, &info, &mut state);
-        Inst::FpuLoad64 {
-            rd: writable_vreg(0),
-            mem: AMode::ConstPageOff {
-                rn: xreg(0),
-                addr: constant,
-            },
-            flags: MemFlagsData::trusted(),
-        }
-        .emit(&mut buf, &info, &mut state);
-        let buf = buf.finish(&constants, state.ctrl_plane_mut());
-
-        // The constant is not in the code. The code refers to it with a
-        // relocation for each of the two instructions.
-        assert_eq!(buf.data().len(), 8);
-        assert_eq!(buf.constant_pool(), &[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(buf.constant_pool_align(), 8);
-        let reloc = |offset, kind| MachConstantReloc {
-            offset,
-            kind,
-            addend: 0,
-            constant_offset: 0,
-        };
-        assert_eq!(
-            buf.constant_pool_relocs(),
-            &[
-                reloc(0, Reloc::Aarch64AdrPrelPgHi21),
-                reloc(4, Reloc::Aarch64Ldst64AbsLo12Nc),
-            ]
-        );
-
-        // Place the constant at 0x14028 from the start of the text, which is
-        // 0x14 pages and 0x28 bytes further on.
-        let mut ctrl_plane = ControlPlane::default();
-        let mut text = MachTextSectionBuilder::<Inst>::new(1);
-        text.append(true, buf.data(), 4, &mut ctrl_plane);
-        for r in buf.constant_pool_relocs() {
-            assert!(text.resolve_constant_reloc(
-                r.offset.into(),
-                r.kind,
-                r.addend,
-                0x28 + u64::from(r.constant_offset)
-            ));
-        }
-        let mut code = text.finish(&mut ctrl_plane);
-        text.patch_constant_refs(&mut code, 0x14000);
-        let words: Vec<u32> = code
-            .chunks(4)
-            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
-            .collect();
-        // adrp x0, #0x14000
-        assert_eq!(words[0], 0x9000_00a0);
-        // ldr d0, [x0, #0x28]
-        assert_eq!(words[1], 0xfd40_1400);
     }
 }

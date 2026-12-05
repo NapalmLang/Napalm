@@ -2,7 +2,7 @@
 
 use cranelift_control::ControlPlane;
 
-use crate::ir::{self, types::*};
+use crate::ir::types::*;
 use crate::isa::aarch64;
 use crate::isa::aarch64::inst::*;
 use crate::trace;
@@ -12,7 +12,7 @@ use crate::trace;
 /// emitting some helper instructions that come immediately before the use
 /// of this amode.
 pub fn mem_finalize(
-    sink: Option<&mut MachBuffer<Inst>>,
+    sink: Option<&mut MachBuffers<Inst>>,
     mem: &AMode,
     access_ty: Type,
     state: &EmitState,
@@ -522,7 +522,7 @@ fn enc_vec_rr_pair(bits_12_16: u32, rd: Writable<Reg>, rn: Reg) -> u32 {
 
 fn enc_vec_rr_pair_long(u: u32, enc_size: u32, rd: Writable<Reg>, rn: Reg) -> u32 {
     debug_assert_eq!(u & 0b1, u);
-    debug_assert_eq!(enc_size & 0b1, enc_size);
+    debug_assert!(enc_size < 3);
 
     0b0_1_0_01110_00_10000_00_0_10_10_00000_00000
         | u << 29
@@ -741,28 +741,30 @@ fn enc_asimd_mod_imm(rd: Writable<Reg>, q_op: u32, cmode: u32, imm: u8) -> u32 {
 /// State carried between emissions of a sequence of instructions.
 #[derive(Default, Clone, Debug)]
 pub struct EmitState {
-    /// The user stack map for the upcoming instruction, as provided to
-    /// `pre_safepoint()`.
-    user_stack_map: Option<ir::UserStackMap>,
+    /// Tracks user stack maps for safepoint instructions.
+    stack_maps: StackMapEmitter<Inst>,
 
     /// Only used during fuzz-testing. Otherwise, it is a zero-sized struct and
     /// optimized away at compiletime. See [cranelift_control].
     ctrl_plane: ControlPlane,
 
     frame_layout: FrameLayout,
+
+    post_call_debug_tag_offset: Option<CodeOffset>,
 }
 
 impl MachInstEmitState<Inst> for EmitState {
     fn new(abi: &Callee<AArch64MachineDeps>, ctrl_plane: ControlPlane) -> Self {
         EmitState {
-            user_stack_map: None,
+            stack_maps: StackMapEmitter::default(),
             ctrl_plane,
             frame_layout: abi.frame_layout().clone(),
+            post_call_debug_tag_offset: None,
         }
     }
 
-    fn pre_safepoint(&mut self, user_stack_map: Option<ir::UserStackMap>) {
-        self.user_stack_map = user_stack_map;
+    fn stack_map_emitter(&mut self) -> &mut StackMapEmitter<Inst> {
+        &mut self.stack_maps
     }
 
     fn ctrl_plane_mut(&mut self) -> &mut ControlPlane {
@@ -776,15 +778,9 @@ impl MachInstEmitState<Inst> for EmitState {
     fn frame_layout(&self) -> &FrameLayout {
         &self.frame_layout
     }
-}
 
-impl EmitState {
-    fn take_stack_map(&mut self) -> Option<ir::UserStackMap> {
-        self.user_stack_map.take()
-    }
-
-    fn clear_post_insn(&mut self) {
-        self.user_stack_map = None;
+    fn post_call_debug_tag_offset_mut(&mut self) -> &mut Option<CodeOffset> {
+        &mut self.post_call_debug_tag_offset
     }
 }
 
@@ -805,7 +801,7 @@ impl MachInstEmit for Inst {
     type State = EmitState;
     type Info = EmitInfo;
 
-    fn emit(&self, sink: &mut MachBuffer<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
+    fn emit(&self, sink: &mut MachBuffers<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
         // N.B.: we *must* not exceed the "worst-case size" used to compute
         // where to insert islands, except when islands are explicitly triggered
         // (with an `EmitIsland`). We check this in debug builds. This is `mut`
@@ -1120,16 +1116,13 @@ impl MachInstEmit for Inst {
                         ));
                     }
                     &AMode::ConstPageOff { rn, addr } => {
-                        // The offset within the page is filled in when the
-                        // location of the separate constant pool is known.
-                        let label = sink.get_label_for_constant(addr);
-                        assert!(sink.is_separate_constant_label(label));
-                        let shift = access_ty.bytes().trailing_zeros() as u8;
-                        sink.use_label_at_offset(
-                            sink.cur_offset(),
-                            label,
-                            LabelUse::LdstLo12 { shift },
-                        );
+                        // The relocation fills in the constant's offset within its page.
+                        let kind = match access_ty.bytes() {
+                            8 => Reloc::Aarch64Ldst64AbsLo12Nc,
+                            16 => Reloc::Aarch64Ldst128AbsLo12Nc,
+                            n => panic!("no relocation for a constant load of {n} bytes"),
+                        };
+                        sink.use_constant(sink.cur_offset(), addr, kind, 0);
                         let zero = UImm12Scaled::maybe_from_i64(0, access_ty).unwrap();
                         sink.put4(enc_ldst_uimm12(op, zero, rn, rd));
                     }
@@ -1142,11 +1135,8 @@ impl MachInstEmit for Inst {
                             // encode an address of 0 in its place which will
                             // get filled in by relocation resolution later on.
                             MemLabel::Mach(label) => {
-                                sink.use_label_at_offset(
-                                    sink.cur_offset(),
-                                    *label,
-                                    LabelUse::Ldr19,
-                                );
+                                let use_offset = sink.cur_offset();
+                                sink.use_label_at_offset(use_offset, *label, LabelUse::Ldr19);
                                 0
                             }
                         } / 4;
@@ -2400,6 +2390,9 @@ impl MachInstEmit for Inst {
                     VecMisc2::Not => (0b1, 0b00101, 0b00),
                     VecMisc2::Neg => (0b1, 0b01011, enc_size),
                     VecMisc2::Abs => (0b0, 0b01011, enc_size),
+                    VecMisc2::Clz => (0b1, 0b00100, enc_size),
+                    VecMisc2::Cls => (0b0, 0b00100, enc_size),
+                    VecMisc2::Rbit => (0b1, 0b00101, 0b01),
                     VecMisc2::Fabs => {
                         debug_assert!(
                             size == VectorSize::Size32x2
@@ -3133,6 +3126,7 @@ impl MachInstEmit for Inst {
                     VecRRPairLongOp::Uaddlp8 => (0b1, 0b0),
                     VecRRPairLongOp::Saddlp16 => (0b0, 0b1),
                     VecRRPairLongOp::Uaddlp16 => (0b1, 0b1),
+                    VecRRPairLongOp::Uaddlp32 => (0b1, 0b10),
                 };
 
                 sink.put4(enc_vec_rr_pair_long(u, size, rd, rn));
@@ -3210,6 +3204,34 @@ impl MachInstEmit for Inst {
                         debug_assert_ne!(size, VectorSize::Size64x2);
 
                         (0b000_01110_00_1 | enc_size << 1, 0b011001)
+                    }
+                    VecALUOp::Sabd => {
+                        debug_assert_ne!(size, VectorSize::Size64x2);
+                        (0b000_01110_00_1 | enc_size << 1, 0b011101)
+                    }
+                    VecALUOp::Uabd => {
+                        debug_assert_ne!(size, VectorSize::Size64x2);
+                        (0b001_01110_00_1 | enc_size << 1, 0b011101)
+                    }
+                    VecALUOp::Shadd => {
+                        debug_assert_ne!(size, VectorSize::Size64x2);
+                        (0b000_01110_00_1 | enc_size << 1, 0b000001)
+                    }
+                    VecALUOp::Uhadd => {
+                        debug_assert_ne!(size, VectorSize::Size64x2);
+                        (0b001_01110_00_1 | enc_size << 1, 0b000001)
+                    }
+                    VecALUOp::Shsub => {
+                        debug_assert_ne!(size, VectorSize::Size64x2);
+                        (0b000_01110_00_1 | enc_size << 1, 0b001001)
+                    }
+                    VecALUOp::Uhsub => {
+                        debug_assert_ne!(size, VectorSize::Size64x2);
+                        (0b001_01110_00_1 | enc_size << 1, 0b001001)
+                    }
+                    VecALUOp::Srhadd => {
+                        debug_assert_ne!(size, VectorSize::Size64x2);
+                        (0b000_01110_00_1 | enc_size << 1, 0b000101)
                     }
                     VecALUOp::Urhadd => {
                         debug_assert_ne!(size, VectorSize::Size64x2);
@@ -3427,12 +3449,11 @@ impl MachInstEmit for Inst {
             }
             &Inst::Call { ref info } => {
                 let start = sink.cur_offset();
-                let user_stack_map = state.take_stack_map();
                 sink.add_reloc(Reloc::Arm64Call, &info.dest, 0);
                 sink.put4(enc_jump26(0b100101, 0));
-                if let Some(s) = user_stack_map {
+                if let Some(s) = state.stack_maps.take(sink) {
                     let offset = sink.cur_offset();
-                    sink.push_user_stack_map(state, offset, s);
+                    state.stack_maps.push(sink, &state.frame_layout, offset, s);
                 }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
@@ -3443,6 +3464,7 @@ impl MachInstEmit for Inst {
                 } else {
                     sink.add_call_site();
                 }
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
                 if info.callee_pop_size > 0 {
                     let callee_pop_size =
@@ -3453,7 +3475,8 @@ impl MachInstEmit for Inst {
                 }
 
                 if info.patchable {
-                    sink.add_patchable_call_site(sink.cur_offset() - start);
+                    let call_len = sink.cur_offset() - start;
+                    sink.add_patchable_call_site(call_len);
                 } else {
                     // Load any stack-carried return values.
                     info.emit_retval_loads::<AArch64MachineDeps, _, _>(
@@ -3477,13 +3500,12 @@ impl MachInstEmit for Inst {
                 start_off = sink.cur_offset();
             }
             &Inst::CallInd { ref info } => {
-                let user_stack_map = state.take_stack_map();
                 sink.put4(
                     0b1101011_0001_11111_000000_00000_00000 | (machreg_to_gpr(info.dest) << 5),
                 );
-                if let Some(s) = user_stack_map {
+                if let Some(s) = state.stack_maps.take(sink) {
                     let offset = sink.cur_offset();
-                    sink.push_user_stack_map(state, offset, s);
+                    state.stack_maps.push(sink, &state.frame_layout, offset, s);
                 }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
@@ -3494,6 +3516,7 @@ impl MachInstEmit for Inst {
                 } else {
                     sink.add_call_site();
                 }
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
                 if info.callee_pop_size > 0 {
                     let callee_pop_size =
@@ -3655,11 +3678,8 @@ impl MachInstEmit for Inst {
                 sink.put4(enc_adrp(off, rd));
             }
             &Inst::AdrpConst { rd, constant } => {
-                // The page offset is filled in when the location of the
-                // separate constant pool is known.
-                let label = sink.get_label_for_constant(constant);
-                assert!(sink.is_separate_constant_label(label));
-                sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::AdrpPage21);
+                // The relocation fills in the page address.
+                sink.use_constant(sink.cur_offset(), constant, Reloc::Aarch64AdrPrelPgHi21, 0);
                 sink.put4(enc_adrp(0, rd));
             }
             &Inst::Word4 { data } => {
@@ -4080,6 +4100,32 @@ impl MachInstEmit for Inst {
                 // Nothing.
             }
 
+            &Inst::StackLimitJump { limit, ref handler } => {
+                // Generate the following code:
+                //         subs  xzr, sp, limit, uxtx
+                //         b.hs  .ok          ;; `sp >= limit`: no overflow
+                //         b     handler      ;; tail call
+                // .ok:
+                Inst::AluRRRExtend {
+                    alu_op: ALUOp::SubS,
+                    size: OperandSize::Size64,
+                    rd: writable_zero_reg(),
+                    rn: stack_reg(),
+                    rm: limit,
+                    extendop: ExtendOp::UXTX,
+                }
+                .emit(sink, emit_info, state);
+                let ok = sink.get_label();
+                let off = sink.cur_offset();
+                sink.put4(enc_conditional_br(
+                    BranchTarget::Label(ok),
+                    CondBrKind::Cond(Cond::Hs),
+                ));
+                sink.use_label_at_offset(off, ok, LabelUse::Branch19);
+                sink.add_reloc(Reloc::Arm64Call, &**handler, 0);
+                sink.put4(enc_jump26(0b000101, 0));
+                sink.bind_label(ok, state.ctrl_plane_mut());
+            }
             &Inst::StackProbeLoop { start, end, step } => {
                 assert!(emit_info.flags.enable_probestack());
 
@@ -4150,7 +4196,9 @@ impl MachInstEmit for Inst {
                 trap_code,
                 ..
             } => {
-                let stack_map = state.take_stack_map();
+                // Note: this may emit a NOP, so it must come before recording
+                // the trap below.
+                let stack_map = state.stack_maps.take(sink);
 
                 // Record the address of the load in the trap table so a signal
                 // handler can later distinguish whether a segfault is its
@@ -4164,7 +4212,10 @@ impl MachInstEmit for Inst {
                 // that observes the fault resumes by re-executing the load, so
                 // that is the PC at which the suspended frame is inspected.
                 if let Some(stack_map) = stack_map {
-                    sink.push_user_stack_map(state, sink.cur_offset(), stack_map);
+                    let offset = sink.cur_offset();
+                    state
+                        .stack_maps
+                        .push(sink, &state.frame_layout, offset, stack_map);
                 }
 
                 // Emit `ldr dst, [load_ptr]`. Reuse the `dst` address as the
@@ -4190,8 +4241,6 @@ impl MachInstEmit for Inst {
             self,
             end_off - start_off
         );
-
-        state.clear_post_insn();
     }
 
     fn pretty_print_inst(&self, state: &mut Self::State) -> String {
@@ -4200,13 +4249,13 @@ impl MachInstEmit for Inst {
 }
 
 fn emit_return_call_common_sequence<T>(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
     info: &ReturnCallInfo<T>,
 ) {
     for inst in AArch64MachineDeps::gen_clobber_restore(
-        CallConv::Tail,
+        info.call_conv,
         &emit_info.flags,
         state.frame_layout(),
     ) {

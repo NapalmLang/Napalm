@@ -8,7 +8,7 @@ use cranelift_assembler_x64 as asm;
 
 /// A small helper to generate a signed conversion instruction.
 fn emit_signed_cvt(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     info: &EmitInfo,
     state: &mut EmitState,
     src: Reg,
@@ -29,7 +29,7 @@ fn emit_signed_cvt(
 }
 
 /// Emits a one way conditional jump if CC is set (true).
-fn one_way_jmp(sink: &mut MachBuffer<Inst>, cc: CC, label: MachLabel) {
+fn one_way_jmp(sink: &mut MachBuffers<Inst>, cc: CC, label: MachLabel) {
     let cond_start = sink.cur_offset();
     let cond_disp_off = cond_start + 2;
     sink.use_label_at_offset(cond_disp_off, label, LabelUse::JmpRel32);
@@ -39,7 +39,7 @@ fn one_way_jmp(sink: &mut MachBuffer<Inst>, cc: CC, label: MachLabel) {
 
 /// Like `one_way_jmp` above emitting a conditional jump, but also using
 /// `MachBuffer::add_cond_branch`.
-fn cond_jmp(sink: &mut MachBuffer<Inst>, cc: CC, label: MachLabel) {
+fn cond_jmp(sink: &mut MachBuffers<Inst>, cc: CC, label: MachLabel) {
     let cond_start = sink.cur_offset();
     let cond_disp_off = cond_start + 2;
     let cond_end = cond_start + 6;
@@ -56,7 +56,7 @@ fn cond_jmp(sink: &mut MachBuffer<Inst>, cc: CC, label: MachLabel) {
     debug_assert_eq!(sink.cur_offset(), cond_end);
 }
 
-fn emit_jcc_no_offset(sink: &mut MachBuffer<Inst>, cc: CC) {
+fn emit_jcc_no_offset(sink: &mut MachBuffers<Inst>, cc: CC) {
     // Note that the disassembler matches Capstone which doesn't match the `CC`
     // enum directly as Intel has multiple mnemonics use the same encoding.
     let inst: AsmInst = match cc {
@@ -85,7 +85,7 @@ fn emit_jcc_no_offset(sink: &mut MachBuffer<Inst>, cc: CC) {
 }
 
 /// Emits an unconditional branch.
-fn uncond_jmp(sink: &mut MachBuffer<Inst>, label: MachLabel) {
+fn uncond_jmp(sink: &mut MachBuffers<Inst>, label: MachLabel) {
     let uncond_start = sink.cur_offset();
     let uncond_disp_off = uncond_start + 1;
     let uncond_end = uncond_start + 5;
@@ -161,7 +161,7 @@ fn emit_reloc(sink: &mut MachBuffer<Inst>, kind: Reloc, name: &ExternalName, add
 ///   care?)
 pub(crate) fn emit(
     inst: &Inst,
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     info: &EmitInfo,
     state: &mut EmitState,
 ) {
@@ -327,6 +327,16 @@ pub(crate) fn emit(
             sink.bind_label(next, state.ctrl_plane_mut());
         }
 
+        Inst::StackLimitJump { limit, handler } => {
+            // Generate the following code:
+            //         cmp  limit, rsp
+            //         ja   handler      ;; `limit > rsp`: overflow; tail call
+            asm::inst::cmpq_rm::new(Gpr::unwrap_new(*limit), Gpr::RSP).emit(sink, info, state);
+            emit_jcc_no_offset(sink, CC::NBE);
+            let offset = sink.cur_offset();
+            sink.add_reloc_at_offset(offset - 4, Reloc::X86CallPCRel4, &**handler, -4);
+        }
+
         Inst::StackProbeLoop {
             tmp,
             frame_size,
@@ -410,7 +420,6 @@ pub(crate) fn emit(
 
         Inst::CallKnown { info: call_info } => {
             let start = sink.cur_offset();
-            let stack_map = state.take_stack_map();
 
             asm::inst::callq_d::new(0).emit(sink, info, state);
 
@@ -422,8 +431,8 @@ pub(crate) fn emit(
             let len = sink.cur_offset();
             sink.add_reloc_at_offset(len - 4, Reloc::X86CallPCRel4, &call_info.dest, -4);
 
-            if let Some(s) = stack_map {
-                sink.push_user_stack_map(state, len, s);
+            if let Some(s) = state.stack_maps.take(sink) {
+                state.stack_maps.push(sink, &state.frame_layout, len, s);
             }
 
             if let Some(try_call) = call_info.try_call_info.as_ref() {
@@ -434,6 +443,7 @@ pub(crate) fn emit(
             } else {
                 sink.add_call_site();
             }
+            state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
             // Reclaim the outgoing argument area that was released by the
             // callee, to ensure that StackAMode values are always computed from
@@ -446,7 +456,8 @@ pub(crate) fn emit(
             }
 
             if call_info.patchable {
-                sink.add_patchable_call_site(sink.cur_offset() - start);
+                let call_len = sink.cur_offset() - start;
+                sink.add_patchable_call_site(call_len);
             } else {
                 // Load any stack-carried return values.
                 call_info.emit_retval_loads::<X64ABIMachineSpec, _, _>(
@@ -494,8 +505,6 @@ pub(crate) fn emit(
         Inst::CallUnknown {
             info: call_info, ..
         } => {
-            let stack_map = state.take_stack_map();
-
             let dest = match call_info.dest.clone() {
                 RegMem::Reg { reg } => asm::GprMem::Gpr(Gpr::unwrap_new(reg)),
                 RegMem::Mem { addr } => asm::GprMem::Mem(addr.into()),
@@ -503,9 +512,9 @@ pub(crate) fn emit(
 
             asm::inst::callq_m::new(dest).emit(sink, info, state);
 
-            if let Some(s) = stack_map {
+            if let Some(s) = state.stack_maps.take(sink) {
                 let offset = sink.cur_offset();
-                sink.push_user_stack_map(state, offset, s);
+                state.stack_maps.push(sink, &state.frame_layout, offset, s);
             }
 
             if let Some(try_call) = call_info.try_call_info.as_ref() {
@@ -516,6 +525,7 @@ pub(crate) fn emit(
             } else {
                 sink.add_call_site();
             }
+            state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
             // Reclaim the outgoing argument area that was released by the callee, to ensure that
             // StackAMode values are always computed from a consistent SP.
@@ -550,8 +560,6 @@ pub(crate) fn emit(
             in_payload0,
             out_payload0,
         } => {
-            let stack_map = state.take_stack_map();
-
             // Note that we do not emit anything for preserving and restoring
             // ordinary registers here: That's taken care of by regalloc for us,
             // since we marked this instruction as clobbering all registers.
@@ -645,8 +653,9 @@ pub(crate) fn emit(
             asm::inst::jmpq_m::new(tmp1.to_reg()).emit(sink, info, state);
 
             sink.bind_label(resume, state.ctrl_plane_mut());
-            if let Some(s) = stack_map {
-                sink.push_user_stack_map(state, sink.cur_offset(), s);
+            if let Some(s) = state.stack_maps.take(sink) {
+                let offset = sink.cur_offset();
+                state.stack_maps.push(sink, &state.frame_layout, offset, s);
             }
         }
 
@@ -656,7 +665,9 @@ pub(crate) fn emit(
             trap_code,
             ..
         } => {
-            let stack_map = state.take_stack_map();
+            // Note: this may emit a NOP, so it must come before recording the
+            // trap below.
+            let stack_map = state.stack_maps.take(sink);
 
             // Record the address of load in the trap table so a signal handler
             // can later distinguish whether a segfault is its fault.
@@ -669,7 +680,10 @@ pub(crate) fn emit(
             // that observes the fault resumes by re-executing the load, so
             // that is the PC at which the suspended frame is inspected.
             if let Some(stack_map) = stack_map {
-                sink.push_user_stack_map(state, sink.cur_offset(), stack_map);
+                let offset = sink.cur_offset();
+                state
+                    .stack_maps
+                    .push(sink, &state.frame_layout, offset, stack_map);
             }
 
             let load_ptr_addr = SyntheticAmode::real(Amode::imm_reg(0, **load_ptr));
@@ -1778,6 +1792,7 @@ pub(crate) fn emit(
                 -4,
             );
             sink.put4(0); // offset
+            state.post_call_debug_tag_offset = Some(sink.cur_offset());
         }
 
         Inst::MachOTlsGetAddr { symbol, dst } => {
@@ -1797,6 +1812,7 @@ pub(crate) fn emit(
                 trap: None,
             })
             .emit(sink, info, state);
+            state.post_call_debug_tag_offset = Some(sink.cur_offset());
         }
 
         Inst::CoffTlsGetAddr { symbol, dst, tmp } => {
@@ -1891,8 +1907,6 @@ pub(crate) fn emit(
             );
         }
     }
-
-    state.clear_post_insn();
 }
 
 /// Emit the common sequence used for both direct and indirect tail calls:
@@ -1907,7 +1921,7 @@ pub(crate) fn emit(
 ///
 /// * Move the return address into its stack slot.
 fn emit_return_call_common_sequence<T>(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     info: &EmitInfo,
     state: &mut EmitState,
     call_info: &ReturnCallInfo<T>,
@@ -1957,14 +1971,14 @@ fn emit_return_call_common_sequence<T>(
 
 /// Convenience trait to have an `emit` method on all `asm::inst::*` variants.
 trait ExternalEmit {
-    fn emit(self, sink: &mut MachBuffer<Inst>, info: &EmitInfo, state: &mut EmitState);
+    fn emit(self, sink: &mut MachBuffers<Inst>, info: &EmitInfo, state: &mut EmitState);
 }
 
 impl<I> ExternalEmit for I
 where
     I: Into<asm::inst::Inst<CraneliftRegisters>>,
 {
-    fn emit(self, sink: &mut MachBuffer<Inst>, info: &EmitInfo, state: &mut EmitState) {
+    fn emit(self, sink: &mut MachBuffers<Inst>, info: &EmitInfo, state: &mut EmitState) {
         Inst::External { inst: self.into() }.emit(sink, info, state)
     }
 }

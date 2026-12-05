@@ -30,7 +30,7 @@ pub use crate::runtime::code_memory::CustomCodeMemory;
 pub use wasmtime_cache::{Cache, CacheConfig};
 #[cfg(all(feature = "incremental-cache", feature = "cranelift"))]
 pub use wasmtime_environ::CacheStore;
-pub use wasmtime_environ::Inlining;
+pub use wasmtime_environ::{Inlining, RrConfig};
 
 pub(crate) const DEFAULT_WASM_BACKTRACE_MAX_FRAMES: NonZeroUsize = NonZeroUsize::new(20).unwrap();
 
@@ -84,7 +84,12 @@ impl From<PoolingAllocationConfig> for InstanceAllocationStrategy {
 #[derive(Clone)]
 /// Configure the strategy used for versioning in serializing and deserializing [`crate::Module`].
 pub enum ModuleVersionStrategy {
-    /// Use the wasmtime crate's Cargo package version.
+    /// Use the wasmtime crate's full Cargo package version, including the
+    /// major, minor, and patch components (e.g. `"50.0.1"`).
+    ///
+    /// This means that, by default, modules serialized by one release of
+    /// Wasmtime can only be deserialized by exactly the same release of
+    /// Wasmtime, including patch releases.
     WasmtimeVersion,
     /// Use a custom version string. Must be at most 255 bytes.
     Custom(String),
@@ -112,25 +117,11 @@ impl ModuleVersionStrategy {
     /// Get the string-encoding version of the module.
     pub fn as_str(&self) -> &str {
         match &self {
-            Self::WasmtimeVersion => env!("CARGO_PKG_VERSION_MAJOR"),
+            Self::WasmtimeVersion => env!("CARGO_PKG_VERSION"),
             Self::Custom(c) => c,
             Self::None => "",
         }
     }
-}
-
-/// Configuration for record/replay
-#[derive(Clone)]
-#[non_exhaustive]
-pub enum RRConfig {
-    #[cfg(feature = "rr")]
-    /// Recording on store is enabled
-    Recording,
-    #[cfg(feature = "rr")]
-    /// Replaying on store is enabled
-    Replaying,
-    /// No record/replay is enabled
-    None,
 }
 
 /// Global configuration options used to create an [`Engine`]
@@ -196,7 +187,6 @@ pub struct Config {
     pub(crate) detect_host_feature: Option<fn(&str) -> Option<bool>>,
     pub(crate) x86_float_abi_ok: Option<bool>,
     pub(crate) shared_memory: bool,
-    pub(crate) rr_config: RRConfig,
 }
 
 /// User-provided configuration for the compiler.
@@ -316,7 +306,6 @@ impl Config {
             detect_host_feature: None,
             x86_float_abi_ok: None,
             shared_memory: false,
-            rr_config: RRConfig::None,
         };
         ret.wasm_backtrace_details(WasmBacktraceDetails::Environment);
         ret
@@ -516,6 +505,9 @@ impl Config {
     /// if the value is `Some` and will otherwise restore the default `Some`
     /// value.
     ///
+    /// ***Note:*** Wasm backtraces are not yet OOM-safe; see
+    /// [`Config::wasm_backtrace_max_frames`] for details.
+    ///
     /// [`WasmBacktrace`]: crate::WasmBacktrace
     #[deprecated = "use `wasm_backtrace_max_frames` instead"]
     pub fn wasm_backtrace(&mut self, enable: bool) -> &mut Self {
@@ -592,6 +584,13 @@ impl Config {
     ///
     /// The default value is 20.
     ///
+    /// ***Note:*** Capturing and symbolizing Wasm backtraces is not yet
+    /// OOM-safe: when backtraces are enabled, an allocation failure while
+    /// building a backtrace (for example, when a module with a name section
+    /// traps) may abort the process rather than return an
+    /// [`OutOfMemory`](crate::OutOfMemory) error. Set this option to `None` if
+    /// you rely on Wasmtime's OOM handling for Wasm execution.
+    ///
     /// [`WasmBacktrace`]: crate::WasmBacktrace
     pub fn wasm_backtrace_max_frames(&mut self, limit: Option<NonZeroUsize>) -> &mut Self {
         self.wasm_backtrace_max_frames = limit;
@@ -646,6 +645,15 @@ impl Config {
     /// fuel consumption metrics should not reuse a [`Store`] after a trap and
     /// should not rely on the precise value of [`Store::get_fuel`] in the event
     /// of a trap.
+    ///
+    /// Some configuration options make the fuel consumed by instantiation
+    /// depend on the host. When [`Config::memory_init_cow`] is enabled, which
+    /// it is by default, initializing linear memory consumes no fuel where the
+    /// initial image can be mapped copy-on-write (on Linux, or for a module
+    /// loaded from a file on other Unix platforms). Elsewhere the image is
+    /// copied instead, and the copy consumes fuel for the image's full size,
+    /// which is rounded up to the host page size. To consume the same fuel on
+    /// every platform, disable [`Config::memory_init_cow`].
     ///
     /// By default this option is `false`.
     ///
@@ -1328,11 +1336,7 @@ impl Config {
     /// Configures whether the WebAssembly memory64 [proposal] will
     /// be enabled for compilation.
     ///
-    /// Note that this the upstream specification is not finalized and Wasmtime
-    /// may also have bugs for this feature since it hasn't been exercised
-    /// much.
-    ///
-    /// This is `false` by default.
+    /// This is `true` by default.
     ///
     /// [proposal]: https://github.com/webassembly/memory64
     pub fn wasm_memory64(&mut self, enable: bool) -> &mut Self {
@@ -2333,7 +2337,9 @@ impl Config {
     /// This effects the behavior of [`crate::Module::serialize()`], as well as
     /// [`crate::Module::deserialize()`] and related functions.
     ///
-    /// The default strategy is to use the wasmtime crate's Cargo package version.
+    /// The default strategy is to use the wasmtime crate's full Cargo package
+    /// version (major, minor, and patch), so artifacts are only compatible
+    /// with the exact same release of Wasmtime.
     pub fn module_version(&mut self, strategy: ModuleVersionStrategy) -> Result<&mut Self> {
         match strategy {
             // This case requires special precondition for assertion in SerializedModule::to_bytes
@@ -2418,6 +2424,10 @@ impl Config {
     ///   the module must have been compiled with this setting enabled as well.
     /// * Windows - there is no support for this feature at this time. Memory
     ///   initialization will always copy bytes.
+    ///
+    /// Because of this, with [`Config::consume_fuel`] enabled the fuel consumed
+    /// by instantiation can differ between platforms while this option is
+    /// enabled. See [`Config::consume_fuel`] for more details.
     ///
     /// By default this option is enabled.
     ///
@@ -2824,13 +2834,13 @@ impl Config {
             bail!("support for stack switching was disabled at compile time")
         }
 
-        match &self.rr_config {
-            #[cfg(feature = "rr")]
-            RRConfig::Recording | RRConfig::Replaying => {
-                self.validate_rr_determinism_conflicts()?;
+        let rr = self.tunables.rr.flatten();
+        if rr.is_some() {
+            if !cfg!(feature = "rr") {
+                bail!("support for record/replay was disabled at compile time");
             }
-            RRConfig::None => {}
-        };
+            self.validate_rr_determinism_conflicts()?;
+        }
 
         let mut tunables = Tunables::default_for_target(&self.compiler_target())?;
 
@@ -2845,9 +2855,10 @@ impl Config {
         // is missing this is disabled.
         tunables.concurrency_support = cfg!(feature = "component-model-async");
 
-        #[cfg(feature = "rr")]
-        {
-            tunables.recording = matches!(self.rr_config, RRConfig::Recording);
+        // Record/replay requires deterministic relaxed SIMD by default;
+        // `validate_rr_determinism_conflicts` rejects disabling it.
+        if rr.is_some() {
+            tunables.relaxed_simd_deterministic = true;
         }
 
         // If no target is explicitly specified then further refine `tunables`
@@ -3242,6 +3253,16 @@ impl Config {
             {
                 bail!("`native_unwind_info` cannot be disabled on Windows");
             }
+        }
+
+        // Record/replay requires that floating-point results not depend on the
+        // host, so that a trace replays the same on another architecture.
+        if tunables.rr.is_some()
+            && !self
+                .compiler_config_mut()
+                .ensure_setting_unset_or_given("enable_nan_canonicalization", "true")
+        {
+            bail!("NaN canonicalization cannot be disabled when determinism is enforced");
         }
 
         // We require frame pointers for correct stack walking, which is safety
@@ -3653,38 +3674,31 @@ impl Config {
     /// Validate if the current configuration has conflicting overrides that prevent
     /// execution determinism. Returns an error if a conflict exists.
     ///
-    /// Note: Keep this in sync with [`Config::enforce_determinism`].
+    /// NaN canonicalization is a compiler setting, so `build_compiler`
+    /// enforces it instead.
     #[inline]
-    #[cfg(feature = "rr")]
     pub(crate) fn validate_rr_determinism_conflicts(&self) -> Result<()> {
         if let Some(v) = self.tunables.relaxed_simd_deterministic {
             if v == false {
                 bail!("Relaxed deterministic SIMD cannot be disabled when determinism is enforced");
             }
         }
-        #[cfg(any(feature = "cranelift", feature = "winch"))]
-        if let Some((v, _)) = self
-            .compiler_config
-            .as_ref()
-            .and_then(|c| c.settings.get("enable_nan_canonicalization"))
-        {
-            if v != "true" {
-                bail!("NaN canonicalization cannot be disabled when determinism is enforced");
-            }
-        }
         Ok(())
     }
 
-    /// Enable execution trace recording or replaying to the configuration.
+    /// Enables recording (`Store::new_recording`) or replay, or with `None`
+    /// (the default) neither.
     ///
-    /// When either recording/replaying are enabled, validation fails if settings
-    /// that control determinism are not set appropriately. In particular, RR requires
-    /// doing the following:
-    /// * Enabling NaN canonicalization with [`Config::cranelift_nan_canonicalization`].
-    /// * Enabling deterministic relaxed SIMD with [`Config::relaxed_simd_deterministic`].
+    /// Compiled artifacts are specific to this setting: for example, a module
+    /// that was compiled for recording cannot be loaded for replay.
+    ///
+    /// This feature is experimental, and requires the `rr` Cargo feature.
+    /// Unless explicitly configured otherwise,
+    /// this enables NaN canonicalization and deterministic relaxed SIMD;
+    /// explicitly disabling either makes engine creation fail.
     #[inline]
-    pub fn rr(&mut self, cfg: RRConfig) -> &mut Self {
-        self.rr_config = cfg;
+    pub fn rr(&mut self, cfg: Option<RrConfig>) -> &mut Self {
+        self.tunables.rr = Some(cfg);
         self
     }
 

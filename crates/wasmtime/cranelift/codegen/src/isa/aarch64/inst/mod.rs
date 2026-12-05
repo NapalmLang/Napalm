@@ -100,6 +100,8 @@ pub struct ReturnCallInfo<T> {
     pub key: Option<APIKey>,
     /// Whether pointer-auth return addresses are signed even without frame setup.
     pub sign_return_address_all: bool,
+    /// The calling convention of both the caller and the callee.
+    pub call_conv: CallConv,
 }
 
 fn count_zero_half_words(mut value: u64, num_half_words: u8) -> usize {
@@ -988,7 +990,12 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             // This shouldn't be a fixed register constraint, but it's not clear how to pick a
             // register that won't be clobbered by the callee-save restore code emitted with a
             // return_call_indirect.
-            collector.reg_fixed_use(&mut info.dest, xreg(1));
+            //
+            // `x9` is neither an argument register nor callee-saved in any calling
+            // convention that supports `return_call`s. The `debug_assert`s in
+            // `gen_return_call_ind_info` check both assumptions.
+            let dest_reg = xreg(9);
+            collector.reg_fixed_use(&mut info.dest, dest_reg);
             for CallArgPair { vreg, preg } in &mut info.uses {
                 collector.reg_fixed_use(vreg, *preg);
             }
@@ -1065,6 +1072,11 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
         Inst::StackProbeLoop { start, end, .. } => {
             collector.reg_early_def(start);
             collector.reg_use(end);
+        }
+        Inst::StackLimitJump { .. } => {
+            // Only generated in the prologue, after register allocation, using
+            // fixed scratch registers that aren't visible to regalloc.
+            unreachable!("only generated after register allocation")
         }
         Inst::InterruptPoll {
             dst,
@@ -2478,6 +2490,9 @@ impl Inst {
                     VecRRPairLongOp::Uaddlp16 => {
                         ("uaddlp", VectorSize::Size32x4, VectorSize::Size16x8)
                     }
+                    VecRRPairLongOp::Uaddlp32 => {
+                        ("uaddlp", VectorSize::Size64x2, VectorSize::Size32x4)
+                    }
                 };
                 let rd = pretty_print_vreg_vector(rd.to_reg(), dest);
                 let rn = pretty_print_vreg_vector(rn, src);
@@ -2514,6 +2529,13 @@ impl Inst {
                     VecALUOp::Smin => ("smin", size),
                     VecALUOp::Umax => ("umax", size),
                     VecALUOp::Smax => ("smax", size),
+                    VecALUOp::Sabd => ("sabd", size),
+                    VecALUOp::Uabd => ("uabd", size),
+                    VecALUOp::Shadd => ("shadd", size),
+                    VecALUOp::Uhadd => ("uhadd", size),
+                    VecALUOp::Shsub => ("shsub", size),
+                    VecALUOp::Uhsub => ("uhsub", size),
+                    VecALUOp::Srhadd => ("srhadd", size),
                     VecALUOp::Urhadd => ("urhadd", size),
                     VecALUOp::Fadd => ("fadd", size),
                     VecALUOp::Fsub => ("fsub", size),
@@ -2674,6 +2696,9 @@ impl Inst {
                 let (op, size, suffix) = match op {
                     VecMisc2::Neg => ("neg", size, ""),
                     VecMisc2::Abs => ("abs", size, ""),
+                    VecMisc2::Clz => ("clz", size, ""),
+                    VecMisc2::Cls => ("cls", size, ""),
+                    VecMisc2::Rbit => ("rbit", size, ""),
                     VecMisc2::Fabs => ("fabs", size, ""),
                     VecMisc2::Fneg => ("fneg", size, ""),
                     VecMisc2::Fsqrt => ("fsqrt", size, ""),
@@ -3183,6 +3208,10 @@ impl Inst {
             &Inst::SequencePoint {} => {
                 format!("sequence_point")
             }
+            &Inst::StackLimitJump { limit, ref handler } => {
+                let limit = pretty_print_reg(limit);
+                format!("subs xzr, sp, {limit}, UXTX ; b.hs $ok ; b {handler:?} ; $ok:")
+            }
             &Inst::StackProbeLoop { start, end, step } => {
                 let start = pretty_print_reg(start.to_reg());
                 let end = pretty_print_reg(end);
@@ -3242,13 +3271,11 @@ pub enum LabelUse {
     /// relocation. This has the same 4KiB-alignment requirement as
     /// `AdrpPage21`, with which it is paired.
     AddLo12,
-    /// Low 12 bits of the label's address, divided by the access size, in the
-    /// 12-bit immediate of a load or store (unsigned offset), bits 21:10.
-    /// Equivalent to the `R_AARCH64_LDST64_ABS_LO12_NC` and
-    /// `R_AARCH64_LDST128_ABS_LO12_NC` relocations. This has the same
-    /// 4KiB-alignment requirement as `AdrpPage21`, with which it is paired.
+    /// Equivalent to `R_AARCH64_LDST64_ABS_LO12_NC` or
+    /// `R_AARCH64_LDST128_ABS_LO12_NC`, depending on the access size. This has
+    /// the same 4KiB-alignment requirement as `AdrpPage21`.
     LdstLo12 {
-        /// log2 of the access size in bytes.
+        /// The log2 of the access size in bytes.
         shift: u8,
     },
 }
@@ -3352,7 +3379,16 @@ impl MachInstLabelUse for LabelUse {
             _ => false,
         };
         let insn_word = if is_add {
-            insn_word.wrapping_add(pc_rel_inserted)
+            // The range checks above only consider the label distance, not
+            // the addend already in the buffer, so check that the final value
+            // actually fits rather than silently wrapping.
+            let value = i64::from(insn_word as i32) + i64::from(pc_rel_inserted as i32);
+            i32::try_from(value).unwrap_or_else(|_| {
+                panic!(
+                    "{self:?} displacement out of range: use_offset={use_offset:#x} \
+                     label_offset={label_offset:#x} addend={insn_word:#x}"
+                )
+            }) as u32
         } else {
             (insn_word & !mask) | pc_rel_inserted
         };
@@ -3440,15 +3476,6 @@ impl MachInstLabelUse for LabelUse {
             (Reloc::Aarch64AddAbsLo12Nc, 0) => Some(LabelUse::AddLo12),
             (Reloc::Aarch64Ldst64AbsLo12Nc, 0) => Some(LabelUse::LdstLo12 { shift: 3 }),
             (Reloc::Aarch64Ldst128AbsLo12Nc, 0) => Some(LabelUse::LdstLo12 { shift: 4 }),
-            _ => None,
-        }
-    }
-
-    fn to_reloc(self) -> Option<(Reloc, Addend)> {
-        match self {
-            LabelUse::AdrpPage21 => Some((Reloc::Aarch64AdrPrelPgHi21, 0)),
-            LabelUse::LdstLo12 { shift: 3 } => Some((Reloc::Aarch64Ldst64AbsLo12Nc, 0)),
-            LabelUse::LdstLo12 { shift: 4 } => Some((Reloc::Aarch64Ldst128AbsLo12Nc, 0)),
             _ => None,
         }
     }

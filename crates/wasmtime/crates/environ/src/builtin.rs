@@ -149,6 +149,20 @@ macro_rules! foreach_builtin_function {
             // been previously filled in.
             raise(vmctx: vmctx);
 
+            // Raises a stack-overflow trap.
+            //
+            // This is used when signals-based-traps are disabled: the
+            // stack-limit check in the prologue of each compiled wasm function
+            // tail-calls this builtin's trampoline if the stack limit has been
+            // exceeded. That happens before the wasm function has set up its
+            // frame, with all of its arguments still in place, which works
+            // because every wasm function's signature starts with the same
+            // `vmctx` parameter as this builtin's. The trampoline must never
+            // return to the wasm function's caller, which would be expecting
+            // a different signature's results; this always "fails" and so the
+            // trampoline always raises the trap.
+            stack_overflow(vmctx: vmctx) -> bool;
+
             // Creates a new continuation from a funcref.
             #[cfg(feature = "stack-switching")]
             cont_new(vmctx: vmctx, r: pointer, param_count: u32, result_count: u32, gc_refs: u32) -> pointer;
@@ -203,6 +217,15 @@ macro_rules! foreach_builtin_function {
             // Handles a bulk write (`memory.{fill,copy,init}`) of `len` bytes
             // to a linear memory, before it, if any of the bytes are watched.
             memory_watch_range(vmctx: vmctx, memory: u32, addr: u64, len: u64) -> bool;
+            // Records a call to `func` (a `VMFuncRef`) with the arguments in
+            // `values`, where `kind` is a `RrCallKind`. Returns the call's
+            // 32-bit ID for `rr_leave`, zero-extended, which is `u32::MAX` if
+            // the call is not recorded; or `u64::MAX` if recording failed.
+            rr_enter(vmctx: vmctx, func: pointer, values: pointer, kind: u8) -> u64;
+            // Records the return of call `call` from `rr_enter`, with the
+            // results in `values` if `succeeded`, or otherwise the error
+            // that is being raised.
+            rr_leave(vmctx: vmctx, call: u32, values: pointer, kind: u8, succeeded: u8) -> bool;
         }
     };
 }
@@ -416,6 +439,9 @@ impl BuiltinFunctionIndex {
             // Failure here indicates GC heap corruption.
             (@get get_interned_func_ref pointer) => (TrapSentinel::NegativeOne);
 
+            // Call IDs are 32-bit, so a 64-bit -1 indicates a failed recording.
+            (@get rr_enter u64) => (TrapSentinel::NegativeOne);
+
             // These libcalls can't trap
             (@get table_get_lazy_init_func_ref pointer) => (return None);
             (@get intern_func_ref_for_gc_heap u64) => (return None);
@@ -450,5 +476,27 @@ impl BuiltinFunctionIndex {
         }
 
         foreach_builtin_function!(trap_sentinel)
+    }
+}
+
+/// The kind of a call across the host/Wasm boundary that the `rr_enter` and
+/// `rr_leave` builtins record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RrCallKind {
+    /// The host calls a Wasm function.
+    HostToWasm = 0,
+    /// Wasm calls a host function.
+    WasmToHost = 1,
+}
+
+impl RrCallKind {
+    /// Decodes the representation that compiled code passes to builtins.
+    pub fn from_u8(kind: u8) -> Option<Self> {
+        match kind {
+            0 => Some(Self::HostToWasm),
+            1 => Some(Self::WasmToHost),
+            _ => None,
+        }
     }
 }

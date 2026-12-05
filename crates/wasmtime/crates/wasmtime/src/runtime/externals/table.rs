@@ -42,6 +42,10 @@ const _: () = {
     assert!(core::mem::offset_of!(Table, instance) == 0);
 };
 
+/// The identity of a table within its store; see [`Table::hash_key`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TableHashKey(usize);
+
 impl Table {
     /// Creates a new [`Table`] with the given parameters.
     ///
@@ -153,9 +157,10 @@ impl Table {
                 let (table, _) = table.wasmtime_table(store, None);
                 table.debug_assert_all_zero();
             }
-            return Ok(table);
+        } else {
+            table._fill(store, 0, init.clone(), ty.minimum())?;
         }
-        table._fill(store, 0, init, ty.minimum())?;
+        store.rr_created_table(table, init)?;
         Ok(table)
     }
 
@@ -259,7 +264,10 @@ impl Table {
     ///
     /// Panics if `store` does not own this table.
     pub fn set(&self, mut store: impl AsContextMut, index: u64, val: Ref) -> Result<()> {
-        self.set_(store.as_context_mut().0, index, val)
+        let store = store.as_context_mut().0;
+        // The trace has no record for this store mutation.
+        store.rr.reject("host table mutation")?;
+        self.set_(store, index, val)
     }
 
     pub(crate) fn set_(&self, store: &mut StoreOpaque, index: u64, val: Ref) -> Result<()> {
@@ -337,8 +345,9 @@ impl Table {
 
     async fn _grow<T>(&self, store: StoreContextMut<'_, T>, delta: u64, init: Ref) -> Result<u64> {
         let store = store.0;
+        // The trace has no record for this store mutation.
+        store.rr.reject("host table growth")?;
         let (mut limiter, store) = store.resource_limiter_and_store_opaque();
-        let limiter = limiter.as_mut();
 
         // First, type-check to make sure that `init` does indeed match this
         // table's element type.
@@ -347,14 +356,23 @@ impl Table {
         init.ensure_matches_ty(store, ty.element())
             .context("type mismatch: value does not match table element type")?;
 
-        // SAFETY: the requirement here is that the new table elements, on
-        // success, are filled in with an appropriately typed value. That's done
-        // below in `_fill`.
-        let result = unsafe {
-            self.instance
-                .get_mut(store)
-                .defined_table_grow(self.index, limiter, delta)
-                .await?
+        let result = match self
+            .instance
+            .get_mut(store)
+            .defined_table_grow_check(self.index, limiter.as_mut(), delta)
+            .await?
+        {
+            // SAFETY: the requirement here is that the new table elements, on
+            // success, are filled in with an appropriately typed value. That's
+            // done below in `_fill`.
+            Some(new_size) => unsafe {
+                self.instance.get_mut(store).defined_table_grow_unchecked(
+                    self.index,
+                    limiter.as_mut(),
+                    new_size,
+                )?
+            },
+            None => None,
         };
         let start = match result {
             // unwrap here should be ok because the runtime should always
@@ -417,6 +435,8 @@ impl Table {
         len: u64,
     ) -> Result<()> {
         let store = store.as_context_mut().0;
+        // The trace has no record for this store mutation.
+        store.rr.reject("host table mutation")?;
 
         let src_range = src_index..src_index.checked_add(len).ok_or(Trap::TableOutOfBounds)?;
         let dst_range = dst_index..dst_index.checked_add(len).ok_or(Trap::TableOutOfBounds)?;
@@ -487,7 +507,10 @@ impl Table {
     ///
     /// Panics if `store` does not own either `dst_table` or `src_table`.
     pub fn fill(&self, mut store: impl AsContextMut, dst: u64, val: Ref, len: u64) -> Result<()> {
-        self._fill(store.as_context_mut().0, dst, val, len)
+        let store = store.as_context_mut().0;
+        // The trace has no record for this store mutation.
+        store.rr.reject("host table mutation")?;
+        self._fill(store, dst, val, len)
     }
 
     pub(crate) fn _fill(
@@ -569,11 +592,11 @@ impl Table {
     /// `StoreData` multiple times and becomes multiple `wasmtime::Table`s,
     /// this hash key will be consistent across all of these tables.
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Not used yet, but added for consistency")
+        not(any(test, feature = "rr")),
+        expect(dead_code, reason = "Only used by record/replay")
     )]
-    pub(crate) fn hash_key(&self, store: &StoreOpaque) -> impl core::hash::Hash + Eq + use<'_> {
-        store[self.instance].table_ptr(self.index).as_ptr().addr()
+    pub(crate) fn hash_key(&self, store: &StoreOpaque) -> TableHashKey {
+        TableHashKey(store[self.instance].table_ptr(self.index).as_ptr().addr())
     }
 }
 

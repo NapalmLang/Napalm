@@ -320,6 +320,64 @@
         (_ InstOutput (gen_trapif (cmp_ltu tmp x) tc)))
     tmp))
 
+;;;; Add with carry-in and subtract with borrow-in ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; The incoming CLIF boolean is an i8. Ignore its undefined upper bits.
+(decl carry_bit (Value) XReg)
+(rule (carry_bit c) (rv_snez (zext c)))
+
+(decl carry_result (AluOPRRR XReg XReg XReg) XReg)
+(rule (carry_result op x y c) (alu_rrr op (alu_rrr op x y) c))
+
+(decl lower_carry (bool Type AluOPRRR ExtendOp Value Value XReg) InstOutput)
+(rule (lower_carry false _ op _ x y c)
+      (output_pair (carry_result op x y c) (value_regs_invalid)))
+
+;; The sum of two zero-extended narrow inputs and a carry fits in XLEN.
+;; For subtraction, the wide result is negative exactly when a borrow occurred.
+(rule (lower_carry true (fits_in_32 ty) (AluOPRRR.Add) (ExtendOp.Zero) x y c)
+      (let ((r XReg (carry_result (AluOPRRR.Add) (zext x) (zext y) c)))
+        (output_pair r (rv_srli r (imm_from_bits (ty_bits ty))))))
+(rule (lower_carry true (fits_in_32 _) (AluOPRRR.Sub) (ExtendOp.Zero) x y b)
+      (let ((r XReg (carry_result (AluOPRRR.Sub) (zext x) (zext y) b)))
+        (output_pair r (rv_slt r (zero_reg)))))
+
+;; At XLEN either step can produce carry or borrow.
+(rule 1 (lower_carry true $I64 (AluOPRRR.Add) (ExtendOp.Zero) x y c)
+      (let ((sum XReg (rv_add x y))
+            (r XReg (rv_add sum c)))
+        (output_pair r (rv_or (rv_sltu sum x) (rv_sltu r sum)))))
+(rule 1 (lower_carry true $I64 (AluOPRRR.Sub) (ExtendOp.Zero) x y b)
+      (let ((diff XReg (rv_sub x y))
+            (r XReg (rv_sub diff b)))
+        (output_pair r (rv_or (rv_sltu x y) (rv_sltu diff b)))))
+
+;; Signed overflow is determined by the input signs and the final result sign,
+;; even when carry-in cancels overflow in the intermediate sum or difference.
+(decl carry_sign_bit (Type XReg) XReg)
+(rule 1 (carry_sign_bit $I64 bits) (rv_srli bits (imm12_const 63)))
+(rule (carry_sign_bit (fits_in_32 ty) bits)
+      (rv_andi (rv_srli bits (imm_from_bits (ty_shift_mask ty))) (imm12_const 1)))
+
+(decl signed_overflow_bit (Type AluOPRRR XReg XReg XReg) XReg)
+(rule (signed_overflow_bit ty (AluOPRRR.Add) x y r)
+      (carry_sign_bit ty (rv_and (rv_xor x r) (rv_xor y r))))
+(rule (signed_overflow_bit ty (AluOPRRR.Sub) x y r)
+      (carry_sign_bit ty (rv_and (rv_xor x r) (rv_xor x y))))
+
+(rule (lower_carry true ty op (ExtendOp.Signed) x y c)
+      (let ((r XReg (carry_result op x y c)))
+        (output_pair r (signed_overflow_bit ty op x y r))))
+
+(rule (lower i @ (uadd_overflow_cin (fits_in_64 ty) x y c))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Add) (ExtendOp.Zero) x y (carry_bit c)))
+(rule (lower i @ (sadd_overflow_cin (fits_in_64 ty) x y c))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Add) (ExtendOp.Signed) x y (carry_bit c)))
+(rule (lower i @ (usub_overflow_bin (fits_in_64 ty) x y b))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Sub) (ExtendOp.Zero) x y (carry_bit b)))
+(rule (lower i @ (ssub_overflow_bin (fits_in_64 ty) x y b))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Sub) (ExtendOp.Signed) x y (carry_bit b)))
+
 ;;;; Rules for uadd_overflow ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; For i64, we can use the fact that if a + b < a, then overflow occurred
@@ -1271,7 +1329,10 @@
     (value_regs result (imm $I64 0))))
 
 ;; Zvbb: vcpop.v
-(rule 5 (lower (popcnt (ty_supported_vec ty) x))
+(decl rv_vec_popcnt (Type VReg) VReg)
+(rule 4 (lower (popcnt (ty_supported_vec ty) x)) (rv_vec_popcnt ty x))
+
+(rule 1 (rv_vec_popcnt ty x)
   (if-let true (has_zvbb))
   (rv_vcpop_v x (unmasked) ty))
 
@@ -1287,7 +1348,7 @@
 ;;
 ;; TODO: LLVM generates a much better implementation for I8X16. See: https://godbolt.org/z/qr6vf9Gr3
 ;; For the other types it seems to be largely the same.
-(rule 4 (lower (popcnt (ty_supported_vec ty) x))
+(rule (rv_vec_popcnt ty x)
   (if-let one (u64_to_uimm5 1))
   (if-let two (u64_to_uimm5 2))
   (if-let four (u64_to_uimm5 4))
@@ -1318,6 +1379,97 @@
         (shift XReg (imm $I64 (u64_wrapping_sub (ty_bits (lane_type ty)) 8)))
         (res VReg (rv_vsrl_vx mul shift (unmasked) ty)))
     res))
+
+;; Each step copies the filled run of ones down by `shift` bits within
+;; each lane. Using shifts of 1, 2, 4, ... doubles the reach of that run
+;; at each step. Use a register for 32, which exceeds the 5-bit immediate.
+(decl rv_vec_fill_down (Type VReg u64) VReg)
+(rule 1 (rv_vec_fill_down ty x shift)
+  (if-let imm_shift (u64_to_uimm5 shift))
+  (rv_vor_vv x (rv_vsrl_vi x imm_shift (unmasked) ty) (unmasked) ty))
+(rule (rv_vec_fill_down ty x shift)
+  (rv_vor_vv x (rv_vsrl_vx x (imm $I64 shift) (unmasked) ty) (unmasked) ty))
+
+(decl rv_vec_fill_down_to_8 (Type VReg) VReg)
+(rule (rv_vec_fill_down_to_8 ty x)
+  (rv_vec_fill_down ty (rv_vec_fill_down ty (rv_vec_fill_down ty x 1) 2) 4))
+
+(decl rv_vec_fill_down_to_16 (Type VReg) VReg)
+(rule (rv_vec_fill_down_to_16 ty x)
+  (rv_vec_fill_down ty (rv_vec_fill_down_to_8 ty x) 8))
+
+(decl rv_vec_fill_down_to_32 (Type VReg) VReg)
+(rule (rv_vec_fill_down_to_32 ty x)
+  (rv_vec_fill_down ty (rv_vec_fill_down_to_16 ty x) 16))
+
+;; After filling, every bit from the highest set bit to the bottom of its
+;; lane is one. Only the original leading zeros remain zero. Invert and
+;; count the ones to get CLZ. An all-zero lane stays zero until inversion,
+;; yielding a count equal to its width.
+(decl rv_vec_clz (Type VReg) VReg)
+(rule 6 (rv_vec_clz ty x)
+  (if-let true (has_zvbb))
+  (rv_vclz_v x (unmasked) ty))
+(rule (rv_vec_clz ty @ $I8X16 x)
+  (rv_vec_popcnt ty (rv_vec_not ty (rv_vec_fill_down_to_8 ty x))))
+(rule 1 (rv_vec_clz ty @ $I16X8 x)
+  (rv_vec_popcnt ty (rv_vec_not ty (rv_vec_fill_down_to_16 ty x))))
+(rule 2 (rv_vec_clz ty @ $I32X4 x)
+  (rv_vec_popcnt ty (rv_vec_not ty (rv_vec_fill_down_to_32 ty x))))
+(rule 3 (rv_vec_clz ty @ $I64X2 x)
+  (rv_vec_popcnt ty (rv_vec_not ty (rv_vec_fill_down ty (rv_vec_fill_down_to_32 ty x) 32))))
+
+(decl rv_vec_not (Type VReg) VReg)
+(rule (rv_vec_not ty x)
+  (if-let minus_one (i64_to_imm5 -1))
+  (rv_vxor_vi x minus_one (unmasked) ty))
+
+(rule -1 (lower (clz (ty_supported_vec ty) x)) (rv_vec_clz ty x))
+;; Doubling shifts each lane left by one. XOR marks the upper bit of
+;; each adjacent pair that differs, so the zeros before the first mark
+;; count the redundant sign bits. Set bit zero to cap the count at
+;; lane width minus one when all bits of a lane are the same.
+(rule -1 (lower (cls (ty_supported_vec ty) x))
+  (if-let one (i64_to_imm5 1))
+  (let ((x VReg x)
+        (shifted VReg (rv_vadd_vv x x (unmasked) ty))
+        (changes VReg (rv_vxor_vv x shifted (unmasked) ty)))
+    (rv_vec_clz ty (rv_vor_vi changes one (unmasked) ty))))
+
+;; Reverse each lane by swapping adjacent groups of 1, 2, 4, ... bits.
+;; The mask selects the lower group in every pair (e.g., 0x55 selects
+;; alternating bits). Shift those groups up and move the upper groups
+;; down into the same mask. After the 4-bit step each byte is reversed.
+;; Wider lanes continue with byte, halfword, and word swaps as needed.
+(decl rv_vec_bitrev_step (Type VReg u64 u64) VReg)
+(rule (rv_vec_bitrev_step ty x n bits)
+  (let ((shift XReg (imm $I64 n))
+        (mask XReg (imm (lane_type ty) (u64_and bits (ty_mask (lane_type ty)))))
+        (lo VReg (rv_vsll_vx (rv_vand_vx x mask (unmasked) ty) shift (unmasked) ty))
+        (hi VReg (rv_vand_vx (rv_vsrl_vx x shift (unmasked) ty) mask (unmasked) ty)))
+    (rv_vor_vv lo hi (unmasked) ty)))
+
+(decl rv_vec_bitrev_bytes (Type VReg) VReg)
+(rule (rv_vec_bitrev_bytes ty x)
+  (let ((x VReg (rv_vec_bitrev_step ty x 1 0x55555555_55555555))
+        (x VReg (rv_vec_bitrev_step ty x 2 0x33333333_33333333)))
+    (rv_vec_bitrev_step ty x 4 0x0f0f0f0f_0f0f0f0f)))
+
+(decl rv_vec_bitrev_halfwords (Type VReg) VReg)
+(rule (rv_vec_bitrev_halfwords ty x)
+  (rv_vec_bitrev_step ty (rv_vec_bitrev_bytes ty x) 8 0x00ff00ff_00ff00ff))
+(decl rv_vec_bitrev_words (Type VReg) VReg)
+(rule (rv_vec_bitrev_words ty x)
+  (rv_vec_bitrev_step ty (rv_vec_bitrev_halfwords ty x) 16 0x0000ffff_0000ffff))
+
+(rule 2 (lower (bitrev (ty_supported_vec ty) x))
+  (if-let true (has_zvbb))
+  (rv_vbrev_v x (unmasked) ty))
+(rule -1 (lower (bitrev (ty_supported_vec ty @ $I8X16) x)) (rv_vec_bitrev_bytes ty x))
+(rule -1 (lower (bitrev (ty_supported_vec ty @ $I16X8) x)) (rv_vec_bitrev_halfwords ty x))
+(rule -1 (lower (bitrev (ty_supported_vec ty @ $I32X4) x)) (rv_vec_bitrev_words ty x))
+(rule -1 (lower (bitrev (ty_supported_vec ty @ $I64X2) x))
+  (rv_vec_bitrev_step ty (rv_vec_bitrev_words ty x) 32 0x00000000_ffffffff))
 
 ;;;; Rules for `ishl` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -3105,30 +3257,34 @@
         (rhs VReg (rv_vslideup_vvi rhs_lo rhs_hi half_size (unmasked) ty)))
     (rv_vadd_vv lhs rhs (unmasked) ty)))
 
-;;;; Rules for `avg_round` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;; Rules for `uavg_round` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-;; `avg_round` computes the unsigned average with rounding: a := (x + y + 1) // 2
+;; `uavg_round` computes the unsigned average with rounding: a := (x + y + 1) // 2
 ;;
 ;; See Section "2–5 Average of Two Integers" of the Hacker's Delight book
+;; https://github.com/rust-lang/rust/blob/131d621014c34153296887977701462d25f397de/library/core/src/num/mod.rs#L162-L166
 ;;
 ;; The floor average of two integers without overflow can be computed as:
 ;;     t = (x & y) + ((x ^ y) >> 1)
 ;;
 ;; The right shift should be a logical shift if the integers are unsigned.
 ;;
-;; We are however interested in the ceiling average (x + y + 1). For that
-;; we use a special rounding mode in the right shift instruction.
+;; The corresponding ceiling average is:
+;;     a = (x | y) - ((x ^ y) >> 1)
 ;;
-;; For the right shift instruction we use `vssrl` which is a Scaling Shift
-;; Right Logical instruction using the `vxrm` fixed-point rounding mode. The
-;; default rounding mode is `rnu` (round-to-nearest-up (add +0.5 LSB)).
-;; Which is coincidentally the rounding mode we want for `avg_round`.
-(rule (lower (avg_round (ty_supported_vec ty) x y))
+;; To see why, x | y = (x & y) + (x ^ y). Subtracting half of the
+;; differing bits, rounded down, leaves their contribution rounded up.
+;;
+;; The floor-average formula also gives the ceiling average if its shift
+;; rounds odd values up. RVV's scaling shift `vssrl` does that in RNU mode,
+;; but its result depends on vxrm. The formula above uses the ordinary
+;; logical shift `vsrl` and works for every vxrm setting.
+(rule (lower (uavg_round (ty_supported_vec ty) x y))
   (if-let one (u64_to_uimm5 1))
-  (let ((lhs VReg (rv_vand_vv x y (unmasked) ty))
-        (xor  VReg (rv_vxor_vv x y (unmasked) ty))
-        (rhs VReg (rv_vssrl_vi xor one (unmasked) ty)))
-    (rv_vadd_vv lhs rhs (unmasked) ty)))
+  (let ((either VReg (rv_vor_vv x y (unmasked) ty))
+        (diff VReg (rv_vxor_vv x y (unmasked) ty))
+        (half VReg (rv_vsrl_vi diff one (unmasked) ty)))
+    (rv_vsub_vv either half (unmasked) ty)))
 
 ;;;; Rules for `scalar_to_vector` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -3206,3 +3362,39 @@
 (rule (lower (sequence_point))
       (side_effect
        (rv64_sequence_point)))
+
+;;;; Integer averages and absolute differences ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (avg_bin (AvgBinOp.And) (ty_supported_vec ty) x y)
+      (rv_vand_vv x y (unmasked) ty))
+
+(rule (avg_bin (AvgBinOp.AndNot) (ty_supported_vec ty) x y)
+      (rv_vand_vv x (rv_vnot_v y (unmasked) ty) (unmasked) ty))
+
+(rule (avg_bin (AvgBinOp.Or) (ty_supported_vec ty) x y)
+      (rv_vor_vv x y (unmasked) ty))
+
+(rule (avg_bin (AvgBinOp.Xor) (ty_supported_vec ty) x y)
+      (rv_vxor_vv x y (unmasked) ty))
+
+(rule (avg_bin (AvgBinOp.Add) (ty_supported_vec ty) x y)
+      (rv_vadd_vv x y (unmasked) ty))
+
+(rule (avg_bin (AvgBinOp.Sub) (ty_supported_vec ty) x y)
+      (rv_vsub_vv x y (unmasked) ty))
+
+(rule (savg_half (ty_supported_vec ty) x)
+      (if-let one (u64_to_uimm5 1))
+      (rv_vsra_vi x one (unmasked) ty))
+
+(rule (uavg_half (ty_supported_vec ty) x)
+      (if-let one (u64_to_uimm5 1))
+      (rv_vsrl_vi x one (unmasked) ty))
+
+(rule (sabs_diff_reg (ty_supported_vec ty) x y)
+      (let ((x VReg x) (y VReg y))
+        (rv_vsub_vv (rv_vmax_vv x y (unmasked) ty) (rv_vmin_vv x y (unmasked) ty) (unmasked) ty)))
+
+(rule (uabs_diff_reg (ty_supported_vec ty) x y)
+      (let ((x VReg x) (y VReg y))
+        (rv_vsub_vv (rv_vmaxu_vv x y (unmasked) ty) (rv_vminu_vv x y (unmasked) ty) (unmasked) ty)))

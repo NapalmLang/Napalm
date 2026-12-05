@@ -102,6 +102,9 @@ cranelift-native = { workspace = true }
 wasmtime-test-util = { workspace = true }
 tokio = { workspace = true, features = ["macros", "sync", "rt-multi-thread"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [build-dependencies]
 cc = { workspace = true, optional = true }
 wasmtime-versioned-export-macros = { workspace = true, optional = true }
@@ -438,11 +441,9 @@ debug = [
 # Enables support for defining compile-time builtins.
 compile-time-builtins = ['anyhow', 'dep:wasm-compose']
 
-# Enable support for the common base infrastructure of record/replay
-rr = [
-  "component-model",
-  "wasmtime-environ/rr"
-]
+# Experimental record/replay of core Wasm and (with `component-model`)
+# component execution.
+rr = ["async", "wasmtime-environ/rr"]
 
 # Enable support for the `Store::task_group_hook` function which registers a
 # hook to be notified when host->guest task "groups" are created, entered,

@@ -630,4 +630,5 @@ pub(super) unsafe fn h_bind_interface(vm: &mut Interpreter, ptr: *const Prepared
         },
         Err(error) => vm.fail_at(op, error.message),
     }
+    dispatch_next!(vm)
 }

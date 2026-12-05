@@ -7183,6 +7183,76 @@ pub enum ExecutionResult {
 // =============================================================================
 
 type Handler = unsafe fn(&mut Interpreter, *const PreparedOp);
+
+/// Threaded dispatch: the tail of a hot handler. While `dispatch_loop` owns
+/// the quantum (`DispatchGate::chain`) and the VM is still running, tail-call the
+/// next handler with `become` instead of returning to the loop. Each handler
+/// then ends in its own indirect jump (one predictor entry per handler instead
+/// of the loop's single shared one) and the call/return pair disappears. The
+/// stack never grows: `become` replaces the frame. Anything else (another run
+/// state, a single-step caller) returns to the caller exactly as before.
+///
+/// Rule for every handler, threaded or not: another handler is only ever
+/// entered in tail position through `become`, or through `run_handler_once`.
+/// A plain nested call would keep the caller's frame alive under a chain that
+/// can run for the rest of the quantum.
+macro_rules! dispatch_next {
+    ($vm:ident) => {
+        if likely($vm.gate.chains()) {
+            #[cfg(test)]
+            chain_stack_check($vm);
+            let pc = $vm.hot_pc as usize;
+            let handler = unsafe { *$vm.hot_handlers.add(pc) };
+            let op = unsafe { $vm.hot_ops.add(pc) };
+            unsafe { become handler($vm, op) }
+        }
+    };
+}
+// Handler submodules (collection ops, interfaces) see it through `use super::*`.
+pub(crate) use dispatch_next;
+
+/// Approximate native stack position of the caller's frame.
+#[cfg(test)]
+#[inline(always)]
+fn chain_stack_marker() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
+}
+
+/// Test builds check the threaded-dispatch invariant on every chained
+/// dispatch: the handler frame sits directly above `dispatch_loop`'s, so a
+/// handler entered through a plain nested call (instead of `become`) shows up
+/// as stack growth within a few thousand operations instead of as a stack
+/// overflow on some long-running program.
+#[cfg(test)]
+#[inline(never)]
+fn chain_stack_check(vm: &Interpreter) {
+    const LIMIT: usize = 256 * 1024;
+    let depth = vm.chain_stack_base.wrapping_sub(chain_stack_marker());
+    assert!(
+        depth < LIMIT,
+        "threaded dispatch grew the native stack by {depth} bytes: a handler was entered by a nested call instead of `become`"
+    );
+    if vm.chain_floor != 0 {
+        let frames = vm.fiber(vm.current_fiber).frames.len();
+        assert!(
+            vm.current_fiber == vm.chain_floor_fiber && frames > vm.chain_floor as usize,
+            "bounded chain ran past its floor: fiber {} (floor fiber {}), depth {frames} (floor {})",
+            vm.current_fiber, vm.chain_floor_fiber, vm.chain_floor
+        );
+    }
+}
+
+/// Execute exactly one handler for a caller that inspects the VM afterwards
+/// (JIT fallbacks, trace recording, call-to-return loops): threaded handlers
+/// must not run on into the following operations.
+#[inline(always)]
+unsafe fn run_handler_once(vm: &mut Interpreter, handler: Handler, op: *const PreparedOp) {
+    let chain = std::mem::replace(&mut vm.gate.chain, false);
+    unsafe { handler(vm, op) };
+    vm.gate.chain = chain & !vm.chain_stop;
+}
+
 const NO_INDEX: u32 = u32::MAX;
 const NO_REG: u16 = u16::MAX;
 const GC_BACKEDGE_POLL_MASK: u8 = 31;
@@ -9279,6 +9349,7 @@ struct FiberTraceMetadata {
 // Interpreter
 // =============================================================================
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunState {
     Running,
@@ -9288,6 +9359,30 @@ enum RunState {
     /// Leave the current dispatch quantum and re-select the dispatch loop
     /// (entering shared mode after the first `launch`).
     Reschedule,
+}
+
+/// The run state plus the threaded-dispatch permission, packed so the tail of
+/// every threaded handler tests both with one 16-bit compare (`chains`).
+#[repr(C, align(2))]
+#[derive(Clone, Copy)]
+struct DispatchGate {
+    run_state: RunState,
+    /// Threaded handlers continue straight into the next handler (see
+    /// `dispatch_next!`) only while this is set: inside `dispatch_loop`'s plain
+    /// quantum. Callers that execute one handler and then inspect the VM clear
+    /// it through `run_handler_once`.
+    chain: bool,
+}
+
+impl DispatchGate {
+    const CHAINING: u16 = u16::from_ne_bytes([RunState::Running as u8, true as u8]);
+
+    #[inline(always)]
+    fn chains(self) -> bool {
+        // Both bytes are always initialized (no padding), so the pair reads as
+        // one u16: Running and chaining.
+        unsafe { std::mem::transmute::<Self, u16>(self) == Self::CHAINING }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -9546,7 +9641,7 @@ pub struct Interpreter<'p> {
     cancelled_error: Value,
     fiber_trace_metadata: Arc<FiberTraceMetadata>,
     current_fiber: u32,
-    run_state: RunState,
+    gate: DispatchGate,
     result: Value,
     error: Option<RuntimeError>,
     /// Runtime errors are materialized as managed Strings only at Catch safepoints.
@@ -9598,6 +9693,22 @@ pub struct Interpreter<'p> {
     /// running this is authoritative; Frame::pc is synchronized only at runtime,
     /// GC, JIT and frame/fiber boundaries.
     hot_pc: u32,
+    /// Frame depth a bounded chain must stop at (0: unbounded). A baseline loop
+    /// that runs "until the callee returns to depth N" (trace call-to-return)
+    /// sets it to N and lets the handlers chain: every path that brings the
+    /// current fiber's stack down to N, or leaves the fiber, calls
+    /// `stop_bounded_chain` before the handler's own `dispatch_next!`.
+    chain_floor: u32,
+    /// Sticky stop for a bounded chain: nested restorers of `gate.chain`
+    /// (`run_handler_once`, a nested `dispatch_loop`) must not revive it.
+    chain_stop: bool,
+    /// Native stack position of the active `dispatch_loop` (see
+    /// `chain_stack_check`).
+    #[cfg(test)]
+    chain_stack_base: usize,
+    /// Fiber of the active `chain_floor` (checked in test builds).
+    #[cfg(test)]
+    chain_floor_fiber: u32,
 }
 
 /// Precise VM roots exposed to MMTk while an Interpreter execution entrypoint
@@ -10093,7 +10204,7 @@ impl<'p> Interpreter<'p> {
             cancelled_error,
             fiber_trace_metadata,
             current_fiber: 0,
-            run_state: RunState::Running,
+            gate: DispatchGate { run_state: RunState::Running, chain: false },
             result: Value::NULL,
             error: None,
             pending_native_exception: None,
@@ -10120,6 +10231,12 @@ impl<'p> Interpreter<'p> {
             hot_function_index: NO_INDEX,
             hot_ops: std::ptr::null(),
             hot_handlers: std::ptr::null(),
+            chain_floor: 0,
+            chain_stop: false,
+            #[cfg(test)]
+            chain_stack_base: 0,
+            #[cfg(test)]
+            chain_floor_fiber: 0,
             hot_constants: std::ptr::null(),
             hot_inline_caches: std::ptr::null_mut(),
             hot_pc: NO_INDEX,
@@ -10643,7 +10760,7 @@ impl<'p> Interpreter<'p> {
             ));
         }
 
-        self.run_state = RunState::Running;
+        self.gate.run_state = RunState::Running;
         self.result = Value::NULL;
         self.error = None;
         let current_fiber = self.current_fiber;
@@ -10686,7 +10803,7 @@ impl<'p> Interpreter<'p> {
     /// The value becomes the result of the suspended Fiber operation.
     pub fn resume(&mut self, value: Value) -> Result<ExecutionResult, RuntimeError> {
         let _gc_roots = self.gc_root_registration();
-        if self.run_state != RunState::Suspended {
+        if self.gate.run_state != RunState::Suspended {
             return Err(RuntimeError::new("resume requires a suspended VM"));
         }
         let current = self.current_fiber;
@@ -10709,7 +10826,7 @@ impl<'p> Interpreter<'p> {
         }
         self.fiber_mut(current).status = FiberStatus::Running;
         self.refresh_hot_frame();
-        self.run_state = RunState::Running;
+        self.gate.run_state = RunState::Running;
         self.result = Value::NULL;
         self.error = None;
         self.dispatch_loop();
@@ -10719,7 +10836,7 @@ impl<'p> Interpreter<'p> {
     }
 
     fn finish_result(&mut self) -> Result<ExecutionResult, RuntimeError> {
-        match self.run_state {
+        match self.gate.run_state {
             RunState::Returned => Ok(ExecutionResult::Returned(self.result)),
             RunState::Suspended => Ok(ExecutionResult::Suspended(self.result)),
             RunState::Reschedule => Err(RuntimeError::new("interpreter stopped while rescheduling")),
@@ -10730,9 +10847,20 @@ impl<'p> Interpreter<'p> {
 
     #[inline(never)]
     fn dispatch_loop(&mut self) {
+        // Nested runs (host callbacks re-entering the VM) restore the outer
+        // quantum's threading state on exit.
+        let outer_chain = self.gate.chain;
+        // This quantum is unbounded: an outer bounded chain's floor is restored
+        // on exit (its frames lie below everything this run executes).
+        let outer_floor = std::mem::replace(&mut self.chain_floor, 0);
+        let outer_stop = std::mem::replace(&mut self.chain_stop, false);
+        #[cfg(test)]
+        let outer_stack_base = std::mem::replace(&mut self.chain_stack_base, chain_stack_marker());
         loop {
             if unlikely(self.heap.shared_mode) {
                 // Shared collections exist: heap operations take per-object locks.
+                // Every handler returns to the quantum for the lock epilogue.
+                self.gate.chain = false;
                 self.dispatch_shared_quantum();
                 if self.blocked_on.is_some() {
                     // Parked on a VmAdaptativeMutex; the worker scheduler resumes us.
@@ -10741,7 +10869,11 @@ impl<'p> Interpreter<'p> {
             } else {
             // Leaving Running (return to host, suspension, failure) happens once
             // per scheduling quantum; keep the handler call on the fallthrough.
-            while likely(self.run_state == RunState::Running) {
+            // Threaded handlers run on from here through `dispatch_next!`; the
+            // loop resumes whenever one returns (an unthreaded handler, a cold
+            // exit or a run-state change).
+            self.gate.chain = true;
+            while likely(self.gate.run_state == RunState::Running) {
                 // Running always implies a live hot frame. Every path that clears
                 // the cached frame either changes run_state first or immediately
                 // installs another runnable frame. Keep this invariant free in
@@ -10764,16 +10896,67 @@ impl<'p> Interpreter<'p> {
             }
             }
 
-            if unlikely(self.run_state == RunState::Reschedule) {
-                self.run_state = RunState::Running;
+            if unlikely(self.gate.run_state == RunState::Reschedule) {
+                self.gate.run_state = RunState::Running;
                 continue;
             }
-            if unlikely(self.run_state == RunState::Failed) {
+            if unlikely(self.gate.run_state == RunState::Failed) {
                 break;
             }
             if !self.drive_event_loop_until_runnable() {
                 break;
             }
+        }
+        self.chain_floor = outer_floor;
+        self.chain_stop = outer_stop;
+        self.gate.chain = outer_chain & !outer_stop;
+        #[cfg(test)]
+        {
+            self.chain_stack_base = outer_stack_base;
+        }
+    }
+
+    /// End a bounded chain (see `chain_floor`): the current handler returns
+    /// to the loop that owns the floor instead of dispatching on.
+    #[cold]
+    #[inline(never)]
+    fn stop_bounded_chain(&mut self) {
+        self.gate.chain = false;
+        self.chain_stop = true;
+    }
+
+    /// Finish a callee in the interpreter: run baseline dispatch until the
+    /// caller fiber's stack is back at `caller_depth`, the VM stops running, or
+    /// another fiber takes over (the JIT fallbacks' "complete this call in
+    /// baseline" loop). Outside shared mode the callee runs as a bounded chain
+    /// (see `chain_floor`), so each iteration covers a whole stretch of it.
+    unsafe fn run_callee_to_depth(&mut self, caller_fiber: u32, caller_depth: usize) {
+        let (outer_chain, outer_floor, outer_stop) = (self.gate.chain, self.chain_floor, self.chain_stop);
+        #[cfg(test)]
+        let outer_floor_fiber = std::mem::replace(&mut self.chain_floor_fiber, caller_fiber);
+        #[cfg(test)]
+        let outer_stack_base = std::mem::replace(&mut self.chain_stack_base, chain_stack_marker());
+        self.chain_floor = caller_depth as u32;
+        while self.gate.run_state == RunState::Running
+            && self.current_fiber == caller_fiber
+            && self.fiber(caller_fiber).frames.len() > caller_depth
+            && !self.hot_frame.is_null()
+        {
+            let pc = self.hot_pc as usize;
+            debug_assert!(pc < unsafe { &*self.hot_function }.ops.len());
+            let handler = unsafe { *self.hot_handlers.add(pc) };
+            let op = unsafe { self.hot_ops.add(pc) };
+            self.chain_stop = false;
+            self.gate.chain = !self.heap.shared_mode;
+            unsafe { handler(self, op) };
+        }
+        self.chain_floor = outer_floor;
+        self.chain_stop = outer_stop;
+        self.gate.chain = outer_chain & !outer_stop;
+        #[cfg(test)]
+        {
+            self.chain_floor_fiber = outer_floor_fiber;
+            self.chain_stack_base = outer_stack_base;
         }
     }
 
@@ -10791,6 +10974,10 @@ impl<'p> Interpreter<'p> {
 
     #[inline]
     fn switch_current_fiber(&mut self, id: u32) {
+        if unlikely(self.chain_floor != 0) {
+            // A bounded chain belongs to one fiber's stack.
+            self.stop_bounded_chain();
+        }
         self.current_fiber = id;
         let owner = self.fiber(id).object;
         self.reactive_sync_collector();
@@ -11051,7 +11238,7 @@ impl<'p> Interpreter<'p> {
             // Taken at most once every GC_BACKEDGE_POLL_MASK+1 backedges, and only
             // enters the body when a collection is actually pending.
             if unlikely((self.gc_backedge_poll & GC_BACKEDGE_POLL_MASK) == 0)
-                && self.run_state == RunState::Running
+                && self.gate.run_state == RunState::Running
                 && !self.hot_frame.is_null()
                 && unlikely(self.heap.mutator.collection_requested())
             {
@@ -11152,7 +11339,7 @@ impl<'p> Interpreter<'p> {
     #[inline(never)]
     fn fail_terminal(&mut self, error: RuntimeError) {
         self.error = Some(error);
-        self.run_state = RunState::Failed;
+        self.gate.run_state = RunState::Failed;
     }
 
     #[cold]
@@ -11284,6 +11471,10 @@ impl<'p> Interpreter<'p> {
             self.reactive_discard_stale_frames((target_depth + 1) as u32);
         }
 
+        if target_depth + 1 <= self.chain_floor as usize {
+            // The handler lies at or below a bounded chain's floor.
+            self.stop_bounded_chain();
+        }
         self.pending_native_exception = runtime_error;
         self.refresh_hot_frame();
         true
@@ -11773,7 +11964,7 @@ impl<'p> Interpreter<'p> {
         }
 
         let prepared_functions = self.prepared.functions.as_ptr();
-        let has_caller = {
+        let caller_depth = {
             let fiber = self.fiber_mut(current);
             fiber.register_top = base;
             let depth = fiber.frames.len();
@@ -11793,13 +11984,16 @@ impl<'p> Interpreter<'p> {
                             .get_unchecked_mut(caller_base + return_dst as usize) = value0;
                     }
                 }
-                true
-            } else {
-                false
             }
+            depth
         };
-        if likely(has_caller) {
+        if likely(caller_depth != 0) {
             unsafe { self.refresh_hot_frame_live(); }
+            // A bounded chain stops once the stack is back at its floor. The
+            // floor is 0 when unbounded and a returning caller sits at depth 1+.
+            if unlikely(caller_depth <= self.chain_floor as usize) {
+                self.stop_bounded_chain();
+            }
             return;
         }
 
@@ -11867,13 +12061,13 @@ impl<'p> Interpreter<'p> {
             if let Some((reason, raw_pc)) = rejection {
                 if !self.unwind_to_structured_handler_at(raw_pc, Some(reason), None) {
                     self.fail_execution_from_promise(id, reason, false);
-                    if self.run_state == RunState::Failed {
+                    if self.gate.run_state == RunState::Failed {
                         return false;
                     }
                     continue;
                 }
             }
-            self.run_state = RunState::Running;
+            self.gate.run_state = RunState::Running;
             return true;
         }
         false
@@ -11884,50 +12078,50 @@ impl<'p> Interpreter<'p> {
     /// the ordinary microtask queue before another execution is selected.
     /// A false result can also mean fatal failure; callers must preserve it.
     fn schedule_next_ready(&mut self) -> bool {
-        if self.run_state == RunState::Failed {
+        if self.gate.run_state == RunState::Failed {
             return false;
         }
         self.drain_http_requests();
         self.drain_fetch_completions();
         self.drain_concurrent_completions();
         self.drain_runtime_microtasks();
-        if self.run_state == RunState::Failed {
+        if self.gate.run_state == RunState::Failed {
             return false;
         }
         self.schedule_next_ready_raw()
     }
 
     fn drain_fetch_completions(&mut self) {
-        while self.run_state != RunState::Failed {
+        while self.gate.run_state != RunState::Failed {
             let completion = self.fetch.as_mut().and_then(FetchRuntime::try_completion);
             let Some(completion) = completion else {
                 break;
             };
             self.process_fetch_completion(completion);
-            if self.run_state == RunState::Failed {
+            if self.gate.run_state == RunState::Failed {
                 break;
             }
         }
     }
 
     fn drain_concurrent_completions(&mut self) {
-        while self.run_state != RunState::Failed {
+        while self.gate.run_state != RunState::Failed {
             let completion = self.concurrent.as_mut().and_then(ConcurrentRuntime::try_completion);
             let Some(completion) = completion else {
                 break;
             };
             self.process_concurrent_completion(completion);
-            if self.run_state == RunState::Failed {
+            if self.gate.run_state == RunState::Failed {
                 break;
             }
         }
     }
 
     fn drain_runtime_microtasks(&mut self) {
-        while self.run_state != RunState::Failed {
+        while self.gate.run_state != RunState::Failed {
             let Some(event) = self.event_loop.pop_microtask() else { break; };
             self.process_runtime_event(event);
-            if self.run_state == RunState::Failed {
+            if self.gate.run_state == RunState::Failed {
                 break;
             }
         }
@@ -11939,7 +12133,7 @@ impl<'p> Interpreter<'p> {
     /// timer deadline arrives without polling.
     fn drive_event_loop_until_runnable(&mut self) -> bool {
         loop {
-            if self.run_state == RunState::Failed {
+            if self.gate.run_state == RunState::Failed {
                 return false;
             }
             // Consume wake signals before queues: draining them afterwards can
@@ -11949,7 +12143,7 @@ impl<'p> Interpreter<'p> {
             self.drain_fetch_completions();
             self.drain_concurrent_completions();
             self.drain_runtime_microtasks();
-            if self.run_state == RunState::Failed {
+            if self.gate.run_state == RunState::Failed {
                 return false;
             }
             if self.schedule_next_ready_raw() {
@@ -12436,7 +12630,7 @@ impl<'p> Interpreter<'p> {
             self.error = Some(RuntimeError::new(format!(
                 "awaited Promise {label}: {:?}", reason
             )));
-            self.run_state = RunState::Failed;
+            self.gate.run_state = RunState::Failed;
             self.clear_hot_frame();
             return;
         }
@@ -13855,6 +14049,10 @@ impl<'p> Interpreter<'p> {
             ConcurrentValue::Shared(root) => {
                 // This VM can now reach shared state: lock heap operations.
                 self.heap.shared_mode = true;
+                if self.chain_floor != 0 {
+                    // Trace call-to-return steps shared operations one by one.
+                    self.stop_bounded_chain();
+                }
                 Ok(root.value)
             }
             ConcurrentValue::Null => Ok(Value::NULL),
@@ -14018,10 +14216,10 @@ impl<'p> Interpreter<'p> {
             .expect("concurrent runtime disappeared after initialization")
             .submit(function_id, transfer_args, transfer_captures, shared_globals);
         self.pending_concurrent.insert(id, promise);
-        if self.heap.shared_mode && self.run_state == RunState::Running {
+        if self.heap.shared_mode && self.gate.run_state == RunState::Running {
             // Workers can now touch shared objects concurrently: leave the
             // ordinary dispatch quantum for the locking one.
-            self.run_state = RunState::Reschedule;
+            self.gate.run_state = RunState::Reschedule;
         }
         if let Err(error) = self.set_promise_cancel_handle(promise, Some(CancelHandle::Concurrent(id))) {
             if let Some(runtime) = self.concurrent.as_mut() {
@@ -15496,9 +15694,9 @@ impl<'p> Interpreter<'p> {
         } else {
             self.reject_execution(current, reason);
         }
-        if !self.schedule_next_ready() && self.run_state != RunState::Failed {
+        if !self.schedule_next_ready() && self.gate.run_state != RunState::Failed {
             self.switch_current_fiber(0);
-            self.run_state = if self.fiber(0).status == FiberStatus::Done {
+            self.gate.run_state = if self.fiber(0).status == FiberStatus::Done {
                 RunState::Returned
             } else {
                 RunState::Suspended
@@ -15555,7 +15753,7 @@ impl<'p> Interpreter<'p> {
                 state.await_raw_pc = await_raw_pc;
                 state.suspend_dst = Some(dst);
 
-                if !self.schedule_next_ready() && self.run_state != RunState::Failed {
+                if !self.schedule_next_ready() && self.gate.run_state != RunState::Failed {
                     // Park only when the public execution itself is waiting. A
                     // detached async task must not keep an already-completed main
                     // module artificially suspended just because its Promise is
@@ -15563,10 +15761,10 @@ impl<'p> Interpreter<'p> {
                     self.switch_current_fiber(0);
                     if self.fiber(0).status == FiberStatus::Done {
                         self.result = self.fiber(0).last_value;
-                        self.run_state = RunState::Returned;
+                        self.gate.run_state = RunState::Returned;
                     } else {
                         self.result = promise;
-                        self.run_state = RunState::Suspended;
+                        self.gate.run_state = RunState::Suspended;
                     }
                     self.clear_hot_frame();
                 }
@@ -15590,10 +15788,10 @@ impl<'p> Interpreter<'p> {
                 self.fail(error);
                 return;
             }
-            if self.run_state == RunState::Failed {
+            if self.gate.run_state == RunState::Failed {
                 return;
             }
-            if self.schedule_next_ready() || self.run_state == RunState::Failed {
+            if self.schedule_next_ready() || self.gate.run_state == RunState::Failed {
                 return;
             }
             // No async continuation is runnable. Return control to the public
@@ -15601,10 +15799,10 @@ impl<'p> Interpreter<'p> {
             // AsyncTask objects must never become the externally current Fiber.
             self.switch_current_fiber(0);
             if self.fiber(0).status == FiberStatus::Done {
-                self.run_state = RunState::Returned;
+                self.gate.run_state = RunState::Returned;
             } else {
                 self.result = self.fiber(0).awaiting_promise.unwrap_or(Value::NULL);
-                self.run_state = RunState::Suspended;
+                self.gate.run_state = RunState::Suspended;
             }
             self.clear_hot_frame();
             return;
@@ -15615,10 +15813,10 @@ impl<'p> Interpreter<'p> {
             main.status = FiberStatus::Done;
             main.last_value = value;
             self.result = value;
-            if self.schedule_next_ready() || self.run_state == RunState::Failed {
+            if self.schedule_next_ready() || self.gate.run_state == RunState::Failed {
                 return;
             }
-            self.run_state = RunState::Returned;
+            self.gate.run_state = RunState::Returned;
             self.clear_hot_frame();
             return;
         }
@@ -15645,7 +15843,7 @@ impl<'p> Interpreter<'p> {
             self.refresh_hot_frame();
         } else {
             self.result = value;
-            self.run_state = RunState::Returned;
+            self.gate.run_state = RunState::Returned;
             self.clear_hot_frame();
         }
     }
@@ -18749,7 +18947,7 @@ impl Interpreter<'_> {
             // Yielding from a fiber that was reached only via transfer has no
             // parent to return to. Napalm exits the interpreter in this case.
             self.result = value;
-            self.run_state = RunState::Suspended;
+            self.gate.run_state = RunState::Suspended;
         }
     }
 
@@ -18761,7 +18959,7 @@ impl Interpreter<'_> {
         self.fiber_mut(current).status = FiberStatus::Suspended;
         self.fiber_mut(current).suspend_dst = Some(dst);
         self.result = Value::NULL;
-        self.run_state = RunState::Suspended;
+        self.gate.run_state = RunState::Suspended;
     }
 
     /// An uncaught throw inside an async task rejects the task's Promise instead
@@ -18783,15 +18981,15 @@ impl Interpreter<'_> {
             self.fail_terminal(error);
             return;
         }
-        if self.schedule_next_ready() || self.run_state == RunState::Failed {
+        if self.schedule_next_ready() || self.gate.run_state == RunState::Failed {
             return;
         }
         self.switch_current_fiber(0);
         if self.fiber(0).status == FiberStatus::Done {
-            self.run_state = RunState::Returned;
+            self.gate.run_state = RunState::Returned;
         } else {
             self.result = self.fiber(0).awaiting_promise.unwrap_or(Value::NULL);
-            self.run_state = RunState::Suspended;
+            self.gate.run_state = RunState::Suspended;
         }
         self.clear_hot_frame();
     }
@@ -19158,48 +19356,53 @@ fn fused_alu_return_handler(opcode: Opcode) -> Option<Handler> {
 // Tiny hot handlers
 // =============================================================================
 
-unsafe fn h_nop(vm: &mut Interpreter, ptr: *const PreparedOp) { vm.advance(&*ptr); }
-unsafe fn h_trap(vm: &mut Interpreter, ptr: *const PreparedOp) { vm.fail_at(&*ptr, "TRAP executed"); }
+unsafe fn h_nop(vm: &mut Interpreter, ptr: *const PreparedOp) { vm.advance(&*ptr);dispatch_next!(vm)}
+unsafe fn h_trap(vm: &mut Interpreter, ptr: *const PreparedOp) { vm.fail_at(&*ptr, "TRAP executed");dispatch_next!(vm)}
 unsafe fn h_unreachable_fused(vm: &mut Interpreter, ptr: *const PreparedOp) {
     vm.fail_at(unsafe { &*ptr }, "entered unreachable fused handler");
+    dispatch_next!(vm)
 }
 
 unsafe fn h_move(vm: &mut Interpreter, ptr: *const PreparedOp) {
     let op = &*ptr; let value = vm.reg(op.b); vm.set_reg(op.a, value); vm.advance(op);
+    dispatch_next!(vm)
 }
 unsafe fn h_swap(vm: &mut Interpreter, ptr: *const PreparedOp) {
     let op=&*ptr; let a=vm.reg(op.a); let b=vm.reg(op.b); vm.set_reg(op.a,b); vm.set_reg(op.b,a); vm.advance(op);
+    dispatch_next!(vm)
 }
-unsafe fn h_load_null(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::NULL.word());vm.advance(op)}
-unsafe fn h_load_false(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::FALSE.word());vm.advance(op)}
-unsafe fn h_load_true(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::TRUE.word());vm.advance(op)}
-unsafe fn h_load_i8(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,i32_word(op.b as i8 as i32));vm.advance(op)}
-unsafe fn h_load_i32(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,i32_word(op.x as i32));vm.advance(op)}
+unsafe fn h_load_null(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::NULL.word());vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_load_false(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::FALSE.word());vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_load_true(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::TRUE.word());vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_load_i8(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,i32_word(op.b as i8 as i32));vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_load_i32(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,i32_word(op.x as i32));vm.advance(op);dispatch_next!(vm)}
 unsafe fn h_load_const(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;
     let value=vm.hot_constant_word_unchecked(op.x);
     vm.set_reg(op.a,value);
-    vm.advance(op)
+    vm.advance(op);
+    dispatch_next!(vm)
 }
-unsafe fn h_move_from_arg(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().arguments.get_unchecked(op.b as usize);vm.set_reg(op.a,v);vm.advance(op)}
-unsafe fn h_move_to_arg(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);*vm.current_banks_mut().arguments.get_unchecked_mut(op.a as usize)=v;vm.advance(op)}
-unsafe fn h_move_from_ret(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().returns.get_unchecked(op.b as usize);vm.set_reg(op.a,v);vm.advance(op)}
-unsafe fn h_move_to_ret(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);*vm.current_banks_mut().returns.get_unchecked_mut(op.a as usize)=v;vm.advance(op)}
-unsafe fn h_move_from_special(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().special.get_unchecked(op.b as usize);vm.set_reg(op.a,v);vm.advance(op)}
-unsafe fn h_move_to_special(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);*vm.current_banks_mut().special.get_unchecked_mut(op.a as usize)=v;vm.advance(op)}
+unsafe fn h_move_from_arg(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().arguments.get_unchecked(op.b as usize);vm.set_reg(op.a,v);vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_move_to_arg(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);*vm.current_banks_mut().arguments.get_unchecked_mut(op.a as usize)=v;vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_move_from_ret(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().returns.get_unchecked(op.b as usize);vm.set_reg(op.a,v);vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_move_to_ret(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);*vm.current_banks_mut().returns.get_unchecked_mut(op.a as usize)=v;vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_move_from_special(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().special.get_unchecked(op.b as usize);vm.set_reg(op.a,v);vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_move_to_special(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);*vm.current_banks_mut().special.get_unchecked_mut(op.a as usize)=v;vm.advance(op);dispatch_next!(vm)}
 
-unsafe fn h_jump(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.branch_to(op,op.x)}
-unsafe fn h_jump_if_false(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;if Value::from_word(vm.reg(op.a)).is_falsey(){vm.branch_to(op,op.x)}else{vm.advance(op)}}
-unsafe fn h_jump_if_true(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;if !Value::from_word(vm.reg(op.a)).is_falsey(){vm.branch_to(op,op.x)}else{vm.advance(op)}}
+unsafe fn h_jump(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.branch_to(op,op.x);dispatch_next!(vm)}
+unsafe fn h_jump_if_false(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;if Value::from_word(vm.reg(op.a)).is_falsey(){vm.branch_to(op,op.x)}else{vm.advance(op)};dispatch_next!(vm)}
+unsafe fn h_jump_if_true(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;if !Value::from_word(vm.reg(op.a)).is_falsey(){vm.branch_to(op,op.x)}else{vm.advance(op)};dispatch_next!(vm)}
 unsafe fn h_switch(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr; let word=vm.reg(op.a); let value=Value::from_word(word);
     let v=if value.is_num(){f64::from_bits(word.0) as i64}else{word_i32(word) as i64};
     let table=(((op.y as u64)<<32)|op.x as u64) as usize as *const PreparedSwitch;
-    let target=(*table).target(v); vm.branch_to(op,target)
+    let target=(*table).target(v); vm.branch_to(op,target);
+    dispatch_next!(vm)
 }
-unsafe fn h_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.a);vm.return_from_frame(v,None)}
-unsafe fn h_return2(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let a=vm.reg(op.a);let b=vm.reg(op.b);vm.return_from_frame(a,Some(b))}
-unsafe fn h_move_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);vm.return_from_frame(v,None)}
+unsafe fn h_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.a);vm.return_from_frame(v,None);dispatch_next!(vm)}
+unsafe fn h_return2(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let a=vm.reg(op.a);let b=vm.reg(op.b);vm.return_from_frame(a,Some(b));dispatch_next!(vm)}
+unsafe fn h_move_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);vm.return_from_frame(v,None);dispatch_next!(vm)}
 #[inline(always)]
 unsafe fn fused_unconditional_branch(vm: &mut Interpreter, ptr: *const PreparedOp) {
     let op = &*ptr;
@@ -19208,24 +19411,26 @@ unsafe fn fused_unconditional_branch(vm: &mut Interpreter, ptr: *const PreparedO
     vm.set_pc(op.next);
     vm.branch_to(branch, branch.x);
 }
-unsafe fn h_move_jump(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);vm.set_reg(op.a,v);fused_unconditional_branch(vm,ptr)}
-unsafe fn h_move_move(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let first=vm.reg(op.b);vm.set_reg(op.a,first);let dst=(op.x&0xff)as u8;let src=((op.x>>8)&0xff)as u8;let second=vm.reg(src);vm.set_reg(dst,second);vm.advance(op)}
-unsafe fn h_move_move_move(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let first=vm.reg(op.b);vm.set_reg(op.a,first);let dst1=(op.x&0xff)as u8;let src1=((op.x>>8)&0xff)as u8;let second=vm.reg(src1);vm.set_reg(dst1,second);let dst2=(op.y&0xff)as u8;let src2=((op.y>>8)&0xff)as u8;let third=vm.reg(src2);vm.set_reg(dst2,third);vm.advance(op)}
-unsafe fn h_load_null_return(vm:&mut Interpreter, _ptr:*const PreparedOp){vm.return_from_frame(Value::NULL.word(),None)}
-unsafe fn h_load_false_return(vm:&mut Interpreter, _ptr:*const PreparedOp){vm.return_from_frame(Value::FALSE.word(),None)}
-unsafe fn h_load_true_return(vm:&mut Interpreter, _ptr:*const PreparedOp){vm.return_from_frame(Value::TRUE.word(),None)}
-unsafe fn h_load_i8_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(op.b as i8 as i32),None)}
-unsafe fn h_load_i32_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(op.x as i32),None)}
-unsafe fn h_load_const_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.hot_constant_word_unchecked(op.x);vm.return_from_frame(v,None)}
-unsafe fn h_move_from_arg_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().arguments.get_unchecked(op.b as usize);vm.return_from_frame(v,None)}
-unsafe fn h_move_from_ret_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().returns.get_unchecked(op.b as usize);vm.return_from_frame(v,None)}
-unsafe fn h_move_from_special_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().special.get_unchecked(op.b as usize);vm.return_from_frame(v,None)}
+unsafe fn h_move_jump(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);vm.set_reg(op.a,v);fused_unconditional_branch(vm,ptr);dispatch_next!(vm)}
+unsafe fn h_move_move(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let first=vm.reg(op.b);vm.set_reg(op.a,first);let dst=(op.x&0xff)as u8;let src=((op.x>>8)&0xff)as u8;let second=vm.reg(src);vm.set_reg(dst,second);vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_move_move_move(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let first=vm.reg(op.b);vm.set_reg(op.a,first);let dst1=(op.x&0xff)as u8;let src1=((op.x>>8)&0xff)as u8;let second=vm.reg(src1);vm.set_reg(dst1,second);let dst2=(op.y&0xff)as u8;let src2=((op.y>>8)&0xff)as u8;let third=vm.reg(src2);vm.set_reg(dst2,third);vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_load_null_return(vm:&mut Interpreter, _ptr:*const PreparedOp){vm.return_from_frame(Value::NULL.word(),None);dispatch_next!(vm)}
+unsafe fn h_load_false_return(vm:&mut Interpreter, _ptr:*const PreparedOp){vm.return_from_frame(Value::FALSE.word(),None);dispatch_next!(vm)}
+unsafe fn h_load_true_return(vm:&mut Interpreter, _ptr:*const PreparedOp){vm.return_from_frame(Value::TRUE.word(),None);dispatch_next!(vm)}
+unsafe fn h_load_i8_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(op.b as i8 as i32),None);dispatch_next!(vm)}
+unsafe fn h_load_i32_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(op.x as i32),None);dispatch_next!(vm)}
+unsafe fn h_load_const_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.hot_constant_word_unchecked(op.x);vm.return_from_frame(v,None);dispatch_next!(vm)}
+unsafe fn h_move_from_arg_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().arguments.get_unchecked(op.b as usize);vm.return_from_frame(v,None);dispatch_next!(vm)}
+unsafe fn h_move_from_ret_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().returns.get_unchecked(op.b as usize);vm.return_from_frame(v,None);dispatch_next!(vm)}
+unsafe fn h_move_from_special_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().special.get_unchecked(op.b as usize);vm.return_from_frame(v,None);dispatch_next!(vm)}
 
 unsafe fn h_safepoint(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr; vm.mark_gc_point(op); vm.maybe_collect(); match vm.host.safepoint(){Ok(())=>vm.advance(op),Err(e)=>vm.fail_at(op,e.message)}
+    dispatch_next!(vm)
 }
 unsafe fn h_osr_point(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr; let (f,pc)=vm.current_location(op); match vm.host.osr_point(f,pc){Ok(())=>vm.advance(op),Err(e)=>vm.fail_at(op,e.message)}
+    dispatch_next!(vm)
 }
 
 /// Only entry points pay for tiering. Ordinary bytecode dispatch stays unchanged.
@@ -19249,8 +19454,7 @@ unsafe fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp) {
             .get_unchecked(index)
             .unwrap_or(*prepared.handlers.get_unchecked(index));
         let op = vm.hot_ops.add(index);
-        handler(vm, op);
-        return;
+        become handler(vm, op)
     }
 
     let function_ptr = vm.prepared.functions.as_mut_ptr().add(function);
@@ -19284,8 +19488,7 @@ unsafe fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp) {
                     .get_unchecked(index)
                     .unwrap_or(*prepared.handlers.get_unchecked(index));
                 let op = vm.hot_ops.add(index);
-                handler(vm, op);
-                return;
+                become handler(vm, op)
             }
         }
 
@@ -19299,8 +19502,7 @@ unsafe fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp) {
                 .get_unchecked(index)
                 .unwrap_or(*prepared.handlers.get_unchecked(index));
             let op = vm.hot_ops.add(index);
-            handler(vm, op);
-            return;
+            become handler(vm, op)
         };
         if cached == NO_INDEX {
             if shared_ready {
@@ -19328,7 +19530,7 @@ unsafe fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp) {
         if let Err(error) = result {
             vm.fail(RuntimeError::new(error.to_string()));
         }
-        if vm.run_state != RunState::Running || vm.hot_frame.is_null() {
+        if vm.gate.run_state != RunState::Running || vm.hot_frame.is_null() {
             return;
         }
 
@@ -19363,20 +19565,22 @@ unsafe fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp) {
         .get_unchecked(index)
         .unwrap_or(*prepared.handlers.get_unchecked(index));
     let op = vm.hot_ops.add(index);
-    handler(vm, op);
+    become handler(vm, op)
 }
 
 unsafe fn h_guard_type(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr; let f=vm.current_function_index(); let desc:&TypeGuardDescriptor=vm.program.functions.get_unchecked(f).chunk.type_guards.get_unchecked(op.x as usize); let src=vm.reg(op.b);
     if likely(vm.type_matches(src,&desc.expected)){vm.set_reg(op.a,src);vm.advance(op)}else{vm.deopt(op,op.y)}
+    dispatch_next!(vm)
 }
 unsafe fn h_guard_class(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr; let f=vm.current_function_index(); let desc:&ClassGuardDescriptor=vm.program.functions.get_unchecked(f).chunk.class_guards.get_unchecked(op.x as usize); let value=Value::from_word(vm.reg(op.b));
     let ok=match vm.heap.get(value){Some(HeapObject::Instance(InstanceObject { class_slot, .. }))|Some(HeapObject::Foreign{class_slot,..})=>{if desc.expected.is_unknown(){true}else{desc.expected.contains(vm.classes.get_unchecked(*class_slot as usize).id)}},Some(HeapObject::ClassObject{class_slot})=>{if desc.expected.is_unknown(){true}else{desc.expected.contains(vm.classes.get_unchecked(*class_slot as usize).id)}},_=>false};
     if likely(ok){vm.set_reg(op.a,value.word());vm.advance(op)}else{vm.deopt(op,op.y)}
+    dispatch_next!(vm)
 }
-unsafe fn h_guard_bounds(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let i=word_i32(vm.reg(op.a));let n=word_i32(vm.reg(op.b));if likely(i>=0&&i<n){vm.advance(op)}else{vm.deopt(op,op.x)}}
-unsafe fn h_guard_not_null(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);if likely(!Value::from_word(v).is_null()){vm.set_reg(op.a,v);vm.advance(op)}else{vm.deopt(op,op.x)}}
+unsafe fn h_guard_bounds(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let i=word_i32(vm.reg(op.a));let n=word_i32(vm.reg(op.b));if likely(i>=0&&i<n){vm.advance(op)}else{vm.deopt(op,op.x)};dispatch_next!(vm)}
+unsafe fn h_guard_not_null(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);if likely(!Value::from_word(v).is_null()){vm.set_reg(op.a,v);vm.advance(op)}else{vm.deopt(op,op.x)};dispatch_next!(vm)}
 unsafe fn h_guard_int32(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;
     let v=Value::from_word(vm.reg(op.b));
@@ -19385,10 +19589,11 @@ unsafe fn h_guard_int32(vm:&mut Interpreter, ptr:*const PreparedOp){
         let value=n as i32;
         if likely(value as f64==n){vm.set_reg(op.a,i32_word(value));vm.advance(op);return;}
     }
-    vm.deopt(op,op.x)
+    vm.deopt(op,op.x);
+    dispatch_next!(vm)
 }
-unsafe fn h_guard_f64(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=Value::from_word(vm.reg(op.b));if likely(v.is_num()){vm.set_reg(op.a,f64_word(f64::from_bits(v.raw_bits())));vm.advance(op)}else{vm.deopt(op,op.x)}}
-unsafe fn h_bailout(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let _reason=decode_bailout_reason(op.a).unwrap_or(BailoutReason::Explicit);vm.deopt(op,op.x)}
+unsafe fn h_guard_f64(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=Value::from_word(vm.reg(op.b));if likely(v.is_num()){vm.set_reg(op.a,f64_word(f64::from_bits(v.raw_bits())));vm.advance(op)}else{vm.deopt(op,op.x)};dispatch_next!(vm)}
+unsafe fn h_bailout(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let _reason=decode_bailout_reason(op.a).unwrap_or(BailoutReason::Explicit);vm.deopt(op,op.x);dispatch_next!(vm)}
 
 unsafe fn h_invoke(vm:&mut Interpreter, ptr:*const PreparedOp){
     // Copy the descriptor so quickening may mutate the prepared opcode/handler
@@ -19443,6 +19648,7 @@ unsafe fn h_invoke(vm:&mut Interpreter, ptr:*const PreparedOp){
         let count=vm.gather_call_words_large(&op,&mut args);
         vm.invoke_target(&op,target,receiver,&args[..count]);
     }
+    dispatch_next!(vm)
 }
 
 #[inline(always)]
@@ -19470,12 +19676,10 @@ unsafe fn h_invoke_mono_map_property_get(vm: &mut Interpreter, ptr: *const Prepa
     let site = vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(map, site.class)) {
         vm.disable_current_monomorphic_invoke();
-        unsafe { h_invoke(vm, ptr) };
-        return;
+        unsafe { become h_invoke(vm, ptr) }
     }
     let CallTarget::NativeBuiltin(NativeBuiltin::MapPropertyGet(_method)) = site.target else {
-        unsafe { h_invoke_mono(vm, ptr) };
-        return;
+        unsafe { become h_invoke_mono(vm, ptr) }
     };
 
     let function = unsafe { (*vm.hot_frame).function as usize };
@@ -19489,8 +19693,7 @@ unsafe fn h_invoke_mono_map_property_get(vm: &mut Interpreter, ptr: *const Prepa
     };
     let Some(name) = (unsafe { (*state).key }) else {
         vm.disable_current_monomorphic_invoke();
-        unsafe { h_invoke(vm, ptr) };
-        return;
+        unsafe { become h_invoke(vm, ptr) }
     };
     match vm.heap.map_get_named_with_pic(map, name, unsafe { &mut (*state).cache }) {
         Ok(value) => unsafe {
@@ -19499,6 +19702,7 @@ unsafe fn h_invoke_mono_map_property_get(vm: &mut Interpreter, ptr: *const Prepa
         },
         Err(error) => vm.fail_at(&op, error.message),
     }
+    dispatch_next!(vm)
 }
 
 unsafe fn h_invoke_mono(vm:&mut Interpreter, ptr:*const PreparedOp){
@@ -19508,10 +19712,10 @@ unsafe fn h_invoke_mono(vm:&mut Interpreter, ptr:*const PreparedOp){
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(receiver_value,site.class)) {
         vm.disable_current_monomorphic_invoke();
-        h_invoke(vm,ptr);
-        return;
+        unsafe { become h_invoke(vm, ptr) }
     }
     invoke_args_and_target(vm,&op,site.target,receiver);
+    dispatch_next!(vm)
 }
 
 /// Monomorphic Invoke of a stock host primitive (`QuickPrimitive` number `Q`,
@@ -19525,8 +19729,7 @@ unsafe fn h_invoke_quick_primitive<const Q: u8>(vm:&mut Interpreter, ptr:*const 
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(Value::from_word(receiver),site.class)) {
         vm.disable_current_monomorphic_invoke();
-        h_invoke(vm,ptr);
-        return;
+        unsafe { become h_invoke(vm, ptr) }
     }
     let quick=QuickPrimitive::from_index(Q);
     let mut args=[Value::NULL;1];
@@ -19543,6 +19746,7 @@ unsafe fn h_invoke_quick_primitive<const Q: u8>(vm:&mut Interpreter, ptr:*const 
         Some(value)=>{vm.set_reg(op.a,value.word());vm.advance(&op);}
         None=>{cold_path();invoke_args_and_target(vm,&op,site.target,receiver);}
     }
+    dispatch_next!(vm)
 }
 
 /// Monomorphic Invoke of a Bytes native with an inline common case (kind `K`
@@ -19554,8 +19758,7 @@ unsafe fn h_invoke_quick_bytes<const K: u8>(vm:&mut Interpreter, ptr:*const Prep
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(Value::from_word(receiver),site.class)) {
         vm.disable_current_monomorphic_invoke();
-        h_invoke(vm,ptr);
-        return;
+        unsafe { become h_invoke(vm, ptr) }
     }
     let arg=if K==bytes_vm::QUICK_BYTES_LENGTH { Value::NULL } else {
         Value::from_word(vm.reg(Interpreter::packed_call_reg(&op,0)))
@@ -19564,6 +19767,7 @@ unsafe fn h_invoke_quick_bytes<const K: u8>(vm:&mut Interpreter, ptr:*const Prep
         Some(value)=>{vm.set_reg(op.a,value.word());vm.advance(&op);}
         None=>{cold_path();invoke_args_and_target(vm,&op,site.target,receiver);}
     }
+    dispatch_next!(vm)
 }
 
 const QUICK_BYTES_HANDLERS: [Handler; 3] = [
@@ -19587,17 +19791,16 @@ unsafe fn h_invoke_mono_bytecode_small<const N: usize>(vm:&mut Interpreter, ptr:
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(receiver_value,site.class)) {
         vm.disable_current_monomorphic_invoke();
-        h_invoke(vm,ptr);
-        return;
+        unsafe { become h_invoke(vm, ptr) }
     }
     let CallTarget::Bytecode(function)=site.target else {
         cold_path();
-        h_invoke_mono(vm,ptr);
-        return;
+        unsafe { become h_invoke_mono(vm, ptr) }
     };
     vm.note_monomorphic_bytecode_hit();
     let args=vm.gather_call_words_const::<N>(&op);
     vm.enter_method_bytecode_call(&op,function,receiver,&args[..N]);
+    dispatch_next!(vm)
 }
 
 unsafe fn h_invoke_mono_bytecode(vm:&mut Interpreter, ptr:*const PreparedOp){
@@ -19607,16 +19810,15 @@ unsafe fn h_invoke_mono_bytecode(vm:&mut Interpreter, ptr:*const PreparedOp){
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(receiver_value,site.class)) {
         vm.disable_current_monomorphic_invoke();
-        h_invoke(vm,ptr);
-        return;
+        unsafe { become h_invoke(vm, ptr) }
     }
     let CallTarget::Bytecode(function)=site.target else {
         cold_path();
-        h_invoke_mono(vm,ptr);
-        return;
+        unsafe { become h_invoke_mono(vm, ptr) }
     };
     vm.note_monomorphic_bytecode_hit();
     h_invoke_bytecode_target(vm,&op,function,receiver);
+    dispatch_next!(vm)
 }
 
 /// Profiled InvokeMethodDirect: an Invoke site promoted by the VM after
@@ -19630,16 +19832,15 @@ unsafe fn h_invoke_direct_profiled_small<const N: usize>(vm:&mut Interpreter, pt
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(Value::from_word(receiver),site.class)) {
         vm.disable_current_monomorphic_invoke();
-        h_invoke(vm,ptr);
-        return;
+        unsafe { become h_invoke(vm, ptr) }
     }
     let CallTarget::Bytecode(function)=site.target else {
         cold_path();
-        h_invoke_mono(vm,ptr);
-        return;
+        unsafe { become h_invoke_mono(vm, ptr) }
     };
     let args=vm.gather_call_words_const::<N>(&op);
     vm.enter_method_bytecode_call(&op,function,receiver,&args[..N]);
+    dispatch_next!(vm)
 }
 
 unsafe fn h_invoke_direct_profiled(vm:&mut Interpreter, ptr:*const PreparedOp){
@@ -19648,15 +19849,14 @@ unsafe fn h_invoke_direct_profiled(vm:&mut Interpreter, ptr:*const PreparedOp){
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(Value::from_word(receiver),site.class)) {
         vm.disable_current_monomorphic_invoke();
-        h_invoke(vm,ptr);
-        return;
+        unsafe { become h_invoke(vm, ptr) }
     }
     let CallTarget::Bytecode(function)=site.target else {
         cold_path();
-        h_invoke_mono(vm,ptr);
-        return;
+        unsafe { become h_invoke_mono(vm, ptr) }
     };
     h_invoke_bytecode_target(vm,&op,function,receiver);
+    dispatch_next!(vm)
 }
 
 /// Shared tail of the large-arity monomorphic/profiled bytecode handlers.
@@ -19730,7 +19930,6 @@ fn numeric_quick_handler(quick: NumericQuickOp, flags: u8) -> Handler {
 /// Monomorphized stock-Num Invoke. OP is NumericQuickOp as u8. BRANCH is
 /// 0=ordinary result, 1=fused JumpIfFalse, 2=fused JumpIfTrue. LLVM sees both
 /// constants and removes all operation/branch selection from each instantiation.
-#[inline(always)]
 unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8>(
     vm: &mut Interpreter,
     ptr: *const PreparedOp,
@@ -19740,8 +19939,7 @@ unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8>(
     // The site was quickened after observing Num receivers; anything else falls
     // back to the generic Invoke and is expected to be rare.
     if unlikely(!receiver.is_num()) {
-        h_invoke(vm, ptr);
-        return;
+        unsafe { become h_invoke(vm, ptr) }
     }
     let lhs = f64::from_bits(receiver.raw_bits());
 
@@ -19759,8 +19957,7 @@ unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8>(
             8 | 9 | 10 | 11 => {
                 let Some(rhs) = rhs_value.and_then(Value::as_num) else {
                     cold_path();
-                    h_invoke(vm, ptr);
-                    return;
+                    unsafe { become h_invoke(vm, ptr) }
                 };
                 match OP {
                     8 => lhs < rhs,
@@ -19785,6 +19982,7 @@ unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8>(
         } else {
             vm.set_pc(branch.next);
         }
+        dispatch_next!(vm);
         return;
     }
 
@@ -19796,8 +19994,7 @@ unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8>(
         3..=11 | 14..=18 => {
             let Some(rhs) = rhs_value.and_then(Value::as_num) else {
                 cold_path();
-                h_invoke(vm, ptr);
-                return;
+                unsafe { become h_invoke(vm, ptr) }
             };
             match OP {
                 3 => Value::from_num(lhs + rhs),
@@ -19829,6 +20026,7 @@ unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8>(
 
     vm.set_reg(op.a, result.word());
     vm.advance(&op);
+    dispatch_next!(vm)
 }
 
 unsafe fn h_call_direct_small<const N: usize>(vm:&mut Interpreter, ptr:*const PreparedOp){
@@ -19836,6 +20034,7 @@ unsafe fn h_call_direct_small<const N: usize>(vm:&mut Interpreter, ptr:*const Pr
     let words=vm.gather_call_words_const::<N>(op);
     if unsafe { function_jit::try_direct_call(vm, op, &words[..N]) } { return; }
     vm.enter_direct_bytecode_call(op,op.x,&words[..N],None);
+    dispatch_next!(vm)
 }
 
 unsafe fn h_call_closure_small<const N: usize>(vm:&mut Interpreter, ptr:*const PreparedOp){
@@ -19847,6 +20046,7 @@ unsafe fn h_call_closure_small<const N: usize>(vm:&mut Interpreter, ptr:*const P
     };
     let words=vm.gather_call_words_const::<N>(op);
     vm.enter_closure_bytecode_call(op,function,&words[..N],closure,captures_ptr,capture_len);
+    dispatch_next!(vm)
 }
 
 unsafe fn h_call_direct(vm:&mut Interpreter, ptr:*const PreparedOp){
@@ -19862,6 +20062,7 @@ unsafe fn h_call_direct(vm:&mut Interpreter, ptr:*const PreparedOp){
         if unsafe { function_jit::try_direct_call(vm, op, &words[..count]) } { return; }
         vm.enter_direct_bytecode_call(op,op.x,&words[..count],None);
     }
+    dispatch_next!(vm)
 }
 unsafe fn h_call_closure(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;
@@ -19879,6 +20080,7 @@ unsafe fn h_call_closure(vm:&mut Interpreter, ptr:*const PreparedOp){
         let count=vm.gather_call_words_large(op,&mut words);
         vm.enter_closure_bytecode_call(op,function,&words[..count],closure,captures_ptr,capture_len);
     }
+    dispatch_next!(vm)
 }
 unsafe fn h_call_primitive(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr; vm.mark_gc_point(op);
@@ -19891,6 +20093,7 @@ unsafe fn h_call_primitive(vm:&mut Interpreter, ptr:*const PreparedOp){
         let mut args=[Value::NULL;17]; for i in 0..count{args[i]=Value::from_word(words[i]);}
         match vm.call_host_primitive(PrimitiveId(op.x),&args[..count]){Ok(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},Err(e)=>vm.fail_at(op,e.message)}
     }
+    dispatch_next!(vm)
 }
 unsafe fn h_call_foreign(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr; vm.mark_gc_point(op);
@@ -19903,6 +20106,7 @@ unsafe fn h_call_foreign(vm:&mut Interpreter, ptr:*const PreparedOp){
         let mut args=[Value::NULL;17]; for i in 0..count{args[i]=Value::from_word(words[i]);}
         match vm.call_host_foreign(ForeignFnId(op.x),&args[..count]){Ok(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},Err(e)=>vm.fail_at(op,e.message)}
     }
+    dispatch_next!(vm)
 }
 
 /// Execute a complete class definition in a single token-threaded dispatch.
@@ -19991,6 +20195,7 @@ unsafe fn h_define_class_specialized(vm: &mut Interpreter, ptr: *const PreparedO
     let value = vm.classes[slot].class_value;
     vm.set_reg(op.a, value.word());
     vm.advance(op);
+    dispatch_next!(vm)
 }
 
 /// Interface and type aliases are canonicalized into RuntimeMetadata before
@@ -20016,6 +20221,7 @@ unsafe fn h_define_contract_specialized(vm: &mut Interpreter, ptr: *const Prepar
     // This is a declaration, not the creation of a runtime object. The source
     // language's interface/type names are compile-time entities.
     vm.advance(op);
+    dispatch_next!(vm)
 }
 
 /// Unsupported specialized opcodes must fail explicitly until they have
@@ -20041,6 +20247,7 @@ unsafe fn h_implement_structural_contract(vm: &mut Interpreter, ptr: *const Prep
         Ok(()) => unsafe { vm.set_reg(op.a, value.word()); vm.advance(op) },
         Err(error) => vm.fail_at(op, error.message),
     }
+    dispatch_next!(vm)
 }
 
 /// Allocate a typed List and attach the persistent element contract. This is
@@ -20076,6 +20283,7 @@ unsafe fn h_define_typed_array(vm: &mut Interpreter, ptr: *const PreparedOp) {
         Ok(value) => unsafe { vm.set_reg(op.a, value.word()); vm.advance(op) },
         Err(error) => vm.fail_at(op, error.message),
     }
+    dispatch_next!(vm)
 }
 
 /// Read the packed source registers before heap allocation; the values stay
@@ -20262,15 +20470,19 @@ unsafe fn h_new_object_factory(vm: &mut Interpreter, ptr: *const PreparedOp, opc
 
 unsafe fn h_new_object_empty(vm: &mut Interpreter, ptr: *const PreparedOp) {
     unsafe { h_new_object_factory(vm, ptr, Opcode::NewObjectEmpty) }
+    dispatch_next!(vm)
 }
 unsafe fn h_new_object_with_properties(vm: &mut Interpreter, ptr: *const PreparedOp) {
     unsafe { h_new_object_factory(vm, ptr, Opcode::NewObjectWithProperties) }
+    dispatch_next!(vm)
 }
 unsafe fn h_new_interface_or_type_object(vm: &mut Interpreter, ptr: *const PreparedOp) {
     unsafe { h_new_object_factory(vm, ptr, Opcode::NewInterfaceOrTypeObject) }
+    dispatch_next!(vm)
 }
 unsafe fn h_new_object_shape(vm: &mut Interpreter, ptr: *const PreparedOp) {
     unsafe { h_new_object_factory(vm, ptr, Opcode::NewObjectShape) }
+    dispatch_next!(vm)
 }
 
 /// Allocates the instance once and calls its statically known constructor.
@@ -20330,11 +20542,13 @@ unsafe fn h_new_class_instance(vm: &mut Interpreter, ptr: *const PreparedOp) {
     } else {
         unsafe { vm.advance(op); }
     }
+    dispatch_next!(vm)
 }
 
 unsafe fn h_unsupported_specialized_opcode(vm: &mut Interpreter, ptr: *const PreparedOp) {
     let op = unsafe { &*ptr };
     vm.fail_at(op, "specialized opcode is not implemented in the interpreter");
+    dispatch_next!(vm)
 }
 
 unsafe fn h_create_class(vm:&mut Interpreter, ptr:*const PreparedOp){
@@ -20353,10 +20567,11 @@ unsafe fn h_create_class(vm:&mut Interpreter, ptr:*const PreparedOp){
     }
     let value=vm.classes[slot as usize].class_value;
     vm.set_reg(op.a,value.word());
-    vm.advance(op)
+    vm.advance(op);
+    dispatch_next!(vm)
 }
-unsafe fn h_bind_method(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let class_value=Value::from_word(vm.reg(op.a));let slot=match vm.heap.get(class_value){Some(HeapObject::ClassObject{class_slot})=>*class_slot,_=>{vm.fail_at(op,"BindMethod target is not a class");return;}};let function=match vm.prepared.function_by_id.get(&FuncId(op.y)).copied(){Some(v)=>v,None=>{vm.fail_at(op,"BindMethod function does not exist");return;}};let table=if op.b!=0{&mut vm.classes[slot as usize].static_methods}else{&mut vm.classes[slot as usize].instance_methods};match table.get_mut(op.x as usize){Some(entry)=>{*entry=Some(CallTarget::Bytecode(function));vm.invalidate_method_traces();vm.advance(op)},None=>vm.fail_at(op,"BindMethod symbol out of range")}}
-unsafe fn h_bind_foreign_method(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let class_value=Value::from_word(vm.reg(op.a));let slot=match vm.heap.get(class_value){Some(HeapObject::ClassObject{class_slot})=>*class_slot,_=>{vm.fail_at(op,"BindForeignMethod target is not a class");return;}};let table=if op.b!=0{&mut vm.classes[slot as usize].static_methods}else{&mut vm.classes[slot as usize].instance_methods};match table.get_mut(op.x as usize){Some(entry)=>{*entry=Some(CallTarget::Foreign(ForeignFnId(op.y)));vm.invalidate_method_traces();vm.advance(op)},None=>vm.fail_at(op,"BindForeignMethod symbol out of range")}}
+unsafe fn h_bind_method(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let class_value=Value::from_word(vm.reg(op.a));let slot=match vm.heap.get(class_value){Some(HeapObject::ClassObject{class_slot})=>*class_slot,_=>{vm.fail_at(op,"BindMethod target is not a class");return;}};let function=match vm.prepared.function_by_id.get(&FuncId(op.y)).copied(){Some(v)=>v,None=>{vm.fail_at(op,"BindMethod function does not exist");return;}};let table=if op.b!=0{&mut vm.classes[slot as usize].static_methods}else{&mut vm.classes[slot as usize].instance_methods};match table.get_mut(op.x as usize){Some(entry)=>{*entry=Some(CallTarget::Bytecode(function));vm.invalidate_method_traces();vm.advance(op)},None=>vm.fail_at(op,"BindMethod symbol out of range")};dispatch_next!(vm)}
+unsafe fn h_bind_foreign_method(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let class_value=Value::from_word(vm.reg(op.a));let slot=match vm.heap.get(class_value){Some(HeapObject::ClassObject{class_slot})=>*class_slot,_=>{vm.fail_at(op,"BindForeignMethod target is not a class");return;}};let table=if op.b!=0{&mut vm.classes[slot as usize].static_methods}else{&mut vm.classes[slot as usize].instance_methods};match table.get_mut(op.x as usize){Some(entry)=>{*entry=Some(CallTarget::Foreign(ForeignFnId(op.y)));vm.invalidate_method_traces();vm.advance(op)},None=>vm.fail_at(op,"BindForeignMethod symbol out of range")};dispatch_next!(vm)}
 unsafe fn h_alloc_instance(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;
     vm.mark_gc_point(op);
@@ -20370,9 +20585,10 @@ unsafe fn h_alloc_instance(vm:&mut Interpreter, ptr:*const PreparedOp){
     let count=class.total_instance_field_count as usize;
     let value=vm.heap.alloc(HeapObject::Instance(InstanceObject::nulls(op.x, count)));
     vm.set_reg(op.a,value.word());
-    vm.advance(op)
+    vm.advance(op);
+    dispatch_next!(vm)
 }
-unsafe fn h_alloc_foreign(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let size=word_i32(vm.reg(op.b));if size<0{vm.fail_at(op,"negative foreign allocation size");return;}let value=vm.heap.alloc(HeapObject::Foreign{class_slot:op.x,bytes:vec![0;size as usize]});vm.set_reg(op.a,value.word());vm.advance(op)}
+unsafe fn h_alloc_foreign(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let size=word_i32(vm.reg(op.b));if size<0{vm.fail_at(op,"negative foreign allocation size");return;}let value=vm.heap.alloc(HeapObject::Foreign{class_slot:op.x,bytes:vec![0;size as usize]});vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
 // Known-layout field bytecodes use the same write barriers, reactive tracking,
 // nullability checks and polymorphic inline caches as their baseline equivalents.
 // The prepare pass turns descriptor IDs into physical layout/field operands.
@@ -20432,12 +20648,12 @@ unsafe fn h_get_field_shape(vm: &mut Interpreter, ptr: *const PreparedOp) {
         prepared.structural_instance_caches[op.cache as usize] =
             StructuralInstanceCache { class_slot, field: field as u32 };
     }
-    unsafe { h_load_property(vm, ptr) }
+    unsafe { become h_load_property(vm, ptr) }
 }
 
 #[inline(always)]
 unsafe fn h_set_field_shape(vm: &mut Interpreter, ptr: *const PreparedOp) {
-    unsafe { h_store_property(vm, ptr) }
+    unsafe { become h_store_property(vm, ptr) }
 }
 
 /// Known-class field read at a relocated absolute offset (X). Y carries the
@@ -20446,7 +20662,7 @@ unsafe fn h_get_field_class(vm: &mut Interpreter, ptr: *const PreparedOp) {
     let op = unsafe { &*ptr };
     if op.y & crate::napalm_bytecode::FIELD_CLASS_NULLABLE == 0 {
         // Non-nullable: identical to LoadField, including the null trap.
-        return unsafe { h_load_field(vm, ptr) };
+        unsafe { become h_load_field(vm, ptr) }
     }
     let obj = Value::from_word(unsafe { vm.reg(op.b) });
     let value = match vm.heap.get(obj) {
@@ -20460,6 +20676,7 @@ unsafe fn h_get_field_class(vm: &mut Interpreter, ptr: *const PreparedOp) {
         vm.reactive_track_field(obj, ReactiveSourceKind::InstanceField, op.x, value);
     }
     unsafe { vm.set_reg(op.a, value.word()); vm.advance(op) }
+    dispatch_next!(vm)
 }
 
 /// Known-class field write. With FIELD_CLASS_UNCHECKED_STORE the value's
@@ -20469,7 +20686,7 @@ unsafe fn h_get_field_class(vm: &mut Interpreter, ptr: *const PreparedOp) {
 unsafe fn h_set_field_class(vm: &mut Interpreter, ptr: *const PreparedOp) {
     let op = unsafe { &*ptr };
     if op.y & crate::napalm_bytecode::FIELD_CLASS_UNCHECKED_STORE == 0 {
-        return unsafe { h_store_field(vm, ptr) };
+        unsafe { become h_store_field(vm, ptr) }
     }
     let obj = Value::from_word(unsafe { vm.reg(op.a) });
     let value = Value::from_word(unsafe { vm.reg(op.b) });
@@ -20487,6 +20704,7 @@ unsafe fn h_set_field_class(vm: &mut Interpreter, ptr: *const PreparedOp) {
         vm.reactive_trigger(obj, ReactiveSourceKind::InstanceField, op.x);
     }
     unsafe { vm.advance(op) }
+    dispatch_next!(vm)
 }
 
 /// The optimistic method target is valid only while lookup resolves to the
@@ -20514,7 +20732,8 @@ unsafe fn h_invoke_method_direct(vm: &mut Interpreter, ptr: *const PreparedOp) {
     let mut generic = op;
     generic.x = op.cache;
     generic.flags = 1; // Never quicken a specialized opcode into a different handler.
-    unsafe { h_invoke(vm, &generic) };
+    unsafe { run_handler_once(vm, h_invoke, &generic) };
+    dispatch_next!(vm)
 }
 
 unsafe fn h_load_field(vm:&mut Interpreter, ptr:*const PreparedOp){
@@ -20539,7 +20758,8 @@ unsafe fn h_load_field(vm:&mut Interpreter, ptr:*const PreparedOp){
     if unlikely(vm.reactive_tracking_active) {
         vm.reactive_track_field(obj, ReactiveSourceKind::InstanceField, op.x, value);
     }
-    vm.set_reg(op.a,value.word());vm.advance(op)
+    vm.set_reg(op.a,value.word());vm.advance(op);
+    dispatch_next!(vm)
 }
 unsafe fn h_load_field_return(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;let obj=Value::from_word(vm.reg(op.b));
@@ -20563,7 +20783,8 @@ unsafe fn h_load_field_return(vm:&mut Interpreter, ptr:*const PreparedOp){
     if unlikely(vm.reactive_tracking_active) {
         vm.reactive_track_field(obj, ReactiveSourceKind::InstanceField, op.x, value);
     }
-    vm.return_from_frame(value.word(),None)
+    vm.return_from_frame(value.word(),None);
+    dispatch_next!(vm)
 }
 unsafe fn h_store_field(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;let obj=Value::from_word(vm.reg(op.a));let value=Value::from_word(vm.reg(op.b));
@@ -20584,7 +20805,8 @@ unsafe fn h_store_field(vm:&mut Interpreter, ptr:*const PreparedOp){
     let Some(HeapObject::Instance(fields))=vm.heap.get_mut(obj) else {std::hint::unreachable_unchecked()};
     *fields.get_unchecked_mut(index)=value;
     if unlikely(vm.reactive_enabled) && old.raw_bits()!=value.raw_bits(){vm.reactive_trigger(obj,ReactiveSourceKind::InstanceField,op.x);}
-    vm.advance(op)
+    vm.advance(op);
+    dispatch_next!(vm)
 }
 unsafe fn h_load_static_field(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;let class=Value::from_word(vm.reg(op.b));
@@ -20601,7 +20823,8 @@ unsafe fn h_load_static_field(vm:&mut Interpreter, ptr:*const PreparedOp){
     if unlikely(vm.reactive_tracking_active) {
         vm.reactive_track_field(class, ReactiveSourceKind::StaticField, op.x, v);
     }
-    vm.set_reg(op.a,v.word());vm.advance(op)
+    vm.set_reg(op.a,v.word());vm.advance(op);
+    dispatch_next!(vm)
 }
 unsafe fn h_load_static_field_return(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;let class=Value::from_word(vm.reg(op.b));
@@ -20618,7 +20841,8 @@ unsafe fn h_load_static_field_return(vm:&mut Interpreter, ptr:*const PreparedOp)
     if unlikely(vm.reactive_tracking_active) {
         vm.reactive_track_field(class, ReactiveSourceKind::StaticField, op.x, v);
     }
-    vm.return_from_frame(v.word(),None)
+    vm.return_from_frame(v.word(),None);
+    dispatch_next!(vm)
 }
 unsafe fn h_store_static_field(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;let class=Value::from_word(vm.reg(op.a));let value=Value::from_word(vm.reg(op.b));
@@ -20629,7 +20853,8 @@ unsafe fn h_store_static_field(vm:&mut Interpreter, ptr:*const PreparedOp){
     let old=match vm.classes[slot as usize].static_fields.get(index).copied(){Some(value)=>value,None=>{vm.fail_at(op,"static field slot out of range");return;}};
     vm.classes[slot as usize].static_fields[index]=value;
     if unlikely(vm.reactive_enabled) && old.raw_bits()!=value.raw_bits(){vm.reactive_trigger(class,ReactiveSourceKind::StaticField,op.x);}
-    vm.advance(op)
+    vm.advance(op);
+    dispatch_next!(vm)
 }
 unsafe fn h_is_instance(vm: &mut Interpreter, ptr: *const PreparedOp) {
     let op = &*ptr;
@@ -20651,7 +20876,8 @@ unsafe fn h_is_instance(vm: &mut Interpreter, ptr: *const PreparedOp) {
         _ => false,
     };
     vm.set_reg(op.a, Value::from_bool(result).word());
-    vm.advance(op)
+    vm.advance(op);
+    dispatch_next!(vm)
 }
 
 /// Runtime type that a built-in class names as the right operand of
@@ -20725,8 +20951,9 @@ unsafe fn h_import_module(vm:&mut Interpreter, ptr:*const PreparedOp){
         // exception unwinding even though it has no return destination.
         vm.current_frame_mut().caller_pc = caller_raw_pc;
     }
+    dispatch_next!(vm)
 }
-unsafe fn h_import_variable(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let module=Value::from_word(vm.reg(op.b));let slot=match vm.heap.get(module){Some(HeapObject::ModuleObject{module_slot})=>*module_slot,_=>{vm.fail_at(op,"ImportVariable operand is not module");return;}};let name=StringId(op.x);let index=vm.modules[slot as usize].exports.get(&name).copied();match index.and_then(|i|vm.modules[slot as usize].variables.get(i as usize).copied()){Some(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},None=>vm.fail_at(op,"imported variable name is not bound")}}
+unsafe fn h_import_variable(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let module=Value::from_word(vm.reg(op.b));let slot=match vm.heap.get(module){Some(HeapObject::ModuleObject{module_slot})=>*module_slot,_=>{vm.fail_at(op,"ImportVariable operand is not module");return;}};let name=StringId(op.x);let index=vm.modules[slot as usize].exports.get(&name).copied();match index.and_then(|i|vm.modules[slot as usize].variables.get(i as usize).copied()){Some(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},None=>vm.fail_at(op,"imported variable name is not bound")};dispatch_next!(vm)}
 #[inline(always)]
 unsafe fn module_slot_ptr(op: &PreparedOp) -> *mut Value {
     (((op.y as u64) << 32) | op.x as u64) as usize as *mut Value
@@ -20740,7 +20967,8 @@ unsafe fn h_load_module_var(vm:&mut Interpreter, ptr:*const PreparedOp){
     }
     let v=*module_slot_ptr(op);
     vm.set_reg(op.a,v.word());
-    vm.advance(op)
+    vm.advance(op);
+    dispatch_next!(vm)
 }
 unsafe fn h_load_module_var_return(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;
@@ -20749,7 +20977,8 @@ unsafe fn h_load_module_var_return(vm:&mut Interpreter, ptr:*const PreparedOp){
         return;
     }
     let v=*module_slot_ptr(op);
-    vm.return_from_frame(v.word(),None)
+    vm.return_from_frame(v.word(),None);
+    dispatch_next!(vm)
 }
 unsafe fn h_store_module_var(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;
@@ -20759,14 +20988,15 @@ unsafe fn h_store_module_var(vm:&mut Interpreter, ptr:*const PreparedOp){
     }
     let value=Value::from_word(vm.reg(op.a));
     *module_slot_ptr(op)=value;
-    vm.advance(op)
+    vm.advance(op);
+    dispatch_next!(vm)
 }
 
-unsafe fn h_alloc_cell(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::Cell(Box::new(vm.reg(op.b))));vm.set_reg(op.a,value.word());vm.advance(op)}
-unsafe fn h_load_cell(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cell=Value::from_word(vm.reg(op.b));match vm.heap.get(cell){Some(HeapObject::Cell(value))=>{vm.set_reg(op.a,**value);vm.advance(op)},_=>vm.fail_at(op,"LoadCell operand is not cell")}}
-unsafe fn h_load_cell_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cell=Value::from_word(vm.reg(op.b));match vm.heap.get(cell){Some(HeapObject::Cell(value))=>vm.return_from_frame(**value,None),_=>vm.fail_at(op,"LoadCell operand is not cell")}}
-unsafe fn h_store_cell(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cell=Value::from_word(vm.reg(op.a));let word=vm.reg(op.b);let value=Value::from_word(word);vm.heap.remember_if_reference(cell,value);match vm.heap.get_mut(cell){Some(HeapObject::Cell(slot))=>{**slot=word;vm.advance(op)},_=>vm.fail_at(op,"StoreCell operand is not cell")}}
-unsafe fn h_make_closure(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let count=((op.b as u16)|((op.c as u16)<<8)) as usize;let current=vm.current_function_index();let start=op.args_offset as usize;let current_function=vm.prepared.functions.get_unchecked(current);let mut captures=Vec::with_capacity(count);for index in 0..count{let reg=*current_function.call_args.get_unchecked(start+index);captures.push(vm.reg(reg.0));}let reference_indices=vm.prepared.functions.get_unchecked(op.x as usize).capture_reference_indices.clone();let value=vm.heap.alloc(HeapObject::Closure{function_index:op.x,captures:captures.into_boxed_slice(),reference_indices});vm.set_reg(op.a,value.word());vm.advance(op)}
+unsafe fn h_alloc_cell(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::Cell(Box::new(vm.reg(op.b))));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_load_cell(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cell=Value::from_word(vm.reg(op.b));match vm.heap.get(cell){Some(HeapObject::Cell(value))=>{vm.set_reg(op.a,**value);vm.advance(op)},_=>vm.fail_at(op,"LoadCell operand is not cell")};dispatch_next!(vm)}
+unsafe fn h_load_cell_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cell=Value::from_word(vm.reg(op.b));match vm.heap.get(cell){Some(HeapObject::Cell(value))=>vm.return_from_frame(**value,None),_=>vm.fail_at(op,"LoadCell operand is not cell")};dispatch_next!(vm)}
+unsafe fn h_store_cell(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cell=Value::from_word(vm.reg(op.a));let word=vm.reg(op.b);let value=Value::from_word(word);vm.heap.remember_if_reference(cell,value);match vm.heap.get_mut(cell){Some(HeapObject::Cell(slot))=>{**slot=word;vm.advance(op)},_=>vm.fail_at(op,"StoreCell operand is not cell")};dispatch_next!(vm)}
+unsafe fn h_make_closure(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let count=((op.b as u16)|((op.c as u16)<<8)) as usize;let current=vm.current_function_index();let start=op.args_offset as usize;let current_function=vm.prepared.functions.get_unchecked(current);let mut captures=Vec::with_capacity(count);for index in 0..count{let reg=*current_function.call_args.get_unchecked(start+index);captures.push(vm.reg(reg.0));}let reference_indices=vm.prepared.functions.get_unchecked(op.x as usize).capture_reference_indices.clone();let value=vm.heap.alloc(HeapObject::Closure{function_index:op.x,captures:captures.into_boxed_slice(),reference_indices});vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
 
 #[inline(always)]
 fn normalize_index(index: i32, len: usize) -> Option<usize> {
@@ -20778,11 +21008,11 @@ fn normalize_index(index: i32, len: usize) -> Option<usize> {
     len.checked_sub(distance)
 }
 
-unsafe fn h_alloc_list(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::List(Vec::new()));vm.set_reg(op.a,v.word());vm.advance(op)}
-unsafe fn h_alloc_list_cap(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cap=word_i32(vm.reg(op.b));if cap<0{vm.fail_at(op,"negative list capacity");return;}vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::List(Vec::with_capacity(cap as usize)));vm.set_reg(op.a,v.word());vm.advance(op)}
-unsafe fn h_list_len(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let list=Value::from_word(vm.reg(op.b));match vm.heap.get(list){Some(HeapObject::List(values))=>{vm.set_reg(op.a,i32_word(values.len() as i32));vm.advance(op)},_=>vm.fail_at(op,"ListLen operand is not list")}}
-unsafe fn h_list_get(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let list=Value::from_word(vm.reg(op.b));let index=word_i32(vm.reg(op.c));let value=match vm.heap.get(list){Some(HeapObject::List(values))=>normalize_index(index,values.len()).map(|i|*values.get_unchecked(i)),_=>None};match value{Some(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},None=>vm.fail_at(op,"list index out of bounds")}}
-unsafe fn h_list_set(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let list=Value::from_word(vm.reg(op.a));let index=word_i32(vm.reg(op.b));let value=Value::from_word(vm.reg(op.c));if let Err(error)=vm.heap.check_list_write(list,value){vm.fail_at(op,error.message);return;}vm.heap.remember_if_reference(list,value);match vm.heap.get_mut(list){Some(HeapObject::List(values))=>if let Some(i)=normalize_index(index,values.len()){*values.get_unchecked_mut(i)=value;vm.advance(op)}else{vm.fail_at(op,"list index out of bounds")},_=>vm.fail_at(op,"ListSet operand is not list")}}
+unsafe fn h_alloc_list(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::List(Vec::new()));vm.set_reg(op.a,v.word());vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_alloc_list_cap(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cap=word_i32(vm.reg(op.b));if cap<0{vm.fail_at(op,"negative list capacity");return;}vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::List(Vec::with_capacity(cap as usize)));vm.set_reg(op.a,v.word());vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_list_len(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let list=Value::from_word(vm.reg(op.b));match vm.heap.get(list){Some(HeapObject::List(values))=>{vm.set_reg(op.a,i32_word(values.len() as i32));vm.advance(op)},_=>vm.fail_at(op,"ListLen operand is not list")};dispatch_next!(vm)}
+unsafe fn h_list_get(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let list=Value::from_word(vm.reg(op.b));let index=word_i32(vm.reg(op.c));let value=match vm.heap.get(list){Some(HeapObject::List(values))=>normalize_index(index,values.len()).map(|i|*values.get_unchecked(i)),_=>None};match value{Some(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},None=>vm.fail_at(op,"list index out of bounds")};dispatch_next!(vm)}
+unsafe fn h_list_set(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let list=Value::from_word(vm.reg(op.a));let index=word_i32(vm.reg(op.b));let value=Value::from_word(vm.reg(op.c));if let Err(error)=vm.heap.check_list_write(list,value){vm.fail_at(op,error.message);return;}vm.heap.remember_if_reference(list,value);match vm.heap.get_mut(list){Some(HeapObject::List(values))=>if let Some(i)=normalize_index(index,values.len()){*values.get_unchecked_mut(i)=value;vm.advance(op)}else{vm.fail_at(op,"list index out of bounds")},_=>vm.fail_at(op,"ListSet operand is not list")};dispatch_next!(vm)}
 unsafe fn h_list_append(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;
     let list=Value::from_word(vm.reg(op.a));
@@ -20793,6 +21023,7 @@ unsafe fn h_list_append(vm:&mut Interpreter, ptr:*const PreparedOp){
         Ok(())=>vm.advance(op),
         Err(error)=>vm.fail_at(op,error.message),
     }
+    dispatch_next!(vm)
 }
 unsafe fn h_list_insert(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;
@@ -20805,6 +21036,7 @@ unsafe fn h_list_insert(vm:&mut Interpreter, ptr:*const PreparedOp){
         Ok(())=>vm.advance(op),
         Err(error)=>vm.fail_at(op,error.message),
     }
+    dispatch_next!(vm)
 }
 unsafe fn h_list_remove_at(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;
@@ -20814,9 +21046,10 @@ unsafe fn h_list_remove_at(vm:&mut Interpreter, ptr:*const PreparedOp){
         Ok(value)=>{vm.set_reg(op.a,value.word());vm.advance(op)},
         Err(error)=>vm.fail_at(op,error.message),
     }
+    dispatch_next!(vm)
 }
 
-unsafe fn h_alloc_map(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::Map(NapalmMap::default()));vm.set_reg(op.a,v.word());vm.advance(op)}
+unsafe fn h_alloc_map(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::Map(NapalmMap::default()));vm.set_reg(op.a,v.word());vm.advance(op);dispatch_next!(vm)}
 
 fn allocate_prepared_small_map_literal<const N: usize>(
     vm: &mut Interpreter<'_>,
@@ -20888,8 +21121,9 @@ unsafe fn h_alloc_map_literal<const N: usize>(vm: &mut Interpreter, ptr: *const 
         },
         Err(error) => vm.fail_at(op, error.message),
     }
+    dispatch_next!(vm)
 }
-unsafe fn h_map_len(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let map=Value::from_word(vm.reg(op.b));match vm.heap.map_len(map){Some(len)=>{vm.set_reg(op.a,i32_word(len as i32));vm.advance(op)},None=>vm.fail_at(op,"MapLen operand is not map")}}
+unsafe fn h_map_len(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let map=Value::from_word(vm.reg(op.b));match vm.heap.map_len(map){Some(len)=>{vm.set_reg(op.a,i32_word(len as i32));vm.advance(op)},None=>vm.fail_at(op,"MapLen operand is not map")};dispatch_next!(vm)}
 fn map_get_value(
     vm: &mut Interpreter<'_>,
     map: Value,
@@ -20950,6 +21184,7 @@ unsafe fn h_map_get(vm:&mut Interpreter, ptr:*const PreparedOp){
         Ok(value)=>{vm.set_reg(op.a,value.word());vm.advance(op)},
         Err(error)=>vm.fail_at(op,error.message),
     }
+    dispatch_next!(vm)
 }
 unsafe fn h_map_set(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;
@@ -20965,6 +21200,7 @@ unsafe fn h_map_set(vm:&mut Interpreter, ptr:*const PreparedOp){
         Ok(())=>vm.advance(op),
         Err(error)=>vm.fail_at(op,error.message),
     }
+    dispatch_next!(vm)
 }
 /// Shared by baseline dispatch and both native runtime-call ABIs. Read the
 /// fourth operand after the safepoint, including when A aliases that register.
@@ -20979,6 +21215,7 @@ unsafe fn h_map_lookup_or_insert(vm: &mut Interpreter, ptr: *const PreparedOp) {
         Ok(value) => unsafe { vm.set_reg(op.a, value.word()); vm.advance(op); },
         Err(error) => vm.fail_at(op, error.message),
     }
+    dispatch_next!(vm)
 }
 
 unsafe fn h_load_property(vm: &mut Interpreter, ptr: *const PreparedOp) {
@@ -21012,6 +21249,7 @@ unsafe fn h_load_property(vm: &mut Interpreter, ptr: *const PreparedOp) {
         },
         Err(error) => vm.fail_at(op, error.message),
     }
+    dispatch_next!(vm)
 }
 
 unsafe fn h_store_property(vm: &mut Interpreter, ptr: *const PreparedOp) {
@@ -21057,6 +21295,7 @@ unsafe fn h_store_property(vm: &mut Interpreter, ptr: *const PreparedOp) {
         }
         Err(error) => vm.fail_at(op, error.message),
     }
+    dispatch_next!(vm)
 }
 
 unsafe fn h_launch(vm: &mut Interpreter, ptr: *const PreparedOp) {
@@ -21098,6 +21337,7 @@ unsafe fn h_launch(vm: &mut Interpreter, ptr: *const PreparedOp) {
             Err(error) => vm.fail_at(op, error.message),
         }
     }
+    dispatch_next!(vm)
 }
 
 unsafe fn h_store_property_if_present(vm: &mut Interpreter, ptr: *const PreparedOp) {
@@ -21142,6 +21382,7 @@ unsafe fn h_store_property_if_present(vm: &mut Interpreter, ptr: *const Prepared
         }
         None => vm.fail_at(op, "PEA presence value is not boolean"),
     }
+    dispatch_next!(vm)
 }
 
 unsafe fn h_map_remove(vm:&mut Interpreter, ptr:*const PreparedOp){
@@ -21152,6 +21393,7 @@ unsafe fn h_map_remove(vm:&mut Interpreter, ptr:*const PreparedOp){
         Ok(value)=>{vm.set_reg(op.a,value.word());vm.advance(op)},
         Err(error)=>vm.fail_at(op,error.message),
     }
+    dispatch_next!(vm)
 }
 
 #[inline(always)]
@@ -21201,39 +21443,39 @@ fn normalize_byte_index(index: i32, len: usize, allow_end: bool) -> Option<usize
     (distance <= len).then_some(len - distance)
 }
 
-unsafe fn h_string_len(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));match vm.heap.get(string){Some(HeapObject::String(s))=>{vm.set_reg(op.a,i32_word(s.code_points as i32));vm.advance(op)},_=>vm.fail_at(op,"StringLen operand is not string")}}
-unsafe fn h_string_concat(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let left=Value::from_word(vm.reg(op.b));let right=Value::from_word(vm.reg(op.c));let (a,b)=match(vm.heap.get(left),vm.heap.get(right)){(Some(HeapObject::String(a)),Some(HeapObject::String(b)))=>(a.clone(),b.clone()),_=>{vm.fail_at(op,"StringConcat operands must be strings");return;}};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::String(NapalmString::concat(&a,&b)));vm.set_reg(op.a,value.word());vm.advance(op)}
-unsafe fn h_string_slice(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));let start=word_i32(vm.reg(op.c));let count=word_i32(vm.reg(op.x as u8));if count<0{vm.fail_at(op,"negative string slice length");return;}let source=match vm.heap.get(string){Some(HeapObject::String(s))=>s.clone(),_=>{vm.fail_at(op,"StringSlice operand is not string");return;}};let Some(begin)=normalize_byte_index(start,source.len(),true)else{vm.fail_at(op,"string byte offset out of bounds");return;};let Some(end)=begin.checked_add(count as usize).filter(|end|*end<=source.len())else{vm.fail_at(op,"string slice out of bounds");return;};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::String(NapalmString::new(StrBytes::from(&source[begin..end]))));vm.set_reg(op.a,value.word());vm.advance(op)}
-unsafe fn h_string_code_point_at(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));let index=word_i32(vm.reg(op.c));let code=match vm.heap.get(string){Some(HeapObject::String(bytes))=>normalize_byte_index(index,bytes.len(),false).map(|i|decode_napalm_code_point(bytes.as_ref(),i).0 as i32),_=>None};match code{Some(c)=>{vm.set_reg(op.a,i32_word(c));vm.advance(op)},None=>vm.fail_at(op,"string byte offset out of bounds")}}
-unsafe fn h_make_range(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let from=Value::from_word(vm.reg(op.b)).as_num();let to=Value::from_word(vm.reg(op.c)).as_num();let(Some(from),Some(to))=(from,to)else{vm.fail_at(op,"range endpoints must be numbers");return;};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::Range{from,to,inclusive:op.x!=0});vm.set_reg(op.a,value.word());vm.advance(op)}
+unsafe fn h_string_len(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));match vm.heap.get(string){Some(HeapObject::String(s))=>{vm.set_reg(op.a,i32_word(s.code_points as i32));vm.advance(op)},_=>vm.fail_at(op,"StringLen operand is not string")};dispatch_next!(vm)}
+unsafe fn h_string_concat(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let left=Value::from_word(vm.reg(op.b));let right=Value::from_word(vm.reg(op.c));let (a,b)=match(vm.heap.get(left),vm.heap.get(right)){(Some(HeapObject::String(a)),Some(HeapObject::String(b)))=>(a.clone(),b.clone()),_=>{vm.fail_at(op,"StringConcat operands must be strings");return;}};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::String(NapalmString::concat(&a,&b)));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_string_slice(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));let start=word_i32(vm.reg(op.c));let count=word_i32(vm.reg(op.x as u8));if count<0{vm.fail_at(op,"negative string slice length");return;}let source=match vm.heap.get(string){Some(HeapObject::String(s))=>s.clone(),_=>{vm.fail_at(op,"StringSlice operand is not string");return;}};let Some(begin)=normalize_byte_index(start,source.len(),true)else{vm.fail_at(op,"string byte offset out of bounds");return;};let Some(end)=begin.checked_add(count as usize).filter(|end|*end<=source.len())else{vm.fail_at(op,"string slice out of bounds");return;};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::String(NapalmString::new(StrBytes::from(&source[begin..end]))));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_string_code_point_at(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));let index=word_i32(vm.reg(op.c));let code=match vm.heap.get(string){Some(HeapObject::String(bytes))=>normalize_byte_index(index,bytes.len(),false).map(|i|decode_napalm_code_point(bytes.as_ref(),i).0 as i32),_=>None};match code{Some(c)=>{vm.set_reg(op.a,i32_word(c));vm.advance(op)},None=>vm.fail_at(op,"string byte offset out of bounds")};dispatch_next!(vm)}
+unsafe fn h_make_range(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let from=Value::from_word(vm.reg(op.b)).as_num();let to=Value::from_word(vm.reg(op.c)).as_num();let(Some(from),Some(to))=(from,to)else{vm.fail_at(op,"range endpoints must be numbers");return;};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::Range{from,to,inclusive:op.x!=0});vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
 
-macro_rules! int_bin_handler {($name:ident,$expr:expr)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));let b=word_i32(vm.reg(op.c));let r: i32=($expr)(a,b);vm.set_reg(op.a,i32_word(r));vm.advance(op)}}}
-unsafe fn h_ineg(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));vm.set_reg(op.a,i32_word(a.wrapping_neg()));vm.advance(op)}
-unsafe fn h_ibitnot(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));vm.set_reg(op.a,i32_word(!a));vm.advance(op)}
+macro_rules! int_bin_handler {($name:ident,$expr:expr)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));let b=word_i32(vm.reg(op.c));let r: i32=($expr)(a,b);vm.set_reg(op.a,i32_word(r));vm.advance(op);dispatch_next!(vm)}}}
+unsafe fn h_ineg(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));vm.set_reg(op.a,i32_word(a.wrapping_neg()));vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_ibitnot(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));vm.set_reg(op.a,i32_word(!a));vm.advance(op);dispatch_next!(vm)}
 int_bin_handler!(h_iadd,|a:i32,b:i32|a.wrapping_add(b));
 int_bin_handler!(h_isub,|a:i32,b:i32|a.wrapping_sub(b));
 int_bin_handler!(h_imul,|a:i32,b:i32|a.wrapping_mul(b));
-unsafe fn h_idiv(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));let b=word_i32(vm.reg(op.c));if unlikely(b==0){vm.fail_at(op,"integer division by zero")}else if unlikely(a==i32::MIN&&b==-1){vm.set_reg(op.a,i32_word(i32::MIN));vm.advance(op)}else{vm.set_reg(op.a,i32_word(a/b));vm.advance(op)}}
-unsafe fn h_irem(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));let b=word_i32(vm.reg(op.c));if unlikely(b==0){vm.fail_at(op,"integer remainder by zero")}else{vm.set_reg(op.a,i32_word(a.wrapping_rem(b)));vm.advance(op)}}
+unsafe fn h_idiv(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));let b=word_i32(vm.reg(op.c));if unlikely(b==0){vm.fail_at(op,"integer division by zero")}else if unlikely(a==i32::MIN&&b==-1){vm.set_reg(op.a,i32_word(i32::MIN));vm.advance(op)}else{vm.set_reg(op.a,i32_word(a/b));vm.advance(op)};dispatch_next!(vm)}
+unsafe fn h_irem(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));let b=word_i32(vm.reg(op.c));if unlikely(b==0){vm.fail_at(op,"integer remainder by zero")}else{vm.set_reg(op.a,i32_word(a.wrapping_rem(b)));vm.advance(op)};dispatch_next!(vm)}
 int_bin_handler!(h_iand,|a:i32,b:i32|a&b); int_bin_handler!(h_ior,|a:i32,b:i32|a|b); int_bin_handler!(h_ixor,|a:i32,b:i32|a^b);
 int_bin_handler!(h_ishl,|a:i32,b:i32|a.wrapping_shl((b as u32)&31));
 int_bin_handler!(h_ishru,|a:i32,b:i32|((a as u32)>>((b as u32)&31)) as i32);
 int_bin_handler!(h_isar,|a:i32,b:i32|a>>((b as u32)&31));
 
-macro_rules! f_bin_handler {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));vm.set_reg(i.a,f64_word(a $op b));vm.advance(i)}}}
-unsafe fn h_fneg(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));vm.set_reg(op.a,f64_word(-a));vm.advance(op)}
+macro_rules! f_bin_handler {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));vm.set_reg(i.a,f64_word(a $op b));vm.advance(i);dispatch_next!(vm)}}}
+unsafe fn h_fneg(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));vm.set_reg(op.a,f64_word(-a));vm.advance(op);dispatch_next!(vm)}
 f_bin_handler!(h_fadd,+); f_bin_handler!(h_fsub,-); f_bin_handler!(h_fmul,*); f_bin_handler!(h_fdiv,/);
-unsafe fn h_frem(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));let b=word_f64(vm.reg(op.c));vm.set_reg(op.a,f64_word(a%b));vm.advance(op)}
+unsafe fn h_frem(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));let b=word_f64(vm.reg(op.c));vm.set_reg(op.a,f64_word(a%b));vm.advance(op);dispatch_next!(vm)}
 
-macro_rules! i_cmp_handler {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_i32(vm.reg(i.b));let b=word_i32(vm.reg(i.c));vm.set_reg(i.a,Value::from_bool(a $op b).word());vm.advance(i)}}}
+macro_rules! i_cmp_handler {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_i32(vm.reg(i.b));let b=word_i32(vm.reg(i.c));vm.set_reg(i.a,Value::from_bool(a $op b).word());vm.advance(i);dispatch_next!(vm)}}}
 i_cmp_handler!(h_icmp_eq,==);i_cmp_handler!(h_icmp_ne,!=);i_cmp_handler!(h_icmp_lt,<);i_cmp_handler!(h_icmp_le,<=);i_cmp_handler!(h_icmp_gt,>);i_cmp_handler!(h_icmp_ge,>=);
-macro_rules! f_cmp_handler {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));vm.set_reg(i.a,Value::from_bool(a $op b).word());vm.advance(i)}}}
+macro_rules! f_cmp_handler {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));vm.set_reg(i.a,Value::from_bool(a $op b).word());vm.advance(i);dispatch_next!(vm)}}}
 f_cmp_handler!(h_fcmp_eq,==);f_cmp_handler!(h_fcmp_ne,!=);f_cmp_handler!(h_fcmp_lt,<);f_cmp_handler!(h_fcmp_le,<=);f_cmp_handler!(h_fcmp_gt,>);f_cmp_handler!(h_fcmp_ge,>=);
-unsafe fn h_ref_eq(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::from_bool(vm.reg(op.b).0==vm.reg(op.c).0).word());vm.advance(op)}
-unsafe fn h_num_to_i32(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;if let Some(v)=Value::from_word(vm.reg(op.b)).as_num(){let value=v as i32;if value as f64==v{vm.set_reg(op.a,i32_word(value));vm.advance(op);return;}}vm.fail_at(op,"NumToInt32 conversion failed")}
-unsafe fn h_num_to_f64(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;match Value::from_word(vm.reg(op.b)).as_num(){Some(v)=>{vm.set_reg(op.a,f64_word(v));vm.advance(op)},None=>vm.fail_at(op,"NumToF64 operand is not Num")}}
-unsafe fn h_i32_to_num(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=word_i32(vm.reg(op.b));vm.set_reg(op.a,Value::from_num(v as f64).word());vm.advance(op)}
-unsafe fn h_f64_to_num(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=word_f64(vm.reg(op.b));vm.set_reg(op.a,Value::from_num(v).word());vm.advance(op)}
+unsafe fn h_ref_eq(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::from_bool(vm.reg(op.b).0==vm.reg(op.c).0).word());vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_num_to_i32(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;if let Some(v)=Value::from_word(vm.reg(op.b)).as_num(){let value=v as i32;if value as f64==v{vm.set_reg(op.a,i32_word(value));vm.advance(op);return;}}vm.fail_at(op,"NumToInt32 conversion failed");dispatch_next!(vm)}
+unsafe fn h_num_to_f64(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;match Value::from_word(vm.reg(op.b)).as_num(){Some(v)=>{vm.set_reg(op.a,f64_word(v));vm.advance(op)},None=>vm.fail_at(op,"NumToF64 operand is not Num")};dispatch_next!(vm)}
+unsafe fn h_i32_to_num(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=word_i32(vm.reg(op.b));vm.set_reg(op.a,Value::from_num(v as f64).word());vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_f64_to_num(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=word_f64(vm.reg(op.b));vm.set_reg(op.a,Value::from_num(v).word());vm.advance(op);dispatch_next!(vm)}
 
 // ALU+jump and ALU+return superinstructions. These are deliberately limited to
 // operations that cannot raise a language-level error, so fusion never changes
@@ -21246,7 +21488,7 @@ macro_rules! fused_i_bin_jump_handler {
             let b = word_i32(vm.reg(op.c));
             let result: i32 = ($expr)(a, b);
             vm.set_reg(op.a, i32_word(result));
-            fused_unconditional_branch(vm, ptr);
+            fused_unconditional_branch(vm, ptr); dispatch_next!(vm)
         }
     };
 }
@@ -21257,13 +21499,13 @@ macro_rules! fused_i_bin_return_handler {
             let a = word_i32(vm.reg(op.b));
             let b = word_i32(vm.reg(op.c));
             let result: i32 = ($expr)(a, b);
-            vm.return_from_frame(i32_word(result), None);
+            vm.return_from_frame(i32_word(result), None); dispatch_next!(vm)
         }
     };
 }
 
-unsafe fn h_ineg_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=word_i32(vm.reg(op.b)).wrapping_neg();vm.set_reg(op.a,i32_word(v));fused_unconditional_branch(vm,ptr)}
-unsafe fn h_ibitnot_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=!word_i32(vm.reg(op.b));vm.set_reg(op.a,i32_word(v));fused_unconditional_branch(vm,ptr)}
+unsafe fn h_ineg_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=word_i32(vm.reg(op.b)).wrapping_neg();vm.set_reg(op.a,i32_word(v));fused_unconditional_branch(vm,ptr);dispatch_next!(vm)}
+unsafe fn h_ibitnot_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=!word_i32(vm.reg(op.b));vm.set_reg(op.a,i32_word(v));fused_unconditional_branch(vm,ptr);dispatch_next!(vm)}
 fused_i_bin_jump_handler!(h_iadd_jump,|a:i32,b:i32|a.wrapping_add(b));
 fused_i_bin_jump_handler!(h_isub_jump,|a:i32,b:i32|a.wrapping_sub(b));
 fused_i_bin_jump_handler!(h_imul_jump,|a:i32,b:i32|a.wrapping_mul(b));
@@ -21274,8 +21516,8 @@ fused_i_bin_jump_handler!(h_ishl_jump,|a:i32,b:i32|a.wrapping_shl((b as u32)&31)
 fused_i_bin_jump_handler!(h_ishru_jump,|a:i32,b:i32|((a as u32)>>((b as u32)&31)) as i32);
 fused_i_bin_jump_handler!(h_isar_jump,|a:i32,b:i32|a>>((b as u32)&31));
 
-unsafe fn h_ineg_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(word_i32(vm.reg(op.b)).wrapping_neg()),None)}
-unsafe fn h_ibitnot_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(!word_i32(vm.reg(op.b))),None)}
+unsafe fn h_ineg_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(word_i32(vm.reg(op.b)).wrapping_neg()),None);dispatch_next!(vm)}
+unsafe fn h_ibitnot_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(!word_i32(vm.reg(op.b))),None);dispatch_next!(vm)}
 fused_i_bin_return_handler!(h_iadd_return,|a:i32,b:i32|a.wrapping_add(b));
 fused_i_bin_return_handler!(h_isub_return,|a:i32,b:i32|a.wrapping_sub(b));
 fused_i_bin_return_handler!(h_imul_return,|a:i32,b:i32|a.wrapping_mul(b));
@@ -21293,7 +21535,7 @@ macro_rules! fused_f_bin_jump_handler {
             let a = word_f64(vm.reg(i.b));
             let b = word_f64(vm.reg(i.c));
             vm.set_reg(i.a, f64_word(a $op b));
-            fused_unconditional_branch(vm, ptr);
+            fused_unconditional_branch(vm, ptr); dispatch_next!(vm)
         }
     };
 }
@@ -21303,18 +21545,18 @@ macro_rules! fused_f_bin_return_handler {
             let i = &*ptr;
             let a = word_f64(vm.reg(i.b));
             let b = word_f64(vm.reg(i.c));
-            vm.return_from_frame(f64_word(a $op b), None);
+            vm.return_from_frame(f64_word(a $op b), None); dispatch_next!(vm)
         }
     };
 }
-unsafe fn h_fneg_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=-word_f64(vm.reg(op.b));vm.set_reg(op.a,f64_word(v));fused_unconditional_branch(vm,ptr)}
-unsafe fn h_frem_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));let b=word_f64(vm.reg(op.c));vm.set_reg(op.a,f64_word(a%b));fused_unconditional_branch(vm,ptr)}
+unsafe fn h_fneg_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=-word_f64(vm.reg(op.b));vm.set_reg(op.a,f64_word(v));fused_unconditional_branch(vm,ptr);dispatch_next!(vm)}
+unsafe fn h_frem_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));let b=word_f64(vm.reg(op.c));vm.set_reg(op.a,f64_word(a%b));fused_unconditional_branch(vm,ptr);dispatch_next!(vm)}
 fused_f_bin_jump_handler!(h_fadd_jump,+);
 fused_f_bin_jump_handler!(h_fsub_jump,-);
 fused_f_bin_jump_handler!(h_fmul_jump,*);
 fused_f_bin_jump_handler!(h_fdiv_jump,/);
-unsafe fn h_fneg_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(f64_word(-word_f64(vm.reg(op.b))),None)}
-unsafe fn h_frem_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));let b=word_f64(vm.reg(op.c));vm.return_from_frame(f64_word(a%b),None)}
+unsafe fn h_fneg_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(f64_word(-word_f64(vm.reg(op.b))),None);dispatch_next!(vm)}
+unsafe fn h_frem_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));let b=word_f64(vm.reg(op.c));vm.return_from_frame(f64_word(a%b),None);dispatch_next!(vm)}
 fused_f_bin_return_handler!(h_fadd_return,+);
 fused_f_bin_return_handler!(h_fsub_return,-);
 fused_f_bin_return_handler!(h_fmul_return,*);
@@ -21322,33 +21564,33 @@ fused_f_bin_return_handler!(h_fdiv_return,/);
 
 macro_rules! fused_i_cmp_return {
     ($name:ident, $op:tt) => {
-        unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_i32(vm.reg(i.b));let b=word_i32(vm.reg(i.c));vm.return_from_frame(Value::from_bool(a $op b).word(),None)}
+        unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_i32(vm.reg(i.b));let b=word_i32(vm.reg(i.c));vm.return_from_frame(Value::from_bool(a $op b).word(),None);dispatch_next!(vm)}
     };
 }
 macro_rules! fused_f_cmp_return {
     ($name:ident, $op:tt) => {
-        unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));vm.return_from_frame(Value::from_bool(a $op b).word(),None)}
+        unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));vm.return_from_frame(Value::from_bool(a $op b).word(),None);dispatch_next!(vm)}
     };
 }
 fused_i_cmp_return!(h_icmp_eq_return,==);fused_i_cmp_return!(h_icmp_ne_return,!=);fused_i_cmp_return!(h_icmp_lt_return,<);fused_i_cmp_return!(h_icmp_le_return,<=);fused_i_cmp_return!(h_icmp_gt_return,>);fused_i_cmp_return!(h_icmp_ge_return,>=);
 fused_f_cmp_return!(h_fcmp_eq_return,==);fused_f_cmp_return!(h_fcmp_ne_return,!=);fused_f_cmp_return!(h_fcmp_lt_return,<);fused_f_cmp_return!(h_fcmp_le_return,<=);fused_f_cmp_return!(h_fcmp_gt_return,>);fused_f_cmp_return!(h_fcmp_ge_return,>=);
-unsafe fn h_ref_eq_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(Value::from_bool(vm.reg(op.b).0==vm.reg(op.c).0).word(),None)}
+unsafe fn h_ref_eq_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(Value::from_bool(vm.reg(op.b).0==vm.reg(op.c).0).word(),None);dispatch_next!(vm)}
 
-unsafe fn h_make_fiber(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let closure=Value::from_word(vm.reg(op.b));vm.mark_gc_point(op);vm.maybe_collect();match vm.allocate_fiber(closure){Ok(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},Err(e)=>vm.fail_at(op,e.message)}}
-unsafe fn h_fiber_call(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,true,false)}
-unsafe fn h_fiber_try(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,true,true)}
-unsafe fn h_fiber_transfer(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,false,false)}
-unsafe fn h_fiber_transfer_error(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let error=Value::from_word(vm.reg(op.c));vm.transfer_error_to_fiber(op,fiber,error)}
-unsafe fn h_fiber_yield(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let value=Value::from_word(vm.reg(op.b));vm.yield_current_fiber(op,value,Some(Reg(op.a)))}
-unsafe fn h_fiber_suspend(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.suspend_vm(op,Reg(op.a))}
-unsafe fn h_fiber_abort(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let error=Value::from_word(vm.reg(op.a));if !vm.raise_value_exception(op,error){vm.abort_current_fiber(op,error)}}
+unsafe fn h_make_fiber(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let closure=Value::from_word(vm.reg(op.b));vm.mark_gc_point(op);vm.maybe_collect();match vm.allocate_fiber(closure){Ok(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},Err(e)=>vm.fail_at(op,e.message)};dispatch_next!(vm)}
+unsafe fn h_fiber_call(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,true,false);dispatch_next!(vm)}
+unsafe fn h_fiber_try(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,true,true);dispatch_next!(vm)}
+unsafe fn h_fiber_transfer(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,false,false);dispatch_next!(vm)}
+unsafe fn h_fiber_transfer_error(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let error=Value::from_word(vm.reg(op.c));vm.transfer_error_to_fiber(op,fiber,error);dispatch_next!(vm)}
+unsafe fn h_fiber_yield(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let value=Value::from_word(vm.reg(op.b));vm.yield_current_fiber(op,value,Some(Reg(op.a)));dispatch_next!(vm)}
+unsafe fn h_fiber_suspend(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.suspend_vm(op,Reg(op.a));dispatch_next!(vm)}
+unsafe fn h_fiber_abort(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let error=Value::from_word(vm.reg(op.a));if !vm.raise_value_exception(op,error){vm.abort_current_fiber(op,error)};dispatch_next!(vm)}
 
-unsafe fn h_write_barrier(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let owner=Value::from_word(vm.reg(op.a));let value=Value::from_word(vm.reg(op.b));vm.heap.remember_if_reference(owner,value);vm.advance(op)}
-unsafe fn h_read_barrier(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let value=vm.reg(op.b);vm.set_reg(op.a,value);vm.advance(op)}
-unsafe fn h_profile_block(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let f=vm.current_function_index();let counter=vm.profile_counters.get_unchecked_mut(f).get_unchecked_mut(op.x as usize);*counter=counter.saturating_add(1);vm.advance(op)}
-unsafe fn h_profile_numeric(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let f=vm.current_function_index();let counter=vm.profile_counters.get_unchecked_mut(f).get_unchecked_mut(op.x as usize);*counter=counter.saturating_add(1);vm.advance(op)}
-unsafe fn h_breakpoint(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let(f,pc)=vm.current_location(op);match vm.host.breakpoint(f,pc){Ok(())=>vm.advance(op),Err(e)=>vm.fail_at(op,e.message)}}
-unsafe fn h_await(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let promise=Value::from_word(vm.reg(op.b));vm.await_promise(op,promise,Reg(op.a))}
+unsafe fn h_write_barrier(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let owner=Value::from_word(vm.reg(op.a));let value=Value::from_word(vm.reg(op.b));vm.heap.remember_if_reference(owner,value);vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_read_barrier(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let value=vm.reg(op.b);vm.set_reg(op.a,value);vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_profile_block(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let f=vm.current_function_index();let counter=vm.profile_counters.get_unchecked_mut(f).get_unchecked_mut(op.x as usize);*counter=counter.saturating_add(1);vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_profile_numeric(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let f=vm.current_function_index();let counter=vm.profile_counters.get_unchecked_mut(f).get_unchecked_mut(op.x as usize);*counter=counter.saturating_add(1);vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_breakpoint(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let(f,pc)=vm.current_location(op);match vm.host.breakpoint(f,pc){Ok(())=>vm.advance(op),Err(e)=>vm.fail_at(op,e.message)};dispatch_next!(vm)}
+unsafe fn h_await(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let promise=Value::from_word(vm.reg(op.b));vm.await_promise(op,promise,Reg(op.a));dispatch_next!(vm)}
 
 unsafe fn h_catch(vm: &mut Interpreter, ptr: *const PreparedOp) {
     let op = &*ptr;
@@ -21365,16 +21607,17 @@ unsafe fn h_catch(vm: &mut Interpreter, ptr: *const PreparedOp) {
     vm.current_banks_mut().special[SpecialReg::Error.index()] = value.word();
     vm.set_reg(op.a, value.word());
     vm.advance(op);
+    dispatch_next!(vm)
 }
 
 
 #[inline(always)]
 unsafe fn fused_branch(vm:&mut Interpreter,ptr:*const PreparedOp,condition:bool){let op=&*ptr;let branch=&*ptr.add(1);let take=if op.flags!=0{condition}else{!condition};debug_assert_eq!(op.next,vm.hot_pc+1);vm.set_pc(op.next);if take{vm.branch_to(branch,branch.x)}else{vm.set_pc(branch.next)}}
-macro_rules! fused_i_cmp {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_i32(vm.reg(i.b));let b=word_i32(vm.reg(i.c));let condition=a $op b;vm.set_reg(i.a,Value::from_bool(condition).word());fused_branch(vm,ptr,condition)}}}
+macro_rules! fused_i_cmp {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_i32(vm.reg(i.b));let b=word_i32(vm.reg(i.c));let condition=a $op b;vm.set_reg(i.a,Value::from_bool(condition).word());fused_branch(vm,ptr,condition);dispatch_next!(vm)}}}
 fused_i_cmp!(h_fused_icmp_eq_branch,==);fused_i_cmp!(h_fused_icmp_ne_branch,!=);fused_i_cmp!(h_fused_icmp_lt_branch,<);fused_i_cmp!(h_fused_icmp_le_branch,<=);fused_i_cmp!(h_fused_icmp_gt_branch,>);fused_i_cmp!(h_fused_icmp_ge_branch,>=);
-macro_rules! fused_f_cmp {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));let condition=a $op b;vm.set_reg(i.a,Value::from_bool(condition).word());fused_branch(vm,ptr,condition)}}}
+macro_rules! fused_f_cmp {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));let condition=a $op b;vm.set_reg(i.a,Value::from_bool(condition).word());fused_branch(vm,ptr,condition);dispatch_next!(vm)}}}
 fused_f_cmp!(h_fused_fcmp_eq_branch,==);fused_f_cmp!(h_fused_fcmp_ne_branch,!=);fused_f_cmp!(h_fused_fcmp_lt_branch,<);fused_f_cmp!(h_fused_fcmp_le_branch,<=);fused_f_cmp!(h_fused_fcmp_gt_branch,>);fused_f_cmp!(h_fused_fcmp_ge_branch,>=);
-unsafe fn h_fused_ref_eq_branch(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let condition=vm.reg(i.b).0==vm.reg(i.c).0;vm.set_reg(i.a,Value::from_bool(condition).word());fused_branch(vm,ptr,condition)}
+unsafe fn h_fused_ref_eq_branch(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let condition=vm.reg(i.b).0==vm.reg(i.c).0;vm.set_reg(i.a,Value::from_bool(condition).word());fused_branch(vm,ptr,condition);dispatch_next!(vm)}
 
 // =============================================================================
 // Introspection / diagnostics
@@ -22372,8 +22615,8 @@ impl TraceRuntime for Interpreter<'_> {
             }
             _ => handler_for(opcode),
         };
-        unsafe { handler(self, &op); }
-        let running = self.run_state == RunState::Running;
+        unsafe { run_handler_once(self, handler, &op); }
+        let running = self.gate.run_state == RunState::Running;
         let after = self.trace_current_location();
         let frame_changed = self.current_fiber != fiber || self.fiber(self.current_fiber).frames.len() != depth
             || self.hot_function_index != function;
@@ -22452,13 +22695,26 @@ impl TraceRuntime for Interpreter<'_> {
             _ => handler_for(opcode),
         };
 
-        unsafe { handler(self, &op); }
+        unsafe { run_handler_once(self, handler, &op); }
 
         // A primitive/foreign/async call may complete without pushing a frame.
         // Ordinary bytecode calls leave us in the callee; run baseline dispatch
         // until that temporary call stack has unwound back to the caller.
+        //
+        // Outside recording (which notes every function the call runs) and
+        // shared mode (which steps shared operations one at a time), the callee
+        // runs as a bounded chain: threaded dispatch that stops by itself once
+        // the stack is back at the caller's depth (see `chain_floor`). Each
+        // iteration of this loop then covers a whole stretch of the callee.
+        let bounded = self.trace_call_functions.is_none();
+        let (outer_chain, outer_floor, outer_stop) = (self.gate.chain, self.chain_floor, self.chain_stop);
+        #[cfg(test)]
+        let outer_floor_fiber = std::mem::replace(&mut self.chain_floor_fiber, caller_fiber);
+        #[cfg(test)]
+        let outer_stack_base = std::mem::replace(&mut self.chain_stack_base, chain_stack_marker());
+        self.chain_floor = caller_depth as u32;
         let mut last_function = caller_function;
-        while self.run_state == RunState::Running
+        while self.gate.run_state == RunState::Running
             && self.current_fiber == caller_fiber
             && self.fiber(caller_fiber).frames.len() > caller_depth
         {
@@ -22480,10 +22736,20 @@ impl TraceRuntime for Interpreter<'_> {
             debug_assert!(pc < unsafe { &*self.hot_function }.ops.len());
             let handler = unsafe { *self.hot_handlers.add(pc) };
             let op = unsafe { self.hot_ops.add(pc) };
-            unsafe { handler(self, op); }
+            self.chain_stop = false;
+            self.gate.chain = bounded & !self.heap.shared_mode;
+            unsafe { handler(self, op) };
+        }
+        self.chain_floor = outer_floor;
+        self.chain_stop = outer_stop;
+        self.gate.chain = outer_chain & !outer_stop;
+        #[cfg(test)]
+        {
+            self.chain_floor_fiber = outer_floor_fiber;
+            self.chain_stack_base = outer_stack_base;
         }
 
-        let running = self.run_state == RunState::Running;
+        let running = self.gate.run_state == RunState::Running;
         let after = self.trace_current_location();
         let frame_changed = self.current_fiber != caller_fiber
             || self.hot_frame.is_null()
@@ -23042,21 +23308,9 @@ impl Interpreter<'_> {
             self.enter_bytecode_call(&op, function_index, Some(subject), args, None);
         }
 
-        while self.run_state == RunState::Running
-            && self.current_fiber == caller_fiber
-            && self.fiber(caller_fiber).frames.len() > caller_depth
-        {
-            if self.hot_frame.is_null() {
-                break;
-            }
-            let pc = self.hot_pc as usize;
-            debug_assert!(pc < unsafe { &*self.hot_function }.ops.len());
-            let handler = unsafe { *self.hot_handlers.add(pc) };
-            let op = unsafe { self.hot_ops.add(pc) };
-            unsafe { handler(self, op); }
-        }
+        unsafe { self.run_callee_to_depth(caller_fiber, caller_depth); }
 
-        let running = self.run_state == RunState::Running;
+        let running = self.gate.run_state == RunState::Running;
         let after = self.trace_current_location();
         let frame_changed = self.current_fiber != caller_fiber
             || self.hot_frame.is_null()
@@ -23241,7 +23495,7 @@ impl Interpreter<'_> {
             Err(error) => self.fail_at(&op, error.message),
         }
 
-        let running = self.run_state == RunState::Running;
+        let running = self.gate.run_state == RunState::Running;
         let after = self.trace_current_location();
         let frame_changed = self.current_fiber != fiber
             || self.fiber(self.current_fiber).frames.len() != depth
@@ -23296,7 +23550,7 @@ unsafe extern "C" fn trace_new_object(
     if FORCE_NEW_OBJECT_FAILURE.with(std::cell::Cell::get) {
         return 0;
     }
-    if vm.run_state != RunState::Running
+    if vm.gate.run_state != RunState::Running
         || count > SMALL_MAP_INLINE_FIELDS
         || (count != 0 && values.is_null())
         || vm.heap.needs_handle_collection()
@@ -23365,7 +23619,7 @@ unsafe extern "C" fn trace_native_factory_probe(
         return 0;
     }
     let vm = unsafe { &*(activation.runtime as *const Interpreter<'_>) };
-    if vm.run_state != RunState::Running || vm.hot_frame.is_null() || vm.heap.needs_handle_collection() {
+    if vm.gate.run_state != RunState::Running || vm.hot_frame.is_null() || vm.heap.needs_handle_collection() {
         return 0;
     }
     // Truly side-effect free: resolve the op without moving the VM PC (the
@@ -23437,7 +23691,7 @@ unsafe extern "C" fn trace_native_factory_commit(
     let vm = unsafe { &mut *(activation.runtime as *mut Interpreter<'_>) };
     let continuation = TraceLocation::new(FuncId(function), BytecodePc(next & !crate::napalm_tracing_jit::TRACE_RUNTIME_MODE_MASK));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if vm.run_state != RunState::Running || reserved == 0 {
+        if vm.gate.run_state != RunState::Running || reserved == 0 {
             return Err(RuntimeError::new("native factory received an invalid reservation"));
         }
         vm.trace_set_location(TraceLocation::new(FuncId(function), BytecodePc(pc)))?;
@@ -23532,15 +23786,7 @@ unsafe extern "C" fn trace_native_factory_commit(
                 vm.push_frame(callee, Some(object.word()), &explicit[..op.c as usize], None, None)?;
                 vm.current_frame_mut().caller_pc = caller_pc;
                 // Preserve normal synchronous constructor completion semantics.
-                while vm.run_state == RunState::Running
-                    && vm.current_fiber == caller_fiber
-                    && vm.fiber(caller_fiber).frames.len() > caller_depth
-                {
-                    let pc = vm.hot_pc as usize;
-                    let handler = unsafe { *vm.hot_handlers.add(pc) };
-                    let prepared = unsafe { vm.hot_ops.add(pc) };
-                    unsafe { handler(vm, prepared) };
-                }
+                unsafe { vm.run_callee_to_depth(caller_fiber, caller_depth) };
             } else {
                 unsafe { vm.advance(&op) };
             }
@@ -23550,7 +23796,7 @@ unsafe extern "C" fn trace_native_factory_commit(
         Ok(())
     }));
     match result {
-        Ok(Ok(())) if vm.run_state == RunState::Running
+        Ok(Ok(())) if vm.gate.run_state == RunState::Running
             && vm.trace_current_location() == continuation => {
             match vm.trace_activation_inputs() {
                 Ok(inputs) => {

@@ -187,6 +187,7 @@ pub(super) unsafe fn h_list_spread(vm: &mut Interpreter, ptr: *const PreparedOp)
         }
         Err(error) => vm.fail_at(op, error.message),
     }
+    dispatch_next!(vm)
 }
 
 pub(super) fn map_entries(heap: &Heap, source: Value) -> Result<Vec<(MapKey, Value)>, RuntimeError> {
@@ -240,6 +241,7 @@ pub(super) unsafe fn h_map_spread(vm: &mut Interpreter, ptr: *const PreparedOp) 
         Ok(()) => vm.advance(op),
         Err(error) => vm.fail_at(op, error.message),
     }
+    dispatch_next!(vm)
 }
 
 pub(super) unsafe fn h_destructure_check(vm: &mut Interpreter, ptr: *const PreparedOp) {
@@ -257,6 +259,7 @@ pub(super) unsafe fn h_destructure_check(vm: &mut Interpreter, ptr: *const Prepa
         vm.fail_at(op, if op.c == 1 { "array destructuring requires a List" }
             else { "object destructuring requires a Map" });
     }
+    dispatch_next!(vm)
 }
 
 fn array_index(key: Value) -> Result<usize, RuntimeError> {
@@ -279,6 +282,7 @@ pub(super) unsafe fn h_destructure_get(vm: &mut Interpreter, ptr: *const Prepare
         Ok(value) => { vm.set_reg(op.a, value.word()); vm.advance(op); }
         Err(error) => vm.fail_at(op, error.message),
     }
+    dispatch_next!(vm)
 }
 
 pub(super) fn destructure_rest_list(
@@ -333,6 +337,7 @@ pub(super) unsafe fn h_destructure_rest(vm: &mut Interpreter, ptr: *const Prepar
         Ok(value) => { vm.set_reg(op.a, value.word()); vm.advance(op); }
         Err(error) => vm.fail_at(op, error.message),
     }
+    dispatch_next!(vm)
 }
 
 pub(super) unsafe fn h_invoke_spread(vm: &mut Interpreter, ptr: *const PreparedOp) {
@@ -362,4 +367,5 @@ pub(super) unsafe fn h_invoke_spread(vm: &mut Interpreter, ptr: *const PreparedO
         Ok(target) => vm.invoke_target(&op, target, receiver, &words[..count]),
         Err(error) => vm.fail_at(&op, error.message),
     }
+    dispatch_next!(vm)
 }

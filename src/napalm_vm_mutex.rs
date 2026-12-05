@@ -231,7 +231,7 @@ impl Interpreter<'_> {
             return None;
         }
         let before = self.trace_current_location();
-        self.run_state = RunState::Reschedule;
+        self.gate.run_state = RunState::Reschedule;
         Some(TraceStep { before, after: before, frame_changed: false, running: false })
     }
 
@@ -394,14 +394,14 @@ impl Interpreter<'_> {
         // The PC is not advanced: on resume the whole operation runs again.
         self.mark_gc_point(op);
         self.blocked_on = Some(handle);
-        self.run_state = RunState::Suspended;
+        self.gate.run_state = RunState::Suspended;
     }
 
     /// Shared-mode interpreter quantum. Identical to the ordinary loop except
     /// for the per-op lock prologue/epilogue on heap-touching opcodes.
     #[inline(never)]
     pub(super) fn dispatch_shared_quantum(&mut self) {
-        while self.run_state == RunState::Running {
+        while self.gate.run_state == RunState::Running {
             let pc = self.hot_pc as usize;
             let handler = unsafe { *self.hot_handlers.add(pc) };
             let op = unsafe { self.hot_ops.add(pc) };
@@ -436,13 +436,13 @@ impl Interpreter<'_> {
     /// Re-run a task parked by `park_on_shared_lock` from its blocked op.
     pub(crate) fn resume_blocked_task(&mut self) -> Result<ExecutionResult, RuntimeError> {
         let _gc_roots = self.gc_root_registration();
-        if self.blocked_on.take().is_none() || self.run_state != RunState::Suspended {
+        if self.blocked_on.take().is_none() || self.gate.run_state != RunState::Suspended {
             return Err(RuntimeError::new("resume_blocked_task requires a lock-parked VM"));
         }
         let current = self.current_fiber;
         self.fiber_mut(current).status = FiberStatus::Running;
         self.refresh_hot_frame();
-        self.run_state = RunState::Running;
+        self.gate.run_state = RunState::Running;
         self.result = Value::NULL;
         self.error = None;
         self.dispatch_loop();

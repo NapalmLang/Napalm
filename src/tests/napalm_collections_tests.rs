@@ -896,7 +896,7 @@ fn shared_trace_recording_and_steps_defer_before_mutation() {
     let mut vm = Interpreter::new(&program).unwrap();
     vm.set_jit_options(Some(TracingJitOptions { hot_entry_threshold: 1, ..Default::default() }));
     let _roots = vm.gc_root_registration();
-    vm.run_state = RunState::Running;
+    vm.gate.run_state = RunState::Running;
     vm.push_frame_direct(0, &[], None, None).unwrap();
     let list = vm.heap.alloc(HeapObject::List(Vec::new()));
     vm.add_root(list);
@@ -917,7 +917,7 @@ fn shared_trace_recording_and_steps_defer_before_mutation() {
     let step = vm.trace_execute_unfused_step().unwrap();
     assert!(!step.running);
     assert_eq!(step.after, location);
-    assert!(matches!(vm.run_state, RunState::Reschedule));
+    assert!(matches!(vm.gate.run_state, RunState::Reschedule));
 }
 
 #[test]

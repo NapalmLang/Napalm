@@ -1359,7 +1359,7 @@ pub(super) unsafe fn try_run_pushed_call(
     caller_depth: usize,
 ) {
     if vm.whole_function_jit.is_none()
-        || vm.run_state != RunState::Running
+        || vm.gate.run_state != RunState::Running
         || vm.current_fiber != caller_fiber
         || vm.fiber(caller_fiber).frames.len() != caller_depth + 1
         || vm.hot_function_index != target
@@ -1623,7 +1623,7 @@ unsafe fn execute_native_direct_call(
     // Method-like targets take `sources[0]` as their receiver: the ordinary
     // entry stores it in SpecialReg::This and in its GPR (entry_this_dst).
     vm.enter_direct_bytecode_call(&op, target, sources, None);
-    if vm.run_state != RunState::Running { return; }
+    if vm.gate.run_state != RunState::Running { return; }
 
     // A memo hit or async call completes without pushing a frame. This is kept
     // here even though compiled targets themselves are never memoized, because
@@ -1662,7 +1662,7 @@ unsafe fn run_pushed_frame(
         // token-threaded loop resumes it normally.
         return;
     }
-    if vm.run_state == RunState::Running
+    if vm.gate.run_state == RunState::Running
         && vm.current_fiber == caller_fiber
         && vm.fiber(caller_fiber).frames.len() == caller_depth + 1
         && vm.hot_function_index == target
@@ -1787,7 +1787,7 @@ unsafe extern "C" fn napalm_wfjit_profiled_small_map_commit(
     source_values: *const InlineMapValues,
 ) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
-    if vm.run_state != RunState::Running
+    if vm.gate.run_state != RunState::Running
         || reserved_address == 0
         || source_values.is_null()
     {
@@ -1812,7 +1812,7 @@ unsafe extern "C" fn napalm_wfjit_profiled_small_map(
     source_values: *const InlineMapValues,
 ) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
-    if vm.run_state != RunState::Running
+    if vm.gate.run_state != RunState::Running
         || source_values.is_null()
     {
         return WFJIT_BAILOUT;
@@ -1831,7 +1831,7 @@ unsafe extern "C" fn napalm_wfjit_small_map_literal_regs(
     registers: *mut RegisterWord,
 ) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
-    if vm.run_state != RunState::Running
+    if vm.gate.run_state != RunState::Running
         || registers.is_null()
         || !unsafe { wfjit_set_native_root_map(vm, function_index, op_index, registers) }
     {
@@ -1877,7 +1877,7 @@ unsafe extern "C" fn napalm_wfjit_bind_factory_contract(
     raw: u64,
 ) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
-    if vm.run_state != RunState::Running || raw == WFJIT_BAILOUT {
+    if vm.gate.run_state != RunState::Running || raw == WFJIT_BAILOUT {
         return WFJIT_BAILOUT;
     }
     let Some(function) = vm.prepared.functions.get(function_index as usize) else {
@@ -1908,7 +1908,7 @@ unsafe extern "C" fn napalm_wfjit_commit_reserved_typed_array(
     reserved: u64,
 ) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
-    if reserved == 0 || vm.run_state != RunState::Running {
+    if reserved == 0 || vm.gate.run_state != RunState::Running {
         return WFJIT_BAILOUT;
     }
     let Some(function) = vm.prepared.functions.get(function_index as usize) else {
@@ -1938,7 +1938,7 @@ unsafe extern "C" fn napalm_wfjit_specialized_factory(
     registers: *mut RegisterWord,
 ) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
-    if vm.run_state != RunState::Running || registers.is_null()
+    if vm.gate.run_state != RunState::Running || registers.is_null()
         || !unsafe { wfjit_set_native_root_map(vm, function_index, op_index, registers) }
     {
         return WFJIT_BAILOUT;
@@ -1995,7 +1995,7 @@ unsafe extern "C" fn napalm_wfjit_speculation_failed(vm: *mut c_void, function: 
 unsafe extern "C" fn napalm_wfjit_direct_call(vm: *mut c_void, op_index: u32) -> *mut RegisterWord {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
     count_helper(vm, "direct", op_index);
-    if vm.run_state != RunState::Running || vm.hot_frame.is_null() { return std::ptr::null_mut(); }
+    if vm.gate.run_state != RunState::Running || vm.hot_frame.is_null() { return std::ptr::null_mut(); }
     let caller_fiber = vm.current_fiber;
     let caller_depth = vm.fiber(caller_fiber).frames.len();
     let caller_function = vm.hot_function_index;
@@ -2019,7 +2019,7 @@ unsafe extern "C" fn napalm_wfjit_direct_call(vm: *mut c_void, op_index: u32) ->
     // future native caller reaches an auto-memoized target, probe/miss bookkeeping
     // and return caching still happen exactly once in the existing runtime path.
     vm.enter_direct_bytecode_call(&op, target, &words[..count], None);
-    if vm.run_state != RunState::Running { return std::ptr::null_mut(); }
+    if vm.gate.run_state != RunState::Running { return std::ptr::null_mut(); }
     if vm.current_fiber != caller_fiber { return std::ptr::null_mut(); }
     if vm.fiber(caller_fiber).frames.len() == caller_depth {
         return vm.hot_registers;
@@ -2044,16 +2044,8 @@ unsafe extern "C" fn napalm_wfjit_direct_call(vm: *mut c_void, op_index: u32) ->
         if result == WFJIT_BAILOUT {
             // Finish this callee in baseline so the native caller can resume with
             // the same direct-call ABI and a freshly relocated register base.
-            while vm.run_state == RunState::Running
-                && vm.current_fiber == caller_fiber
-                && vm.fiber(caller_fiber).frames.len() > caller_depth
-            {
-                let pc = vm.hot_pc as usize;
-                let handler = unsafe { *vm.hot_handlers.add(pc) };
-                let prepared_op = unsafe { vm.hot_ops.add(pc) };
-                unsafe { handler(vm, prepared_op); }
-            }
-        } else if vm.run_state == RunState::Running
+            unsafe { vm.run_callee_to_depth(caller_fiber, caller_depth); }
+        } else if vm.gate.run_state == RunState::Running
             && vm.current_fiber == caller_fiber
             && vm.fiber(caller_fiber).frames.len() == caller_depth + 1
             && vm.hot_function_index == target
@@ -2064,18 +2056,10 @@ unsafe extern "C" fn napalm_wfjit_direct_call(vm: *mut c_void, op_index: u32) ->
         if let Some(jit) = vm.whole_function_jit.as_mut() {
             jit.stats.baseline_direct_calls = jit.stats.baseline_direct_calls.saturating_add(1);
         }
-        while vm.run_state == RunState::Running
-            && vm.current_fiber == caller_fiber
-            && vm.fiber(caller_fiber).frames.len() > caller_depth
-        {
-            let pc = vm.hot_pc as usize;
-            let handler = unsafe { *vm.hot_handlers.add(pc) };
-            let prepared_op = unsafe { vm.hot_ops.add(pc) };
-            unsafe { handler(vm, prepared_op); }
-        }
+        unsafe { vm.run_callee_to_depth(caller_fiber, caller_depth); }
     }
 
-    if vm.run_state == RunState::Running
+    if vm.gate.run_state == RunState::Running
         && vm.current_fiber == caller_fiber
         && vm.fiber(caller_fiber).frames.len() == caller_depth
         && vm.hot_function_index == caller_function
@@ -2090,7 +2074,7 @@ unsafe extern "C" fn napalm_wfjit_direct_call(vm: *mut c_void, op_index: u32) ->
 unsafe extern "C" fn napalm_wfjit_direct_method(vm: *mut c_void, op_index: u32) -> *mut RegisterWord {
     let target = {
         let vm = unsafe { &*(vm as *const Interpreter<'static>) };
-        if vm.run_state != RunState::Running || vm.hot_frame.is_null() { return std::ptr::null_mut(); }
+        if vm.gate.run_state != RunState::Running || vm.hot_frame.is_null() { return std::ptr::null_mut(); }
         unsafe { vm.current_prepared().ops.get_unchecked(op_index as usize).y }
     };
     unsafe { wfjit_direct_method_call(vm, op_index, target) }
@@ -2105,7 +2089,7 @@ unsafe extern "C" fn napalm_wfjit_profiled_method(vm: *mut c_void, op_index: u32
 unsafe fn wfjit_direct_method_call(vm: *mut c_void, op_index: u32, target: u32) -> *mut RegisterWord {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
     count_helper(vm, "method", op_index);
-    if vm.run_state != RunState::Running || vm.hot_frame.is_null() { return std::ptr::null_mut(); }
+    if vm.gate.run_state != RunState::Running || vm.hot_frame.is_null() { return std::ptr::null_mut(); }
     let caller_fiber = vm.current_fiber;
     let caller_depth = vm.fiber(caller_fiber).frames.len();
     let caller_function = vm.hot_function_index;
@@ -2130,7 +2114,7 @@ unsafe fn wfjit_direct_method_call(vm: *mut c_void, op_index: u32, target: u32) 
     // future native caller reaches an auto-memoized target, probe/miss bookkeeping
     // and return caching still happen exactly once in the existing runtime path.
     vm.enter_bytecode_call(&op, target, Some(receiver), &words[..count], None);
-    if vm.run_state != RunState::Running { return std::ptr::null_mut(); }
+    if vm.gate.run_state != RunState::Running { return std::ptr::null_mut(); }
     if vm.current_fiber != caller_fiber { return std::ptr::null_mut(); }
     if vm.fiber(caller_fiber).frames.len() == caller_depth {
         return vm.hot_registers;
@@ -2154,16 +2138,8 @@ unsafe fn wfjit_direct_method_call(vm: *mut c_void, op_index: u32, target: u32) 
         if result == WFJIT_BAILOUT {
             // Finish this callee in baseline so the native caller can resume with
             // the same direct-call ABI and a freshly relocated register base.
-            while vm.run_state == RunState::Running
-                && vm.current_fiber == caller_fiber
-                && vm.fiber(caller_fiber).frames.len() > caller_depth
-            {
-                let pc = vm.hot_pc as usize;
-                let handler = unsafe { *vm.hot_handlers.add(pc) };
-                let prepared_op = unsafe { vm.hot_ops.add(pc) };
-                unsafe { handler(vm, prepared_op); }
-            }
-        } else if vm.run_state == RunState::Running
+            unsafe { vm.run_callee_to_depth(caller_fiber, caller_depth); }
+        } else if vm.gate.run_state == RunState::Running
             && vm.current_fiber == caller_fiber
             && vm.fiber(caller_fiber).frames.len() == caller_depth + 1
             && vm.hot_function_index == target
@@ -2174,18 +2150,10 @@ unsafe fn wfjit_direct_method_call(vm: *mut c_void, op_index: u32, target: u32) 
         if let Some(jit) = vm.whole_function_jit.as_mut() {
             jit.stats.baseline_direct_calls = jit.stats.baseline_direct_calls.saturating_add(1);
         }
-        while vm.run_state == RunState::Running
-            && vm.current_fiber == caller_fiber
-            && vm.fiber(caller_fiber).frames.len() > caller_depth
-        {
-            let pc = vm.hot_pc as usize;
-            let handler = unsafe { *vm.hot_handlers.add(pc) };
-            let prepared_op = unsafe { vm.hot_ops.add(pc) };
-            unsafe { handler(vm, prepared_op); }
-        }
+        unsafe { vm.run_callee_to_depth(caller_fiber, caller_depth); }
     }
 
-    if vm.run_state == RunState::Running
+    if vm.gate.run_state == RunState::Running
         && vm.current_fiber == caller_fiber
         && vm.fiber(caller_fiber).frames.len() == caller_depth
         && vm.hot_function_index == caller_function
@@ -2279,7 +2247,7 @@ unsafe extern "C" fn napalm_wfjit_call_explicit(
     out: *mut u64,
 ) -> u32 {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
-    if vm.run_state != RunState::Running || vm.hot_frame.is_null() { return 2; }
+    if vm.gate.run_state != RunState::Running || vm.hot_frame.is_null() { return 2; }
     count_helper(vm, "explicit", root_op);
     // Async and concurrent targets take paths that can collect before the
     // arguments are copied into a frame: leave those calls to the interpreter.
@@ -2324,7 +2292,7 @@ unsafe extern "C" fn napalm_wfjit_invoke_explicit(
 ) -> u32 {
     use crate::napalm_ir::MethodKind;
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
-    if vm.run_state != RunState::Running || vm.hot_frame.is_null() || argc as usize > 16 { return 2; }
+    if vm.gate.run_state != RunState::Running || vm.hot_frame.is_null() || argc as usize > 16 { return 2; }
     count_helper(vm, "invoke", root_op);
     let receiver_word = RegisterWord(receiver);
     let Ok(class) = vm.receiver_class(Value::from_word(receiver_word)) else { return 2; };
@@ -2389,7 +2357,7 @@ unsafe fn finish_explicit_call(
     caller_function: u32,
     out: *mut u64,
 ) -> u32 {
-    let in_callee = |vm: &Interpreter<'static>| vm.run_state == RunState::Running
+    let in_callee = |vm: &Interpreter<'static>| vm.gate.run_state == RunState::Running
         && vm.current_fiber == caller_fiber
         && vm.fiber(caller_fiber).frames.len() > caller_depth;
     // Enter natively only a frame that is still at its entry: entering it may
@@ -2410,7 +2378,7 @@ unsafe fn finish_explicit_call(
                     jit.note_native_result(target, result == WFJIT_BAILOUT);
                 }
                 if result != WFJIT_BAILOUT {
-                    if vm.run_state == RunState::Running && vm.current_fiber == caller_fiber
+                    if vm.gate.run_state == RunState::Running && vm.current_fiber == caller_fiber
                         && vm.fiber(caller_fiber).frames.len() == caller_depth + 1
                         && vm.hot_function_index == target
                     {
@@ -2425,13 +2393,8 @@ unsafe fn finish_explicit_call(
     }
     // Finish whatever remains of the callee (or of the frames a host method
     // pushed) in baseline.
-    while in_callee(vm) {
-        let pc = vm.hot_pc as usize;
-        let handler = unsafe { *vm.hot_handlers.add(pc) };
-        let prepared_op = unsafe { vm.hot_ops.add(pc) };
-        unsafe { handler(vm, prepared_op); }
-    }
-    if vm.run_state == RunState::Running && vm.current_fiber == caller_fiber
+    unsafe { vm.run_callee_to_depth(caller_fiber, caller_depth); }
+    if vm.gate.run_state == RunState::Running && vm.current_fiber == caller_fiber
         && vm.fiber(caller_fiber).frames.len() == caller_depth
         && vm.hot_function_index == caller_function
         && vm.hot_pc == op.next
@@ -2452,7 +2415,7 @@ unsafe fn finish_explicit_call(
 /// receiver that is not an instance and enabled reactivity (stores notify).
 unsafe extern "C" fn napalm_wfjit_store_field_checked(vm: *mut c_void, object: u64, value: u64, slot: u32) -> u32 {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
-    if vm.run_state != RunState::Running || vm.reactive_enabled { return 1; }
+    if vm.gate.run_state != RunState::Running || vm.reactive_enabled { return 1; }
     count_helper(vm, "store_field", slot);
     let object = Value::from_word(RegisterWord(object));
     let value = Value::from_word(RegisterWord(value));
@@ -2481,7 +2444,7 @@ unsafe extern "C" fn napalm_wfjit_store_field_checked(vm: *mut c_void, object: u
 /// replays the op and reports it).
 unsafe extern "C" fn napalm_wfjit_string_concat(vm: *mut c_void, left: u64, right: u64) -> u64 {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
-    if vm.run_state != RunState::Running { return WFJIT_BAILOUT; }
+    if vm.gate.run_state != RunState::Running { return WFJIT_BAILOUT; }
     count_helper(vm, "string_concat", 0);
     let (left, right) = (Value::from_word(RegisterWord(left)), Value::from_word(RegisterWord(right)));
     let (a, b) = match (vm.heap.get(left), vm.heap.get(right)) {
@@ -2559,7 +2522,7 @@ unsafe extern "C" fn napalm_wfjit_reconstruct_frames(
     let descriptor = unsafe { &*descriptor };
     let mut offset = 0usize;
     for frame in &descriptor.frames {
-        if vm.run_state != RunState::Running || vm.hot_frame.is_null() { return; }
+        if vm.gate.run_state != RunState::Running || vm.hot_frame.is_null() { return; }
         let fiber = vm.current_fiber;
         let depth = vm.fiber(fiber).frames.len();
         let caller_function = vm.hot_function_index;
@@ -2584,7 +2547,7 @@ unsafe extern "C" fn napalm_wfjit_reconstruct_frames(
             }
             _ => {}
         }
-        if vm.run_state != RunState::Running || vm.current_fiber != fiber
+        if vm.gate.run_state != RunState::Running || vm.current_fiber != fiber
             || vm.fiber(fiber).frames.len() != depth + 1 || vm.hot_function_index != frame.callee
         {
             let op = unsafe { *vm.current_prepared().ops.get_unchecked(frame.call_op as usize) };
@@ -2612,7 +2575,7 @@ unsafe extern "C" fn napalm_wfjit_reconstruct_frames(
 unsafe extern "C" fn napalm_wfjit_call_to_return(vm: *mut c_void, op_index: u32) -> *mut RegisterWord {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
     count_helper(vm, "call", op_index);
-    if vm.run_state != RunState::Running || vm.hot_frame.is_null() { return std::ptr::null_mut(); }
+    if vm.gate.run_state != RunState::Running || vm.hot_frame.is_null() { return std::ptr::null_mut(); }
     let caller_fiber = vm.current_fiber;
     let caller_depth = vm.fiber(caller_fiber).frames.len();
     let caller_function = vm.hot_function_index;
@@ -2637,7 +2600,7 @@ unsafe extern "C" fn napalm_wfjit_call_to_return(vm: *mut c_void, op_index: u32)
 unsafe extern "C" fn napalm_wfjit_runtime_op(vm: *mut c_void, op_index: u32) -> *mut RegisterWord {
     let vm = unsafe { &mut *(vm as *mut Interpreter<'static>) };
     count_helper(vm, "op", op_index);
-    if vm.run_state != RunState::Running || vm.hot_frame.is_null() { return std::ptr::null_mut(); }
+    if vm.gate.run_state != RunState::Running || vm.hot_frame.is_null() { return std::ptr::null_mut(); }
     let caller_fiber = vm.current_fiber;
     let caller_depth = vm.fiber(caller_fiber).frames.len();
     let caller_function = vm.hot_function_index;
@@ -2714,10 +2677,10 @@ unsafe extern "C" fn napalm_wfjit_runtime_op(vm: *mut c_void, op_index: u32) -> 
         } else {
             (handler_for(opcode), op)
         };
-        unsafe { handler(vm, &op_to_run); }
+        unsafe { run_handler_once(vm, handler, &op_to_run); }
     }
 
-    if vm.run_state == RunState::Running
+    if vm.gate.run_state == RunState::Running
         && vm.current_fiber == caller_fiber
         && vm.fiber(caller_fiber).frames.len() == caller_depth
         && vm.hot_function_index == caller_function

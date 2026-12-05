@@ -186,6 +186,18 @@ Current frame, registers, function and PC are cached in hot raw pointers/indices
 
 Frames use a contiguous register stack rather than allocating a fresh register vector for every call. Per-frame argument/return/special banks are retained at the Fiber high-water mark and reused.
 
+### Threaded dispatch with guaranteed tail calls
+
+Handlers do not return to the dispatch loop after each instruction. Every handler ends with `dispatch_next!`, which tail-calls the next instruction's handler with `become` (explicit tail calls). The call/return pair disappears, and each handler ends in its own indirect jump, so the branch predictor learns each instruction's successor separately instead of sharing one loop branch. `become` replaces the frame, so a chain can run for a whole quantum without growing the native stack. In practice `dispatch_loop` is entered once per quantum: the LSP parser benchmark re-enters it once in total.
+
+The chain continues only while one 16-bit `DispatchGate` (the run state plus a `chain` flag) reads "running, chaining". The tail is therefore one compare, one branch and one indirect jump.
+
+`dispatch_loop` sets `chain` for its plain quantum. The shared-mode quantum clears it, because every operation there needs the lock epilogue. Callers that execute exactly one handler and then inspect the VM use `run_handler_once`, which clears the flag around the call; the WFJIT generic-op helper and single trace steps are examples. A handler that delegates to another handler (a quickened site falling back to the generic `Invoke`, a non-nullable `GetFieldClass` running `LoadField`, an entry hook running its baseline handler) does so with `become`, never with a nested call. Test builds enforce this: every chained dispatch checks that the native stack is still at the loop's depth.
+
+**Bounded chains.** The JIT fallbacks that finish a call in the interpreter also chain: the trace tier's call-to-return, the whole-function tier's "complete the callee in baseline" and constructor completion. Each of these loops sets `chain_floor` to the caller's frame depth. Every path that brings the current fiber's stack down to that depth stops the chain before the handler's own `dispatch_next!`: `return_from_frame`, exception unwinding to a handler at or below it, a fiber switch, and receiving a shared value. A sticky `chain_stop` prevents nested restorers from reviving it. Recording (which notes every function a call runs) and shared mode (which steps shared operations one by one) keep single-stepping. Test builds check on every chained dispatch that no instruction runs at or below the floor.
+
+With the JITs on, these loops run most interpreted code: about 55M handler executions in the parser benchmark against 0.2M in `dispatch_loop`. Single-stepping them made the parser 4% slower with the JITs on; bounded chains bring that back to within run-to-run noise. With the JITs off, the LSP parser benchmark runs about 7% faster and numeric code about 3% faster.
+
 ### Superinstructions
 
 During preparation, common safe instruction pairs are fused when the second instruction is not a control-flow/deopt/resume target. Existing combinations include:

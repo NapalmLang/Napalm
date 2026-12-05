@@ -706,3 +706,55 @@ fn napalm_static_types_inline_trivial_accessors_with_inherited_fields() {
     let expected: f64 = (0..500).map(|i| (2 * i + 2) as f64 + (2 * i + 2) as f64).sum();
     assert_eq!(static_type_results(&program, entry, &manifest), [expected; 2]);
 }
+
+/// Threaded dispatch keeps one native frame per chain. Handlers that delegate
+/// to another handler on every execution (a non-nullable GetFieldClass runs
+/// LoadField; a numeric quick site seeing a String runs the generic Invoke)
+/// must enter it with `become`. A nested call that the optimizer cannot turn
+/// into a sibling call leaves one frame behind per execution, and test builds
+/// report the growth (`chain_stack_check`) long before these 200k iterations
+/// could overflow the stack.
+#[test]
+fn napalm_threaded_dispatch_delegating_handlers_keep_a_flat_stack() {
+    let (program, entry, manifest) = compile_typescript_module(r#"
+        class Counter {
+            count: number;
+            constructor() { this.count = 0; }
+            function step(i: number): number {
+                this.count = this.count + i % 3;
+                return this.count;
+            }
+        }
+        function mixed(v, i) { return v + i; }
+        function run(): number {
+            const counter = new Counter();
+            const values: any[] = [1, "a"];
+            let total = 0;
+            for (let i = 0; i < 200000; i++) {
+                total = total + counter.step(i) % 7;
+                const m: any = mixed(values[i % 2], 1);
+                if (m == 2) total = total + 1;
+            }
+            return total;
+        }
+        const result = run();
+    "#);
+    let step = program
+        .functions
+        .iter()
+        .find(|function| program.metadata.string(function.name).is_some_and(|name| name.contains("step")))
+        .expect("step method");
+    let step_ops: Vec<Opcode> = crate::napalm_bytecode::Decoder::new(&step.chunk.code)
+        .map(|inst| inst.unwrap().opcode)
+        .collect();
+    assert!(step_ops.contains(&Opcode::GetFieldClass), "{step_ops:?}");
+    let (mut count, mut total) = (0i64, 0i64);
+    for i in 0..200_000i64 {
+        count += i % 3;
+        total += count % 7;
+        if i % 2 == 0 {
+            total += 1;
+        }
+    }
+    assert_eq!(static_type_results(&program, entry, &manifest), [total as f64; 2]);
+}

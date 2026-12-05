@@ -223,7 +223,7 @@ fn state(vm: &mut Interpreter<'_>) -> String {
     let classes: Vec<_> = vm.classes.iter().map(|c| (values(&c.static_fields), &c.instance_methods, &c.static_methods)).collect();
     // Error messages embed process-wide handles (`heap#N`); only their presence matters.
     let error = mask_heap_handles(&format!("{:?}", vm.error));
-    format!("{:?} {:?} {} {:?} {:?} {:?} {:?} {:?} {:?}", vm.run_state, value(vm.result), error, fibers, heap, modules, classes, vm.profile_counters, vm.trace_current_location())
+    format!("{:?} {:?} {} {:?} {:?} {:?} {:?} {:?} {:?}", vm.gate.run_state, value(vm.result), error, fibers, heap, modules, classes, vm.profile_counters, vm.trace_current_location())
 }
 
 fn mask_heap_handles(text: &str) -> String {
@@ -347,7 +347,7 @@ fn native_inlining_reads_lists_and_replays_failed_bounds_at_the_call() {
             assert_eq!(native.trace_read_slot(FrameSlot::General(Reg(0))).unwrap(), expected.word());
         } else {
             assert_eq!(native.trace_current_location(), TraceLocation::new(FuncId(0), BytecodePc(0)));
-            assert!(native.trace_execute_call_to_return().is_err() || native.run_state == RunState::Failed);
+            assert!(native.trace_execute_call_to_return().is_err() || native.gate.run_state == RunState::Failed);
         }
     }
 }

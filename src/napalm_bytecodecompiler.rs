@@ -44,7 +44,7 @@ use crate::napalm_bytecode::{
     DeoptLocation, ExceptionHandlerEntry, FrameLayout, IcSlot, IncomingSource, InlineCacheDescriptor, Label,
     LiveRegisterEntry, LiveRegisterMap, Opcode, ParameterBinding, ProfileCounterKind, ReferenceMap, Reg, RegisterKind,
     ResumeEntry, RuntimeMetadata, SafepointKind, SourceMapEntry, SpecialReg,
-    TypeGuardId, Word, SpecializedDescriptor, SpecializedMethod, SpecializedMethodTarget,
+    tag_superinstructions, TypeGuardId, Word, SpecializedDescriptor, SpecializedMethod, SpecializedMethodTarget,
     GENERAL_REGISTER_COUNT, MAX_NAPALM_ARITY,
 };
 use crate::napalm_collections::{HashMap, HashSet};
@@ -4759,9 +4759,21 @@ fn compile_program_impl(
         }
     }
 
-    // The bytecode optimizer publishes only a program its final verifier pass
-    // accepted, so re-verifying that exact program here would be redundant.
-    if options.verify_bytecode && !options.optimize_bytecode {
+    let mut tagged_superinstructions = false;
+    if options.emit_specialized_bytecode && !cfg!(feature = "opcode-profile") {
+        for function in &mut bytecode.functions {
+            let count = tag_superinstructions(&mut function.chunk.code)
+                .map_err(|error| CompileError::BytecodeVerification(error.to_string()))?;
+            tagged_superinstructions |= count != 0;
+            if let Some(entry) = stats.functions.iter_mut().find(|entry| entry.function == function.id) {
+                entry.specialized_opcodes += count;
+            }
+        }
+    }
+
+    // The optimizer verified the program before tagging; validate the tags and
+    // their still-addressable logical continuations after the rewrite.
+    if options.verify_bytecode && (!options.optimize_bytecode || tagged_superinstructions) {
         BytecodeVerifier::verify_program(&bytecode)
             .map_err(|error| CompileError::BytecodeVerification(error.to_string()))?;
     }
@@ -4777,6 +4789,37 @@ mod tests {
     use super::*;
     use crate::napalm_bytecode::{disassemble, BytecodeVerifier, Decoder};
     use crate::napalm_ir::{Builder, IntBinOp};
+
+    #[test]
+    fn tags_call_sequences_without_removing_logical_boundaries() {
+        let invoke = [Word::abc(Opcode::Invoke, 3, 1, 0), Word(0)];
+        let load = [Word::abc(Opcode::LoadConst, 1, 0, 0), Word(0)];
+        let field = [Word::abc(Opcode::GetFieldClass, 1, 2, 0), Word(0)];
+        let false_branch = [Word::abc(Opcode::JumpIfFalse, 3, 0, 0), Word(0)];
+        let true_branch = [Word::abc(Opcode::JumpIfTrue, 3, 0, 0), Word(0)];
+        for (parts, expected) in [
+            (vec![load, invoke], Opcode::LoadConstInvoke),
+            (vec![field, invoke], Opcode::GetFieldClassInvoke),
+            (vec![invoke, false_branch], Opcode::InvokeJumpIfFalse),
+            (vec![invoke, true_branch], Opcode::InvokeJumpIfTrue),
+            (vec![invoke, invoke], Opcode::InvokeInvoke),
+            (vec![invoke, load, invoke], Opcode::InvokeLoadConstInvoke),
+        ] {
+            let mut code: Vec<_> = parts.into_iter().flatten().collect();
+            let original = code.clone();
+            tag_superinstructions(&mut code).unwrap();
+            let decoded: Vec<_> = Decoder::new(&code).map(Result::unwrap).collect();
+            assert_eq!(decoded[0].opcode, expected);
+            assert_eq!(decoded.len(), original.len() / 2);
+            for (index, inst) in decoded.iter().enumerate() {
+                assert_eq!(inst.pc.0 as usize, index * 2);
+                assert_eq!(inst.first.0 & !0xff, original[index * 2].0 & !0xff);
+                assert_eq!(inst.opcode.logical_opcode(), original[index * 2].opcode().unwrap());
+            }
+        }
+        let mut unrelated = vec![invoke[0], invoke[1], Word::abc(Opcode::JumpIfTrue, 4, 0, 0), Word(0)];
+        assert_eq!(tag_superinstructions(&mut unrelated).unwrap(), 0);
+    }
 
     fn synthetic_interval(value: u32, ranges: &[(u32, u32)], use_weight: u64) -> LiveInterval {
         let mut interval = LiveInterval::new(ValueId(value));

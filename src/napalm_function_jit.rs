@@ -599,7 +599,7 @@ impl WholeFunctionJit {
             if !reachable[index] { continue; }
             let opcode = bytecode.chunk.code
                 .get(function.raw_pcs[index] as usize)
-                .and_then(|word| word.opcode())
+                .and_then(|word| word.opcode()).map(Opcode::logical_opcode)
                 .ok_or_else(|| format!("invalid opcode at prepared op {index}"))?;
             // A recursive descent can become hot before it has returned even
             // once, leaving the unwind path unprofiled. Retry after more calls
@@ -1116,7 +1116,7 @@ fn native_identity_sites(vm: &Interpreter<'_>, function: u32) -> Vec<Option<Nati
     let bytecode = &vm.program.functions[function as usize];
     let prepared = &vm.prepared.functions[function as usize];
     prepared.original_ops.iter().zip(&prepared.raw_pcs).map(|(op, &raw_pc)| {
-        if bytecode.chunk.code[raw_pc as usize].opcode() != Some(Opcode::Invoke) || op.c != 1 {
+        if bytecode.chunk.code[raw_pc as usize].opcode().map(Opcode::logical_opcode) != Some(Opcode::Invoke) || op.c != 1 {
             return None;
         }
         let descriptor = bytecode.chunk.inline_caches.get(op.x as usize)?;
@@ -1184,7 +1184,7 @@ fn reachable_ops(function: &PreparedFunction, bytecode: &BytecodeFunction) -> Ve
         seen[index] = true;
         let prepared = function.ops[index];
         let original = function.original_ops[index];
-        match bytecode.chunk.code[function.raw_pcs[index] as usize].opcode() {
+        match bytecode.chunk.code[function.raw_pcs[index] as usize].opcode().map(Opcode::logical_opcode) {
             Some(Opcode::Return | Opcode::Return2 | Opcode::Trap) => {},
             Some(Opcode::Jump) => work.push(prepared.x as usize),
             Some(Opcode::JumpIfFalse | Opcode::JumpIfTrue) => {
@@ -1249,7 +1249,7 @@ fn native_profiled_small_map_site(
     if function.gc_map_by_op.get(index).copied()? == NO_INDEX {
         return None;
     }
-    let opcode = bytecode.chunk.code.get(*function.raw_pcs.get(index)? as usize)?.opcode()?;
+    let opcode = bytecode.chunk.code.get(*function.raw_pcs.get(index)? as usize)?.opcode()?.logical_opcode();
     let make = |shape: u32, field_count: u8, value_count: u8, slots: [u16; SMALL_MAP_INLINE_FIELDS],
                 guard_keys: bool, null_fields: bool, bind_contract: bool| {
         NativeProfiledSmallMapSite {
@@ -1440,7 +1440,7 @@ fn cached_invokes_for(vm: &Interpreter<'_>, target: u32) -> crate::napalm_collec
     let prepared = &vm.prepared.functions[target as usize];
     let bytecode = &vm.program.functions[target as usize];
     for index in 0..prepared.ops.len() {
-        if bytecode.chunk.code[prepared.raw_pcs[index] as usize].opcode() != Some(Opcode::Invoke) { continue; }
+        if bytecode.chunk.code[prepared.raw_pcs[index] as usize].opcode().map(Opcode::logical_opcode) != Some(Opcode::Invoke) { continue; }
         if let Some(cached) = cached_invoke_target(vm, target, index) {
             invokes.insert(index, cached);
         }
@@ -1488,7 +1488,7 @@ unsafe fn collect_inline_callees(
             let prepared = &vm.prepared.functions[function_index as usize];
             let bytecode = &vm.program.functions[function_index as usize];
             for (index, op) in prepared.ops.iter().enumerate() {
-                let candidate = match bytecode.chunk.code[prepared.raw_pcs[index] as usize].opcode() {
+                let candidate = match bytecode.chunk.code[prepared.raw_pcs[index] as usize].opcode().map(Opcode::logical_opcode) {
                     Some(Opcode::CallDirect) => Some(op.x),
                     Some(Opcode::InvokeMethodDirect) => match bytecode.chunk.specializations.get(op.x as usize) {
                         Some(crate::napalm_bytecode::SpecializedDescriptor::DirectMethod { owner, symbol, .. }) =>
@@ -1951,7 +1951,7 @@ unsafe extern "C" fn napalm_wfjit_specialized_factory(
     };
     let Some(opcode) = vm.program.functions.get(function_index as usize)
         .and_then(|f| f.chunk.code.get(function.raw_pcs[op_index as usize] as usize))
-        .and_then(|word| word.opcode()) else {
+        .and_then(|word| word.opcode()).map(Opcode::logical_opcode) else {
         return WFJIT_BAILOUT;
     };
     // Native-recursive shadow frames use a separate GPR bank. The object
@@ -2179,7 +2179,7 @@ fn count_helper_slow(vm: &Interpreter<'_>, helper: &'static str, op_index: u32) 
     let opcode = vm.prepared.functions.get(function)
         .and_then(|prepared| prepared.raw_pcs.get(op_index as usize).copied())
         .and_then(|raw| vm.program.functions[function].chunk.code.get(raw as usize))
-        .and_then(|word| word.opcode());
+        .and_then(|word| word.opcode()).map(Opcode::logical_opcode);
     let label = match (opcode, vm.prepared.functions.get(function).and_then(|p| p.quick_invokes.get(op_index as usize))) {
         (Some(Opcode::Invoke), Some(site)) => match site.target {
             CallTarget::Primitive(id) => format!("Invoke->{:?}",
@@ -2224,7 +2224,7 @@ fn trace_bailout(vm: &Interpreter<'_>, target: u32) {
     let opcode = vm.prepared.functions.get(function)
         .and_then(|prepared| prepared.raw_pcs.get(pc).copied())
         .and_then(|raw| vm.program.functions[function].chunk.code.get(raw as usize))
-        .and_then(|word| word.opcode());
+        .and_then(|word| word.opcode()).map(Opcode::logical_opcode);
     eprintln!("[napalm-wfjit] bailout F{target} -> F{function}:{pc} {opcode:?}");
 }
 
@@ -2529,7 +2529,7 @@ unsafe extern "C" fn napalm_wfjit_reconstruct_frames(
         unsafe { vm.set_pc(frame.call_op); }
         let op = unsafe { *vm.current_prepared().ops.get_unchecked(frame.call_op as usize) };
         let raw_pc = unsafe { *vm.current_prepared().raw_pcs.get_unchecked(frame.call_op as usize) };
-        let opcode = vm.program.functions[caller_function as usize].chunk.code[raw_pc as usize].opcode();
+        let opcode = vm.program.functions[caller_function as usize].chunk.code[raw_pc as usize].opcode().map(Opcode::logical_opcode);
         let mut words = [RegisterWord(0); 17];
         let count = if op.c <= 4 {
             let mut small = [RegisterWord(0); 4];
@@ -2609,7 +2609,7 @@ unsafe extern "C" fn napalm_wfjit_runtime_op(vm: *mut c_void, op_index: u32) -> 
     let raw = unsafe { *vm.current_prepared().original_ops.get_unchecked(op_index as usize) };
     let raw_pc = unsafe { *vm.current_prepared().raw_pcs.get_unchecked(op_index as usize) };
     let opcode = vm.program.functions[caller_function as usize].chunk.code[raw_pc as usize]
-        .opcode().unwrap();
+        .opcode().unwrap().logical_opcode();
 
     // Shared collections must execute through the locking interpreter quantum.
     // Bail out at this PC before the operation has any effect.

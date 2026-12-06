@@ -51,6 +51,8 @@ pub mod napalm_collections;
 pub mod napalm_bytecode;
 pub mod napalm_bytecodecompiler;
 pub mod napalm_bytecode_optimizer;
+#[cfg(feature = "opcode-profile")]
+mod napalm_opcode_profile;
 pub mod napalm_front;
 pub mod napalm_front_main;
 pub mod napalm_mx_front;
@@ -344,7 +346,7 @@ fn execute_program(
     // Diagnostics useful for comparing the threaded baseline against the tracing
     // tier without recompiling the VM. They are intentionally opt-in so normal
     // execution has no environment lookup in the hot path.
-    if env::var_os("NAPALM_NO_JIT").is_some() || env::var_os("NAPALM_NO_JIT").is_some() {
+    if cfg!(feature = "opcode-profile") || env::var_os("NAPALM_NO_JIT").is_some() {
         interpreter.set_jit_options(None);
     }
 

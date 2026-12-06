@@ -140,7 +140,7 @@ fn new_class_instance_is_devirtualized_and_fused_at_the_call_site() {
     let opcodes: Vec<Opcode> = crate::napalm_bytecode::Decoder::new(&run.chunk.code)
         .map(|inst| inst.unwrap().opcode).collect();
     assert!(opcodes.contains(&Opcode::CallDirect), "{opcodes:?}");
-    assert_eq!(opcodes.iter().filter(|op| **op == Opcode::Invoke).count(), 3, "{opcodes:?}");
+    assert_eq!(opcodes.iter().filter(|op| op.logical_opcode() == Opcode::Invoke).count(), 3, "{opcodes:?}");
     let expected: f64 = (0..3000).map(|i| i as f64 + 1.0).sum();
     assert_eq!(static_type_results(&program, entry, &manifest), [expected; 2]);
 }

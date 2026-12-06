@@ -255,6 +255,31 @@ Package modules use `@lib/...`, standard modules use `@std/...`, with default ro
 
 `NAPALM_NO_JIT`, `NAPALM_JIT_STATS`, and `NAPALM_GC_STATS` control CLI diagnostics. Existing internal `WREN_*` tuning flags remain available for the inherited engine. Benchmark programs are in `scripts/jit.napalm`, `scripts/jit_entries.napalm` and `scripts/gc.napalm`; historical Napalm benchmark results are not claims about this syntax revision.
 
+The bytecode compiler marks frequent call sequences as superinstructions while
+retaining each constituent's logical PC for calls, exceptions and JIT exits.
+The interpreter currently fuses the numeric fast paths; other calls retain
+their ordinary dispatch and continuation behavior. Both JIT tiers lower the
+constituent operations at their original PCs.
+
+For opcode sequence discovery, build a separate instrumented executable:
+
+```powershell
+cargo build --release --features opcode-profile
+.\target\release\napalm.exe .\lsp\scripts\parser_bench.napalm
+.\target\release\napalm.exe .\scripts\jit.napalm
+```
+
+The profile is printed to stderr on VM shutdown or `Process.exit`. It counts executed contiguous
+sequences of one to four bytecode instructions within the same frame and fiber,
+and shows the 30 most frequent sequences of each length, separately per VM.
+This build disables JIT execution in the CLI, preparation-time fusion, and
+dynamic numeric-invoke fusion with preceding constant or class-field loads,
+other numeric calls, and following branches to expose the underlying sequences.
+Compiler-emitted specialized opcodes remain intact. Counts are not timings, do
+not include native execution, and are not proof that a sequence can safely be
+fused at every occurrence. Do not use the instrumented build for performance
+comparisons.
+
 ### JIT benchmarks
 
 ```sh

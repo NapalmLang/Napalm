@@ -7202,6 +7202,8 @@ macro_rules! dispatch_next {
             #[cfg(test)]
             chain_stack_check($vm);
             let pc = $vm.hot_pc as usize;
+            #[cfg(feature = "opcode-profile")]
+            $vm.record_opcode_profile(pc);
             let handler = unsafe { *$vm.hot_handlers.add(pc) };
             let op = unsafe { $vm.hot_ops.add(pc) };
             unsafe { become handler($vm, op) }
@@ -7364,6 +7366,8 @@ struct PreparedExceptionHandler {
 
 struct PreparedFunction {
     handlers: Vec<Handler>,
+    #[cfg(feature = "opcode-profile")]
+    profile_opcodes: Vec<Opcode>,
     /// Entry hooks wrap only function entries and discovered runtime continuations.
     jit_entry_handlers: Vec<Option<Handler>>,
     jit_entry_traces: Vec<u32>,
@@ -7486,6 +7490,38 @@ impl PreparedFunction {
         }
     }
 
+    fn clear_numeric_prefix(&mut self, index: usize) {
+        if index == 0 { return; }
+        let flags = self.ops[index].flags;
+        let Some(quick) = NumericQuickOp::from_flag(flags) else { return; };
+        let previous = index - 1;
+        let handler = self.jit_entry_handlers[previous].unwrap_or(self.handlers[previous]);
+        if [false, true].into_iter().any(|keep| {
+            same_handler(handler, numeric_quick_handler_for::<1>(quick, flags, keep))
+        }) {
+            self.set_handler(previous, h_load_const);
+        } else if [false, true].into_iter().any(|keep| {
+            same_handler(handler, numeric_quick_handler_for::<2>(quick, flags, keep))
+        }) {
+            self.set_handler(previous, h_get_field_class);
+        } else if [false, true].into_iter().any(|keep| {
+            same_handler(handler, numeric_quick_handler_for::<3>(quick, flags, keep))
+        }) {
+            let first_flags = self.ops[previous].flags;
+            self.set_handler(previous, numeric_quick_handler(NumericQuickOp::Add, first_flags, false));
+        }
+        if index >= 2 {
+            let first = index - 2;
+            let handler = self.jit_entry_handlers[first].unwrap_or(self.handlers[first]);
+            if [false, true].into_iter().any(|keep| {
+                same_handler(handler, numeric_quick_handler_for::<4>(quick, flags, keep))
+            }) {
+                let first_flags = self.ops[first].flags;
+                self.set_handler(first, numeric_quick_handler(NumericQuickOp::Add, first_flags, false));
+            }
+        }
+    }
+
     #[inline]
     fn install_entry_hook(&mut self, index: usize) {
         if index >= self.handlers.len() {
@@ -7586,7 +7622,7 @@ impl PreparedProgram {
             let first = code[raw_pc];
             let opcode = first.opcode().ok_or_else(|| {
                 RuntimeError::new(format!("invalid opcode {} in {:?}", first.0 as u8, function.id))
-            })?;
+            })?.logical_opcode();
             let len = instruction_word_len(first).map_err(|error| {
                 RuntimeError::new(format!("bytecode decode error in {:?}: {}", function.id, error.message))
             })?;
@@ -7905,6 +7941,7 @@ impl PreparedProgram {
             })
             .collect();
 
+        #[cfg(not(feature = "opcode-profile"))]
         install_superinstructions(
             &temps,
             &mut handlers,
@@ -8015,6 +8052,8 @@ impl PreparedProgram {
 
         Ok(PreparedFunction {
             handlers,
+            #[cfg(feature = "opcode-profile")]
+            profile_opcodes: temps.iter().map(|temp| temp.opcode).collect(),
             jit_entry_handlers,
             jit_entry_traces: vec![NO_INDEX; op_count],
             jit_entry_hotness: vec![0; op_count],
@@ -9492,6 +9531,8 @@ impl MemoTable {
 }
 
 pub struct Interpreter<'p> {
+    #[cfg(feature = "opcode-profile")]
+    opcode_profile: crate::napalm_opcode_profile::OpcodeProfile,
     jit: Option<Box<TracingJit>>,
     /// Shared trace heat/code domain for this immutable program. It exists only
     /// when the program contains concurrent entrypoints, allowing the parent VM's
@@ -9803,6 +9844,8 @@ unsafe impl GcRootProvider for VmRootProvider {
 
 impl Drop for Interpreter<'_> {
     fn drop(&mut self) {
+        #[cfg(feature = "opcode-profile")]
+        self.opcode_profile.report();
         debug_assert!(
             self.native_shadow_top.is_null(),
             "dropping Interpreter with an active whole-function JIT shadow frame"
@@ -10135,6 +10178,8 @@ impl<'p> Interpreter<'p> {
                 Some((MethodSymbol(index as u32), native))
             }).collect();
         Ok(Self {
+            #[cfg(feature = "opcode-profile")]
+            opcode_profile: Default::default(),
             jit: Some(jit),
             shared_jit_profile,
             shared_jit_repository,
@@ -10477,6 +10522,12 @@ impl<'p> Interpreter<'p> {
         // tier overhead and a new policy starts from the current quickened handlers.
         for function in &mut self.prepared.functions {
             function.remove_entry_hooks();
+            if options.is_some() {
+                for i in 0..function.quickened_numeric_ops.len() {
+                    let index = function.quickened_numeric_ops[i];
+                    function.clear_numeric_prefix(index as usize);
+                }
+            }
             function.jit_disabled_headers.fill(0);
             function.jit_trace_headers.fill(NO_INDEX);
             function.jit_entry_traces.fill(NO_INDEX);
@@ -10546,6 +10597,10 @@ impl<'p> Interpreter<'p> {
             function.jit_entry_traces.fill(NO_INDEX);
             function.jit_entry_hotness.fill(0);
             function.jit_entry_disabled.fill(false);
+            for i in 0..function.quickened_numeric_ops.len() {
+                let index = function.quickened_numeric_ops[i] as usize;
+                function.clear_numeric_prefix(index);
+            }
             for op_index in std::mem::take(&mut function.quickened_numeric_ops) {
                 let index = op_index as usize;
                 if index < function.handlers.len() && index < function.ops.len() {
@@ -10881,6 +10936,8 @@ impl<'p> Interpreter<'p> {
                 debug_assert!(!self.hot_frame.is_null(), "running fiber has no frame");
 
                 let pc = self.hot_pc as usize;
+                #[cfg(feature = "opcode-profile")]
+                self.record_opcode_profile(pc);
                 // Verification plus preparation guarantee that every fallthrough,
                 // branch, deopt and exception target is a valid prepared-op index.
                 // Keep the invariant checked in debug builds without paying one
@@ -10943,6 +11000,8 @@ impl<'p> Interpreter<'p> {
             && !self.hot_frame.is_null()
         {
             let pc = self.hot_pc as usize;
+            #[cfg(feature = "opcode-profile")]
+            self.record_opcode_profile(pc);
             debug_assert!(pc < unsafe { &*self.hot_function }.ops.len());
             let handler = unsafe { *self.hot_handlers.add(pc) };
             let op = unsafe { self.hot_ops.add(pc) };
@@ -10964,6 +11023,12 @@ impl<'p> Interpreter<'p> {
     fn fiber(&self, id: u32) -> &FiberState {
         let cell = unsafe { self.fibers.get_unchecked(id as usize).as_ref().unwrap_unchecked() };
         unsafe { cell.get() }
+    }
+
+    #[cfg(feature = "opcode-profile")]
+    fn record_opcode_profile(&mut self, pc: usize) {
+        let opcode = unsafe { *(&*self.hot_function).profile_opcodes.get_unchecked(pc) };
+        self.opcode_profile.record(self.current_fiber, self.hot_frame as usize, self.hot_function_index, pc, opcode);
     }
 
     #[inline(always)]
@@ -16254,12 +16319,12 @@ impl Interpreter<'_> {
 
         let index = op_index as usize;
         let mut quick_flags = quick as u8;
+        let mut preserve_branch_result = false;
 
         // If a numeric comparison feeds the immediately following conditional
-        // branch and the Bool temporary is dead on both successors, fuse the pair
-        // after quickening. The fast handler then branches on the host Bool without
-        // NaN-boxing it or paying another threaded dispatch.
-        if quick.is_comparison() {
+        // branch, fuse the pair after quickening. A live Bool must still be
+        // materialized for either successor.
+        if quick.is_comparison() && !cfg!(feature = "opcode-profile") {
             if let Some(function) = self.prepared.functions.get(function_index as usize) {
                 if index + 1 < function.ops.len() && index + 1 < function.handlers.len() {
                     let branch = &function.ops[index + 1];
@@ -16277,17 +16342,45 @@ impl Interpreter<'_> {
                                 .live_registers_at(BytecodePc(successor_raw_pc))
                                 .is_some_and(|live| !live.general_is_live(result_reg))
                         };
-                        if successor_dead(branch.x) && successor_dead(branch.next) {
-                            quick_flags |= QUICK_BRANCH_FUSED;
-                            if is_true {
-                                quick_flags |= QUICK_BRANCH_TRUE;
-                            }
+                        preserve_branch_result = !(successor_dead(branch.x) && successor_dead(branch.next));
+                        quick_flags |= QUICK_BRANCH_FUSED;
+                        if is_true {
+                            quick_flags |= QUICK_BRANCH_TRUE;
                         }
                     }
                 }
             }
         }
 
+        let prefix = if !cfg!(feature = "opcode-profile") && self.jit.is_none() && index > 0 {
+            self.prepared.functions.get(function_index as usize).and_then(|function| {
+                let previous = index - 1;
+                if function.ops[previous].next != op_index { return None; }
+                let opcode = self.program.functions[function_index as usize].chunk.code
+                        .get(function.raw_pcs[previous] as usize)
+                        .and_then(|word| word.opcode())?.logical_opcode();
+                let quick_add = |at: usize, next: usize| {
+                    let op = function.ops[at];
+                    op.next == next as u32
+                        && op.flags == NumericQuickOp::Add as u8
+                        && same_handler(function.handlers[at], numeric_quick_handler(NumericQuickOp::Add, op.flags, false))
+                };
+                match opcode {
+                    Opcode::Invoke if quick_add(previous, index) => Some((previous, 3)),
+                    Opcode::LoadConst if same_handler(function.handlers[previous], h_load_const) => {
+                        if previous > 0 && quick_add(previous - 1, previous) {
+                            Some((previous - 1, 4))
+                        } else {
+                            Some((previous, 1))
+                        }
+                    }
+                    Opcode::GetFieldClass if same_handler(function.handlers[previous], h_get_field_class) => Some((previous, 2)),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
         let Some(function) = self.prepared.functions.get_mut(function_index as usize) else { return false; };
         if index >= function.handlers.len() || index >= function.ops.len() { return false; }
         if function.ops[index].flags != 0 { return false; }
@@ -16306,7 +16399,17 @@ impl Interpreter<'_> {
             function.ops[index].y = rhs.0 as u32;
         }
         function.ops[index].flags = quick_flags;
-        function.set_handler(index, numeric_quick_handler(quick, quick_flags));
+        function.set_handler(index, numeric_quick_handler(quick, quick_flags, preserve_branch_result));
+        if let Some((prefix_index, prefix)) = prefix {
+            let handler = match prefix {
+                1 => numeric_quick_handler_for::<1>(quick, quick_flags, preserve_branch_result),
+                2 => numeric_quick_handler_for::<2>(quick, quick_flags, preserve_branch_result),
+                3 => numeric_quick_handler_for::<3>(quick, quick_flags, preserve_branch_result),
+                4 => numeric_quick_handler_for::<4>(quick, quick_flags, preserve_branch_result),
+                _ => unreachable!(),
+            };
+            function.set_handler(prefix_index, handler);
+        }
         function.quickened_numeric_ops.push(op_index);
         true
     }
@@ -19541,7 +19644,7 @@ unsafe fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp) {
             let current = vm.current_prepared().original_ops[current_index];
             let raw_pc = *vm.current_prepared().raw_pcs.get_unchecked(current_index);
             let opcode = vm.program.functions[vm.hot_function_index as usize]
-                .chunk.code[raw_pc as usize].opcode().unwrap();
+                .chunk.code[raw_pc as usize].opcode().unwrap().logical_opcode();
             if matches!(opcode, Opcode::Invoke | Opcode::InvokeSuper | Opcode::CallDirect
                 | Opcode::CallClosure | Opcode::Launch | Opcode::CallPrimitive | Opcode::CallForeign | Opcode::Await)
             {
@@ -19881,59 +19984,107 @@ unsafe fn h_invoke_bytecode_target(vm:&mut Interpreter, op:&PreparedOp, function
 /// patched. The hot path then has one stable indirect branch per operation and
 /// no secondary `match` on `+`, `*`, `<`, ... on every execution.
 #[inline]
-fn numeric_quick_handler(quick: NumericQuickOp, flags: u8) -> Handler {
+fn numeric_quick_handler(quick: NumericQuickOp, flags: u8, preserve_branch_result: bool) -> Handler {
+    numeric_quick_handler_for::<0>(quick, flags, preserve_branch_result)
+}
+
+fn numeric_quick_handler_for<const PREFIX: u8>(
+    quick: NumericQuickOp,
+    flags: u8,
+    preserve_branch_result: bool,
+) -> Handler {
     const NO_BRANCH: u8 = 0;
     const BRANCH_FALSE: u8 = 1;
     const BRANCH_TRUE: u8 = 2;
+    const BRANCH_FALSE_KEEP: u8 = 3;
+    const BRANCH_TRUE_KEEP: u8 = 4;
 
     let branch = if (flags & QUICK_BRANCH_FUSED) == 0 {
         NO_BRANCH
     } else if (flags & QUICK_BRANCH_TRUE) != 0 {
-        BRANCH_TRUE
+        if preserve_branch_result { BRANCH_TRUE_KEEP } else { BRANCH_TRUE }
     } else {
-        BRANCH_FALSE
+        if preserve_branch_result { BRANCH_FALSE_KEEP } else { BRANCH_FALSE }
     };
 
     macro_rules! comparison_handler {
         ($op:expr) => {{
             match branch {
-                NO_BRANCH => h_invoke_num_quick_specialized::<$op, NO_BRANCH> as Handler,
-                BRANCH_FALSE => h_invoke_num_quick_specialized::<$op, BRANCH_FALSE> as Handler,
-                BRANCH_TRUE => h_invoke_num_quick_specialized::<$op, BRANCH_TRUE> as Handler,
+                NO_BRANCH => h_invoke_num_quick_specialized::<$op, NO_BRANCH, PREFIX> as Handler,
+                BRANCH_FALSE => h_invoke_num_quick_specialized::<$op, BRANCH_FALSE, PREFIX> as Handler,
+                BRANCH_TRUE => h_invoke_num_quick_specialized::<$op, BRANCH_TRUE, PREFIX> as Handler,
+                BRANCH_FALSE_KEEP => h_invoke_num_quick_specialized::<$op, BRANCH_FALSE_KEEP, PREFIX> as Handler,
+                BRANCH_TRUE_KEEP => h_invoke_num_quick_specialized::<$op, BRANCH_TRUE_KEEP, PREFIX> as Handler,
                 _ => unreachable!(),
             }
         }};
     }
 
     match quick {
-        NumericQuickOp::Neg => h_invoke_num_quick_specialized::<1, NO_BRANCH> as Handler,
-        NumericQuickOp::BitNot => h_invoke_num_quick_specialized::<2, NO_BRANCH> as Handler,
-        NumericQuickOp::Add => h_invoke_num_quick_specialized::<3, NO_BRANCH> as Handler,
-        NumericQuickOp::Sub => h_invoke_num_quick_specialized::<4, NO_BRANCH> as Handler,
-        NumericQuickOp::Mul => h_invoke_num_quick_specialized::<5, NO_BRANCH> as Handler,
-        NumericQuickOp::Div => h_invoke_num_quick_specialized::<6, NO_BRANCH> as Handler,
-        NumericQuickOp::Rem => h_invoke_num_quick_specialized::<7, NO_BRANCH> as Handler,
+        NumericQuickOp::Neg => h_invoke_num_quick_specialized::<1, NO_BRANCH, PREFIX> as Handler,
+        NumericQuickOp::BitNot => h_invoke_num_quick_specialized::<2, NO_BRANCH, PREFIX> as Handler,
+        NumericQuickOp::Add => h_invoke_num_quick_specialized::<3, NO_BRANCH, PREFIX> as Handler,
+        NumericQuickOp::Sub => h_invoke_num_quick_specialized::<4, NO_BRANCH, PREFIX> as Handler,
+        NumericQuickOp::Mul => h_invoke_num_quick_specialized::<5, NO_BRANCH, PREFIX> as Handler,
+        NumericQuickOp::Div => h_invoke_num_quick_specialized::<6, NO_BRANCH, PREFIX> as Handler,
+        NumericQuickOp::Rem => h_invoke_num_quick_specialized::<7, NO_BRANCH, PREFIX> as Handler,
         NumericQuickOp::Lt => comparison_handler!(8),
         NumericQuickOp::Le => comparison_handler!(9),
         NumericQuickOp::Gt => comparison_handler!(10),
         NumericQuickOp::Ge => comparison_handler!(11),
         NumericQuickOp::Eq => comparison_handler!(12),
         NumericQuickOp::Ne => comparison_handler!(13),
-        NumericQuickOp::BitAnd => h_invoke_num_quick_specialized::<14, NO_BRANCH> as Handler,
-        NumericQuickOp::BitOr => h_invoke_num_quick_specialized::<15, NO_BRANCH> as Handler,
-        NumericQuickOp::BitXor => h_invoke_num_quick_specialized::<16, NO_BRANCH> as Handler,
-        NumericQuickOp::Shl => h_invoke_num_quick_specialized::<17, NO_BRANCH> as Handler,
-        NumericQuickOp::ShrU => h_invoke_num_quick_specialized::<18, NO_BRANCH> as Handler,
+        NumericQuickOp::BitAnd => h_invoke_num_quick_specialized::<14, NO_BRANCH, PREFIX> as Handler,
+        NumericQuickOp::BitOr => h_invoke_num_quick_specialized::<15, NO_BRANCH, PREFIX> as Handler,
+        NumericQuickOp::BitXor => h_invoke_num_quick_specialized::<16, NO_BRANCH, PREFIX> as Handler,
+        NumericQuickOp::Shl => h_invoke_num_quick_specialized::<17, NO_BRANCH, PREFIX> as Handler,
+        NumericQuickOp::ShrU => h_invoke_num_quick_specialized::<18, NO_BRANCH, PREFIX> as Handler,
     }
 }
 
 /// Monomorphized stock-Num Invoke. OP is NumericQuickOp as u8. BRANCH is
-/// 0=ordinary result, 1=fused JumpIfFalse, 2=fused JumpIfTrue. LLVM sees both
-/// constants and removes all operation/branch selection from each instantiation.
-unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8>(
+/// 0=ordinary result, 1/2=fused false/true branch with dead result,
+/// 3/4=fused false/true branch preserving the result.
+/// PREFIX is 0=none, 1=LoadConst, 2=GetFieldClass, 3=numeric Add Invoke,
+/// 4=numeric Add Invoke followed by LoadConst.
+unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8, const PREFIX: u8>(
     vm: &mut Interpreter,
     ptr: *const PreparedOp,
 ) {
+    let ptr = if PREFIX != 0 {
+        if unlikely(!vm.gate.chains() || vm.heap.shared_mode) {
+            match PREFIX {
+                1 => unsafe { become h_load_const(vm, ptr) },
+                2 => unsafe { become h_get_field_class(vm, ptr) },
+                _ => unsafe { become h_invoke_num_quick_specialized::<3, 0, 0>(vm, ptr) },
+            }
+        }
+        let prefix = &*ptr;
+        if PREFIX == 1 {
+            let value = vm.hot_constant_word_unchecked(prefix.x);
+            vm.set_reg(prefix.a, value);
+            vm.advance(prefix);
+        } else if PREFIX == 2 {
+            if !execute_get_field_class(vm, prefix) { return; }
+        } else {
+            let lhs = Value::from_word(vm.reg(prefix.b));
+            let rhs = Value::from_word(vm.reg(prefix.y as u8));
+            let (Some(lhs), Some(rhs)) = (lhs.as_num(), rhs.as_num()) else {
+                unsafe { become h_invoke(vm, ptr) }
+            };
+            vm.set_reg(prefix.a, Value::from_num(lhs + rhs).word());
+            vm.advance(prefix);
+            if PREFIX == 4 {
+                let load = &*ptr.add(1);
+                let value = vm.hot_constant_word_unchecked(load.x);
+                vm.set_reg(load.a, value);
+                vm.advance(load);
+            }
+        }
+        if PREFIX == 4 { ptr.add(2) } else { ptr.add(1) }
+    } else {
+        ptr
+    };
     let op = *ptr;
     let receiver = Value::from_word(vm.reg(op.b));
     // The site was quickened after observing Num receivers; anything else falls
@@ -19973,7 +20124,10 @@ unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8>(
         };
 
         let branch = &*ptr.add(1);
-        let take = if BRANCH == 2 { condition } else { !condition };
+        if BRANCH >= 3 {
+            vm.set_reg(op.a, Value::from_bool(condition).word());
+        }
+        let take = if BRANCH == 2 || BRANCH == 4 { condition } else { !condition };
         // Make the cached PC match the logical branch instruction before taking
         // a possible backedge so tiering observes the correct from-index/PC.
         vm.set_pc(op.next);
@@ -20660,9 +20814,14 @@ unsafe fn h_set_field_shape(vm: &mut Interpreter, ptr: *const PreparedOp) {
 /// compile-time facts: a nullable field needs no uninitialized-field trap.
 unsafe fn h_get_field_class(vm: &mut Interpreter, ptr: *const PreparedOp) {
     let op = unsafe { &*ptr };
+    if !unsafe { execute_get_field_class(vm, op) } { return; }
+    dispatch_next!(vm)
+}
+
+#[inline(always)]
+unsafe fn execute_get_field_class(vm: &mut Interpreter, op: &PreparedOp) -> bool {
     if op.y & crate::napalm_bytecode::FIELD_CLASS_NULLABLE == 0 {
-        // Non-nullable: identical to LoadField, including the null trap.
-        unsafe { become h_load_field(vm, ptr) }
+        return unsafe { execute_load_field(vm, op) };
     }
     let obj = Value::from_word(unsafe { vm.reg(op.b) });
     let value = match vm.heap.get(obj) {
@@ -20670,13 +20829,13 @@ unsafe fn h_get_field_class(vm: &mut Interpreter, ptr: *const PreparedOp) {
             debug_assert!((op.x as usize) < fields.len(), "verified GetFieldClass slot is out of range");
             unsafe { *fields.get_unchecked(op.x as usize) }
         }
-        _ => { vm.fail_at(op, "LoadField object is not an instance"); return; }
+        _ => { vm.fail_at(op, "LoadField object is not an instance"); return false; }
     };
     if unlikely(vm.reactive_tracking_active) {
         vm.reactive_track_field(obj, ReactiveSourceKind::InstanceField, op.x, value);
     }
     unsafe { vm.set_reg(op.a, value.word()); vm.advance(op) }
-    dispatch_next!(vm)
+    true
 }
 
 /// Known-class field write. With FIELD_CLASS_UNCHECKED_STORE the value's
@@ -20737,10 +20896,16 @@ unsafe fn h_invoke_method_direct(vm: &mut Interpreter, ptr: *const PreparedOp) {
 }
 
 unsafe fn h_load_field(vm:&mut Interpreter, ptr:*const PreparedOp){
-    let op=&*ptr;let obj=Value::from_word(vm.reg(op.b));
+    if !execute_load_field(vm, &*ptr) { return; }
+    dispatch_next!(vm)
+}
+
+#[inline(always)]
+unsafe fn execute_load_field(vm: &mut Interpreter, op: &PreparedOp) -> bool {
+    let obj=Value::from_word(vm.reg(op.b));
     let slot=op.x as usize;
     let (class_slot,value)={
-        let Some(HeapObject::Instance(fields @ InstanceObject { class_slot, .. }))=vm.heap.get(obj) else {vm.fail_at(op,"LoadField object is not an instance");return;};
+        let Some(HeapObject::Instance(fields @ InstanceObject { class_slot, .. }))=vm.heap.get(obj) else {vm.fail_at(op,"LoadField object is not an instance");return false;};
         debug_assert!(slot < fields.len(), "verified LoadField slot is out of range");
         (*class_slot,*fields.get_unchecked(slot))
     };
@@ -20752,14 +20917,14 @@ unsafe fn h_load_field(vm:&mut Interpreter, ptr:*const PreparedOp){
         let expected=vm.classes[class_slot as usize].instance_field_types.get(slot).cloned().unwrap_or(Type::Top);
         if !expected.accepts(&Type::Null) {
             vm.fail_at(op,"read of an uninitialized non-nullable class field");
-            return;
+            return false;
         }
     }
     if unlikely(vm.reactive_tracking_active) {
         vm.reactive_track_field(obj, ReactiveSourceKind::InstanceField, op.x, value);
     }
     vm.set_reg(op.a,value.word());vm.advance(op);
-    dispatch_next!(vm)
+    true
 }
 unsafe fn h_load_field_return(vm:&mut Interpreter, ptr:*const PreparedOp){
     let op=&*ptr;let obj=Value::from_word(vm.reg(op.b));
@@ -22576,7 +22741,7 @@ impl TraceRuntime for Interpreter<'_> {
         let op_index = self.hot_pc as usize;
         let mut op = self.current_prepared().original_ops[op_index];
         let raw_pc = self.current_prepared().raw_pcs[op_index];
-        let opcode = self.program.functions[function as usize].chunk.code[raw_pc as usize].opcode().unwrap();
+        let opcode = self.program.functions[function as usize].chunk.code[raw_pc as usize].opcode().unwrap().logical_opcode();
         if matches!(opcode, Opcode::Switch | Opcode::LoadModuleVar | Opcode::StoreModuleVar
             | Opcode::LoadField | Opcode::StoreField | Opcode::CallDirect
             | Opcode::GetFieldClass | Opcode::SetFieldClass
@@ -22651,7 +22816,7 @@ impl TraceRuntime for Interpreter<'_> {
             .chunk
             .code[raw_pc as usize]
             .opcode()
-            .ok_or_else(|| RuntimeError::new("trace call boundary has invalid opcode"))?;
+            .ok_or_else(|| RuntimeError::new("trace call boundary has invalid opcode"))?.logical_opcode();
         if matches!(opcode, Opcode::CallDirect | Opcode::InvokeMethodDirect) {
             let prepared_op = self.current_prepared().ops[self.hot_pc as usize];
             op.x = prepared_op.x;
@@ -23202,7 +23367,7 @@ impl Interpreter<'_> {
             .function(caller_id)
             .and_then(|function| function.chunk.code.get(raw_pc as usize))
             .and_then(|word| word.opcode())
-            .ok_or_else(|| RuntimeError::new("direct trace call opcode is invalid"))?;
+            .ok_or_else(|| RuntimeError::new("direct trace call opcode is invalid"))?.logical_opcode();
         if !matches!(opcode, Opcode::Invoke | Opcode::InvokeMethodDirect | Opcode::InvokeSuper | Opcode::InvokeSpread | Opcode::CallClosure) {
             return Err(RuntimeError::new("direct trace call used outside Invoke/InvokeSuper/InvokeSpread/CallClosure"));
         }
@@ -23350,7 +23515,7 @@ impl Interpreter<'_> {
             .get(function_index)
             .and_then(|function| function.chunk.code.get(raw_pc as usize))
             .and_then(|word| word.opcode())
-            .ok_or_else(|| RuntimeError::new("specialized collection opcode is invalid"))?;
+            .ok_or_else(|| RuntimeError::new("specialized collection opcode is invalid"))?.logical_opcode();
 
         let requires_gc = matches!(
             mode,
@@ -23635,6 +23800,7 @@ unsafe extern "C" fn trace_native_factory_probe(
         .and_then(|f| f.chunk.code.get(pc as usize)).and_then(|word| word.opcode())
     else { return 0; };
 
+    let opcode = opcode.logical_opcode();
     let suitable = match opcode {
         Opcode::NewObjectEmpty => true,
         Opcode::NewObjectWithProperties | Opcode::NewInterfaceOrTypeObject
@@ -24143,6 +24309,444 @@ mod tests {
         let mut vm = Interpreter::with_host(program, host).expect("VM should initialize");
         napalm_builtin::install_vm_builtins(&mut vm, manifest);
         vm
+    }
+
+    #[cfg(feature = "opcode-profile")]
+    #[test]
+    fn profiling_records_unfused_numeric_call_sequences() {
+        let (program, entry, manifest) = compile_typescript_module(r#"
+function sum(a, b) { return a + b + 3; }
+let i = 0;
+let result = 0;
+while (i < 12) {
+    result = result + sum(i, 1);
+    i = i + 1;
+}
+"#);
+        let mut vm = source_vm(&program, &manifest);
+        vm.set_jit_options(None);
+        vm.run_module(entry).unwrap();
+        assert_eq!(source_result(&vm), 114.0);
+        assert!(vm.opcode_profile.count(&[Opcode::LoadConst, Opcode::Invoke]) > 0);
+        assert!(vm.opcode_profile.count(&[Opcode::Invoke, Opcode::LoadConst, Opcode::Invoke]) > 0);
+        assert!(vm.prepared.functions.iter().all(|function| {
+            function.quickened_numeric_ops.iter().all(|&index| {
+                function.ops[index as usize].flags & QUICK_BRANCH_FUSED == 0
+            })
+        }));
+    }
+
+    #[cfg(not(feature = "opcode-profile"))]
+    #[test]
+    fn quick_numeric_branch_preserves_live_comparison_result() {
+        let source = r#"
+class Comparison {
+    static check(n) {
+        let condition = n < 3;
+        if (condition) { System.clock; } else { System.clock; }
+        return condition;
+    }
+}
+let i = 0;
+let result = 0;
+while (i < 6) {
+    if (Comparison.check(i)) { result = result + 1; }
+    i = i + 1;
+}
+"#;
+        let (original, entry, manifest) = compile_typescript_module(source);
+        for jump_on_true in [false, true] {
+            let mut program = original.clone();
+            let function_index = program.functions.iter().position(|function| {
+                let ops: Vec<_> = crate::napalm_bytecode::Decoder::new(&function.chunk.code)
+                    .map(|instruction| instruction.unwrap().opcode.logical_opcode()).take(4).collect();
+                ops == [Opcode::LoadConst, Opcode::Invoke, Opcode::BindInterface, Opcode::JumpIfFalse]
+            }).expect("check function");
+            let function = &mut program.functions[function_index];
+            let instructions: Vec<_> = crate::napalm_bytecode::Decoder::new(&function.chunk.code)
+                .map(Result::unwrap).collect();
+            assert_eq!(instructions[0].opcode.logical_opcode(), Opcode::LoadConst);
+            assert_eq!(instructions[1].opcode.logical_opcode(), Opcode::Invoke);
+            let result_reg = Reg(instructions[1].first.a());
+            let invoke_pc = instructions[1].pc;
+            let safepoint = function.chunk.safepoints.iter().find(|entry| entry.pc == invoke_pc)
+                .expect("invoke safepoint").clone();
+            let mut asm = Assembler::new();
+            asm.chunk.constants = function.chunk.constants.clone();
+            asm.chunk.inline_caches = function.chunk.inline_caches.clone();
+            for instruction in &instructions[..2] {
+                for &word in instruction.words { asm.emit_word(word); }
+            }
+            asm.chunk.safepoints.push(safepoint);
+            let alternate = asm.label();
+            if jump_on_true {
+                asm.emit_jump_if_true(result_reg, alternate);
+            } else {
+                asm.emit_jump_if_false(result_reg, alternate);
+            }
+            let first_return = asm.emit_a(Opcode::Return, result_reg.0);
+            asm.bind(alternate);
+            let second_return = asm.emit_a(Opcode::Return, result_reg.0);
+            let mut live = crate::napalm_bytecode::LiveRegisterMap::default();
+            live.set_general(result_reg, true);
+            for pc in [first_return, second_return] {
+                asm.chunk.live_registers.push(crate::napalm_bytecode::LiveRegisterEntry {
+                    pc, live, constants: Vec::new(), types: Vec::new(),
+                });
+            }
+            function.chunk = asm.finish().unwrap();
+            for jit_enabled in [false, true] {
+                let mut vm = source_vm(&program, &manifest);
+                vm.set_jit_options(jit_enabled.then(|| TracingJitOptions {
+                    hot_loop_threshold: 2,
+                    hot_entry_threshold: 2,
+                    ..Default::default()
+                }));
+                vm.run_module(entry).unwrap();
+                assert_eq!(source_result(&vm), 3.0, "jit_enabled={jit_enabled}");
+                if !jit_enabled {
+                    let function = &vm.prepared.functions[function_index];
+                    let invoke_index = function.ops.iter().zip(&function.handlers).position(|(op, handler)| {
+                        op.flags & QUICK_BRANCH_FUSED != 0
+                            && NumericQuickOp::from_flag(op.flags).is_some_and(|quick| {
+                                same_handler(*handler, numeric_quick_handler(quick, op.flags, true))
+                            })
+                    }).expect("the live-result branch should be fused");
+                    let op = function.ops[invoke_index];
+                    let quick = NumericQuickOp::from_flag(op.flags).unwrap();
+                    assert!(same_handler(
+                        function.handlers[invoke_index - 1],
+                        numeric_quick_handler_for::<1>(quick, op.flags, true),
+                    ), "the preceding constant load should also be fused");
+                    vm.set_jit_options(Some(TracingJitOptions::default()));
+                    let function = &vm.prepared.functions[function_index];
+                    assert!(same_handler(
+                        function.jit_entry_handlers[invoke_index - 1]
+                            .unwrap_or(function.handlers[invoke_index - 1]),
+                        h_load_const,
+                    ), "enabling the JIT must restore the logical load handler");
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "opcode-profile"))]
+    #[test]
+    fn quick_constant_numeric_invoke_is_invalidated_with_method_caches() {
+        let source = r#"
+let i = 0;
+let result = 0;
+while (i < 6) {
+    result = result + 3;
+    i = i + 1;
+}
+"#;
+        let (program, entry, manifest) = compile_typescript_module(source);
+        let mut vm = source_vm(&program, &manifest);
+        vm.set_jit_options(None);
+        vm.run_module(entry).unwrap();
+        assert_eq!(source_result(&vm), 18.0);
+        let fused: Vec<_> = vm.prepared.functions.iter().enumerate().flat_map(|(function_index, function)| {
+            function.ops.iter().enumerate().filter_map(move |(index, op)| {
+                if index == 0 { return None; }
+                let quick = NumericQuickOp::from_flag(op.flags)?;
+                let handler = function.handlers[index - 1];
+                [false, true].into_iter().any(|keep| {
+                    same_handler(handler, numeric_quick_handler_for::<1>(quick, op.flags, keep))
+                }).then_some((function_index, index - 1))
+            })
+        }).collect();
+        assert!(!fused.is_empty(), "a constant load and numeric invoke should be fused");
+        vm.invalidate_method_traces();
+        for (function, index) in fused {
+            assert!(same_handler(vm.prepared.functions[function].handlers[index], h_load_const));
+        }
+    }
+
+    #[cfg(not(feature = "opcode-profile"))]
+    #[test]
+    fn quick_constant_numeric_invoke_falls_back_for_other_receivers() {
+        let source = r#"
+function mixed(value) { return value + 3; }
+const values: any[] = [1, "a"];
+let i = 0;
+let result = 0;
+while (i < 12) {
+    const value = mixed(values[i % 2]);
+    if (value == 4) result = result + 1;
+    if (value == "a3") result = result + 1;
+    i = i + 1;
+}
+"#;
+        let (program, entry, manifest) = compile_typescript_module(source);
+        let mut vm = source_vm(&program, &manifest);
+        vm.set_jit_options(None);
+        vm.run_module(entry).unwrap();
+        assert_eq!(source_result(&vm), 12.0);
+        assert!(vm.prepared.functions.iter().any(|function| {
+            function.ops.iter().enumerate().any(|(index, op)| {
+                index > 0 && NumericQuickOp::from_flag(op.flags).is_some_and(|quick| {
+                    [false, true].into_iter().any(|keep| {
+                        same_handler(function.handlers[index - 1], numeric_quick_handler_for::<1>(quick, op.flags, keep))
+                    })
+                })
+            })
+        }));
+    }
+
+    #[cfg(not(feature = "opcode-profile"))]
+    #[test]
+    fn quick_field_numeric_invoke_preserves_field_semantics() {
+        let source = r#"
+class Counter {
+    count: number;
+    constructor() { this.count = 3; }
+    function add(i: number): number { return i + this.count; }
+}
+const counter = new Counter();
+let i = 0;
+let result = 0;
+while (i < 6) {
+    result = result + counter.add(i);
+    i = i + 1;
+}
+"#;
+        let (program, entry, manifest) = compile_typescript_module(source);
+        assert!(program.functions.iter().any(|function| {
+            crate::napalm_bytecode::Decoder::new(&function.chunk.code)
+                .any(|instruction| instruction.unwrap().opcode == Opcode::GetFieldClassInvoke)
+        }), "the compiler should mark the class-field/invoke sequence");
+        for jit in [false, true] {
+            let mut vm = source_vm(&program, &manifest);
+            vm.set_jit_options(jit.then(TracingJitOptions::default));
+            vm.run_module(entry).unwrap();
+            assert_eq!(source_result(&vm), 33.0);
+            if !jit {
+                let fused = vm.prepared.functions.iter().enumerate().find_map(|(function_index, function)| {
+                    function.ops.iter().enumerate().find_map(|(index, op)| {
+                        if index == 0 { return None; }
+                        let quick = NumericQuickOp::from_flag(op.flags)?;
+                        [false, true].into_iter().any(|keep| {
+                            same_handler(function.handlers[index - 1], numeric_quick_handler_for::<2>(quick, op.flags, keep))
+                        }).then_some((function_index, index - 1))
+                    })
+                }).expect("a class-field load and numeric invoke should be fused");
+                vm.set_jit_options(Some(TracingJitOptions::default()));
+                let function = &vm.prepared.functions[fused.0];
+                assert!(same_handler(
+                    function.jit_entry_handlers[fused.1].unwrap_or(function.handlers[fused.1]),
+                    h_get_field_class,
+                ));
+            }
+        }
+    }
+
+    #[cfg(not(feature = "opcode-profile"))]
+    #[test]
+    fn quick_field_numeric_invoke_still_traps_uninitialized_fields() {
+        let source = r#"
+class Counter {
+    count: number;
+    constructor(init: boolean) { if (init) this.count = 3; }
+    function add(i: number): number { return i + this.count; }
+}
+const good = new Counter(true);
+const bad = new Counter(false);
+good.add(1);
+good.add(2);
+const result = bad.add(3);
+"#;
+        let (program, entry, manifest) = compile_typescript_module(source);
+        for jit in [false, true] {
+            let mut vm = source_vm(&program, &manifest);
+            vm.set_jit_options(jit.then(TracingJitOptions::default));
+            let error = vm.run_module(entry).expect_err("uninitialized field must fail");
+            assert!(error.to_string().contains("uninitialized non-nullable class field"), "{error}");
+            if !jit {
+                assert!(vm.prepared.functions.iter().any(|function| {
+                    function.ops.iter().enumerate().any(|(index, op)| {
+                        index > 0 && NumericQuickOp::from_flag(op.flags).is_some_and(|quick| {
+                            [false, true].into_iter().any(|keep| {
+                                same_handler(function.handlers[index - 1], numeric_quick_handler_for::<2>(quick, op.flags, keep))
+                            })
+                        })
+                    })
+                }), "the failing load should follow a quickened field/invoke site");
+            }
+        }
+    }
+
+    #[cfg(not(feature = "opcode-profile"))]
+    #[test]
+    fn quick_numeric_invoke_chains_keep_logical_entries() {
+        let source = r#"
+function sum(a, b, c) { return a + b + c; }
+function sum_constant(a, b) { return a + b + 3; }
+let i = 0;
+let result = 0;
+while (i < 12) {
+    result = result + sum(i, 1, 2) + sum_constant(i, 1);
+    i = i + 1;
+}
+"#;
+        let (program, entry, manifest) = compile_typescript_module(source);
+        let emitted: Vec<_> = program.functions.iter().flat_map(|function| {
+            crate::napalm_bytecode::Decoder::new(&function.chunk.code)
+                .map(|instruction| instruction.unwrap().opcode)
+        }).collect();
+        assert!(emitted.contains(&Opcode::InvokeInvoke));
+        assert!(emitted.contains(&Opcode::InvokeLoadConstInvoke));
+        assert!(emitted.contains(&Opcode::LoadConstInvoke));
+        let mut malformed = program.clone();
+        let instruction = malformed.functions.iter_mut().find_map(|function| {
+            let pc = crate::napalm_bytecode::Decoder::new(&function.chunk.code)
+                .map(Result::unwrap)
+                .find(|instruction| instruction.opcode == Opcode::InvokeInvoke)?.pc;
+            Some(&mut function.chunk.code[pc.0 as usize])
+        }).expect("InvokeInvoke instruction");
+        instruction.0 = (instruction.0 & !0xff) | Opcode::InvokeJumpIfFalse as u32;
+        let error = BytecodeVerifier::verify_program(&malformed).unwrap_err();
+        assert!(error.to_string().contains("invalid superinstruction continuation"), "{error}");
+        let mut vm = source_vm(&program, &manifest);
+        vm.set_jit_options(None);
+        vm.run_module(entry).unwrap();
+        assert_eq!(source_result(&vm), 216.0);
+        let mut fused = Vec::new();
+        for (f, function) in vm.prepared.functions.iter().enumerate() {
+            for (index, op) in function.ops.iter().enumerate() {
+                let Some(quick) = NumericQuickOp::from_flag(op.flags) else { continue; };
+                for (offset, kind) in [(1, 3), (2, 4)] {
+                    if index < offset { continue; }
+                    let handler = function.handlers[index - offset];
+                    let found = [false, true].into_iter().any(|keep| {
+                        let fused = if kind == 3 {
+                            numeric_quick_handler_for::<3>(quick, op.flags, keep)
+                        } else {
+                            numeric_quick_handler_for::<4>(quick, op.flags, keep)
+                        };
+                        same_handler(handler, fused)
+                    });
+                    if found { fused.push((f, index - offset, kind)); }
+                }
+            }
+        }
+        assert!(fused.iter().any(|&(_, _, kind)| kind == 3), "Invoke/Invoke should fuse");
+        assert!(fused.iter().any(|&(_, _, kind)| kind == 4), "Invoke/LoadConst/Invoke should fuse");
+        vm.set_jit_options(Some(TracingJitOptions::default()));
+        for (f, index, _) in fused {
+            let function = &vm.prepared.functions[f];
+            let handler = function.jit_entry_handlers[index].unwrap_or(function.handlers[index]);
+            assert!(same_handler(handler, numeric_quick_handler(NumericQuickOp::Add, function.ops[index].flags, false)));
+        }
+        vm.invalidate_method_traces();
+        assert!(vm.prepared.functions.iter().all(|function| {
+            function.ops.iter().zip(&function.handlers).all(|(op, handler)| {
+                op.flags != NumericQuickOp::Add as u8 || !same_handler(
+                    *handler, numeric_quick_handler(NumericQuickOp::Add, op.flags, false),
+                )
+            })
+        }));
+    }
+
+    #[cfg(not(feature = "opcode-profile"))]
+    #[test]
+    fn quick_numeric_invoke_chains_fall_back_at_either_call() {
+        let source = r#"
+function sum(a, b, c) { return a + b + c; }
+function sum_constant(a, b) { return a + b + 3; }
+let i = 0;
+let result = 0;
+while (i < 6) {
+    if (sum(1, 2, 3) == 6) result = result + 1;
+    if (sum("x", 1, 2) == "x12") result = result + 1;
+    if (sum(1, 2, "x") == "3x") result = result + 1;
+    if (sum_constant("x", 1) == "x13") result = result + 1;
+    i = i + 1;
+}
+"#;
+        let (program, entry, manifest) = compile_typescript_module(source);
+        let mut vm = source_vm(&program, &manifest);
+        vm.set_jit_options(None);
+        vm.run_module(entry).unwrap();
+        assert_eq!(source_result(&vm), 24.0);
+        assert!(vm.prepared.functions.iter().any(|function| {
+            function.ops.iter().enumerate().any(|(index, op)| {
+                index > 0 && NumericQuickOp::from_flag(op.flags).is_some_and(|quick| {
+                    [false, true].into_iter().any(|keep| {
+                        same_handler(function.handlers[index - 1], numeric_quick_handler_for::<3>(quick, op.flags, keep))
+                    })
+                })
+            })
+        }), "the polymorphic call must exercise a fused numeric chain");
+    }
+
+    #[test]
+    #[cfg(not(feature = "opcode-profile"))]
+    fn tagged_invoke_chain_resumes_after_bytecode_call() {
+        let source = r#"
+class Chain {
+    function next() { return this; }
+    function value() { return 7; }
+}
+const chain: any = new Chain();
+let i = 0;
+let result = 0;
+while (i < 100) {
+    result = result + chain.next().value();
+    i = i + 1;
+}
+"#;
+        let (program, entry, manifest) = compile_typescript_module(source);
+        assert!(program.functions.iter().any(|function| {
+            crate::napalm_bytecode::Decoder::new(&function.chunk.code)
+                .any(|instruction| instruction.unwrap().opcode == Opcode::InvokeInvoke)
+        }), "the bytecode call should be followed by another Invoke");
+        let mut optimized = program.clone();
+        crate::napalm_bytecode_optimizer::optimization_passes()
+            .optimize_program(&mut optimized).unwrap();
+        assert!(optimized.functions.iter().any(|function| {
+            crate::napalm_bytecode::Decoder::new(&function.chunk.code)
+                .any(|instruction| instruction.unwrap().opcode == Opcode::InvokeInvoke)
+        }), "reoptimizing should preserve superinstruction tagging");
+        for program in [&program, &optimized] {
+            for jit in [false, true] {
+                let mut vm = source_vm(program, &manifest);
+                vm.set_jit_options(jit.then(|| TracingJitOptions {
+                    hot_loop_threshold: 2,
+                    hot_entry_threshold: 2,
+                    ..Default::default()
+                }));
+                vm.run_module(entry).unwrap();
+                assert_eq!(source_result(&vm), 700.0);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "opcode-profile"))]
+    fn tagged_invoke_chain_resumes_after_fiber_yield() {
+        let source = r#"
+class Chain {
+    function next() { Fiber.yield(7); return this; }
+    function value() { return 9; }
+}
+const chain: any = new Chain();
+const fiber = new Fiber(() => chain.next().value());
+const first = fiber.call();
+const second = fiber.call();
+let result = first * 10 + second;
+"#;
+        let (program, entry, manifest) = compile_typescript_module(source);
+        assert!(program.functions.iter().any(|function| {
+            crate::napalm_bytecode::Decoder::new(&function.chunk.code)
+                .any(|instruction| instruction.unwrap().opcode == Opcode::InvokeInvoke)
+        }), "the fiber body should contain a tagged call chain");
+        for jit in [false, true] {
+            let mut vm = source_vm(&program, &manifest);
+            vm.set_jit_options(jit.then(TracingJitOptions::default));
+            vm.run_module(entry).unwrap();
+            assert_eq!(source_result(&vm), 79.0);
+        }
     }
 
     #[test]

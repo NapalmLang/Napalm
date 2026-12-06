@@ -1141,16 +1141,37 @@ define_opcodes! {
     GetFieldClass = 151,
     SetFieldClass = 152,
     InvokeMethodDirect = 153,
+
+    // The following encodings mark a superinstruction's first logical
+    // operation. Subsequent operations retain their own bytecode PCs so
+    // calls, exceptions and JIT side exits can resume at those boundaries.
+    LoadConstInvoke = 154,
+    GetFieldClassInvoke = 155,
+    InvokeJumpIfFalse = 156,
+    InvokeJumpIfTrue = 157,
+    InvokeInvoke = 158,
+    InvokeLoadConstInvoke = 159,
 }
 
 impl Opcode {
+    pub const fn logical_opcode(self) -> Self {
+        match self {
+            Self::LoadConstInvoke => Self::LoadConst,
+            Self::GetFieldClassInvoke => Self::GetFieldClass,
+            Self::InvokeJumpIfFalse | Self::InvokeJumpIfTrue
+            | Self::InvokeInvoke | Self::InvokeLoadConstInvoke => Self::Invoke,
+            _ => self,
+        }
+    }
+
     pub const fn is_specialized(self) -> bool {
         (self as u8) >= Opcode::DefineClass as u8
-            && (self as u8) <= Opcode::InvokeMethodDirect as u8
+            && (self as u8) <= Opcode::InvokeLoadConstInvoke as u8
     }
 
     pub const fn has_specialization_descriptor(self) -> bool {
-        self.is_specialized() && !matches!(self, Opcode::NewObjectEmpty | Opcode::MapLookupOrInsert)
+        let opcode = self.logical_opcode();
+        opcode.is_specialized() && !matches!(opcode, Opcode::NewObjectEmpty | Opcode::MapLookupOrInsert)
     }
 }
 
@@ -1159,7 +1180,7 @@ impl Opcode {
     /// return `None`; use `instruction_word_len` with the first word instead.
     pub const fn fixed_word_len(self) -> Option<usize> {
         use Opcode::*;
-        match self {
+        match self.logical_opcode() {
             Invoke | InvokeSuper | CallDirect | CallClosure | Launch | CallPrimitive | CallForeign
             | MakeClosure | NewClassInstance | NewInterfaceOrTypeObject | NewObjectWithProperties
             | InvokeMethodDirect => None,
@@ -1229,7 +1250,7 @@ impl Opcode {
     pub const fn may_gc(self) -> bool {
         use Opcode::*;
         matches!(
-            self,
+            self.logical_opcode(),
             Safepoint
                 | ListSpread | MapSpread | DestructureRest | InvokeSpread
                 | Invoke
@@ -1291,7 +1312,7 @@ pub fn instruction_word_len(first: Word) -> Result<usize, DecodeError> {
     }
 
     use Opcode::*;
-    let len = match opcode {
+    let len = match opcode.logical_opcode() {
         Invoke | InvokeSuper => 2 + packed_register_word_count(first.c() as usize),
         CallDirect => 2 + packed_register_word_count(first.c() as usize),
         CallClosure | Launch => 2 + packed_register_word_count(first.c() as usize),
@@ -1407,7 +1428,7 @@ impl SpecializedDescriptor {
 
     pub fn matches_opcode(&self, opcode: Opcode) -> bool {
         use Opcode::*;
-        match opcode {
+        match opcode.logical_opcode() {
             DefineClass | DefineDerivedClass | DefineClassWithImplements
             | DefineDerivedClassWithImplements => matches!(self, Self::Class { .. }),
             DefineInterface | DefineType | ImplementInterfaceOrType =>
@@ -2010,7 +2031,7 @@ impl<'a> DecodedInstruction<'a> {
     }
 
     pub fn call_argument_count(self) -> Option<usize> {
-        match self.opcode {
+        match self.opcode.logical_opcode() {
             Opcode::Invoke
             | Opcode::InvokeSuper
             | Opcode::CallDirect
@@ -2117,6 +2138,35 @@ impl<'a> Iterator for Decoder<'a> {
             words,
         }))
     }
+}
+
+pub(crate) fn tag_superinstructions(code: &mut [Word]) -> Result<usize, DecodeError> {
+    let instructions = Decoder::new(code)
+        .map(|decoded| decoded.map(|inst| (inst.pc, inst.opcode, inst.first)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut count = 0;
+    for (index, &(pc, opcode, first)) in instructions.iter().enumerate() {
+        let Some(&(_, next, next_word)) = instructions.get(index + 1) else { continue; };
+        let tag = match (opcode.logical_opcode(), next.logical_opcode()) {
+            (Opcode::LoadConst, Opcode::Invoke) => Some(Opcode::LoadConstInvoke),
+            (Opcode::GetFieldClass, Opcode::Invoke) => Some(Opcode::GetFieldClassInvoke),
+            (Opcode::Invoke, Opcode::JumpIfFalse) if first.a() == next_word.a() =>
+                Some(Opcode::InvokeJumpIfFalse),
+            (Opcode::Invoke, Opcode::JumpIfTrue) if first.a() == next_word.a() =>
+                Some(Opcode::InvokeJumpIfTrue),
+            (Opcode::Invoke, Opcode::Invoke) => Some(Opcode::InvokeInvoke),
+            (Opcode::Invoke, Opcode::LoadConst)
+                if instructions.get(index + 2).is_some_and(|entry| entry.1.logical_opcode() == Opcode::Invoke) =>
+                    Some(Opcode::InvokeLoadConstInvoke),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            let word = &mut code[pc.0 as usize];
+            word.0 = (word.0 & !0xff) | tag as u32;
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 // =============================================================================
@@ -2954,7 +3004,7 @@ impl BytecodeVerifier {
         inst: DecodedInstruction<'_>,
     ) -> Result<(), VerificationError> {
         use Opcode::*;
-        let op = inst.opcode;
+        let op = inst.opcode.logical_opcode();
         if !op.has_specialization_descriptor() {
             return Ok(());
         }
@@ -3270,7 +3320,7 @@ impl BytecodeVerifier {
                 })?;
 
                 Self::verify_specialized_instruction(program, function, inst)?;
-                match inst.opcode {
+                match inst.opcode.logical_opcode() {
                     Opcode::LoadProperty | Opcode::StoreProperty | Opcode::StorePropertyIfPresent => {
                         let layout_id = StructuralLayoutId(inst.extension(0).unwrap());
                         let packed = inst.extension(1).unwrap();
@@ -3853,6 +3903,30 @@ impl BytecodeVerifier {
     ) -> Result<(), VerificationError> {
         use Opcode::*;
         let chunk = &function.chunk;
+        if inst.opcode != inst.opcode.logical_opcode() {
+            let mut following = Decoder::new(&chunk.code[inst.next_pc().0 as usize..]);
+            let next = following.next().transpose().map_err(|error|
+                VerificationError::at(inst.pc, format!("invalid superinstruction continuation: {}", error.message))
+            )?;
+            let next_opcode = next.map(|op| op.opcode.logical_opcode());
+            let valid = match inst.opcode {
+                LoadConstInvoke | GetFieldClassInvoke | InvokeInvoke => next_opcode == Some(Invoke),
+                InvokeJumpIfFalse => next_opcode == Some(JumpIfFalse)
+                    && next.is_some_and(|op| op.first.a() == inst.first.a()),
+                InvokeJumpIfTrue => next_opcode == Some(JumpIfTrue)
+                    && next.is_some_and(|op| op.first.a() == inst.first.a()),
+                InvokeLoadConstInvoke if next_opcode == Some(LoadConst) => {
+                    following.next().transpose().map_err(|error|
+                        VerificationError::at(inst.pc, format!("invalid superinstruction continuation: {}", error.message))
+                    )?.is_some_and(|op| op.opcode.logical_opcode() == Invoke)
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(VerificationError::at(inst.pc, "invalid superinstruction continuation"));
+            }
+        }
+        let inst = DecodedInstruction { opcode: inst.opcode.logical_opcode(), ..inst };
         let a = Reg(inst.first.a());
         let b = Reg(inst.first.b());
         let c = Reg(inst.first.c());
@@ -4367,6 +4441,8 @@ impl BytecodeVerifier {
                     ));
                 }
             }
+            LoadConstInvoke | GetFieldClassInvoke | InvokeJumpIfFalse | InvokeJumpIfTrue
+            | InvokeInvoke | InvokeLoadConstInvoke => unreachable!("superinstructions are normalized above"),
         }
 
         Ok(())
@@ -4399,7 +4475,7 @@ pub const fn operand_roles(opcode: Opcode) -> [OperandRole; 3] {
         MapSpread => [General, General, None],
         DestructureCheck => [General, General, Flag],
         Move | Swap => [General, General, None],
-        LoadNull | LoadFalse | LoadTrue | LoadI8 | LoadI32 | LoadConst => [General, SmallImmediate, None],
+        LoadNull | LoadFalse | LoadTrue | LoadI8 | LoadI32 | LoadConst | LoadConstInvoke => [General, SmallImmediate, None],
         MoveFromArg => [General, Argument, None],
         MoveToArg => [Argument, General, None],
         MoveFromRet => [General, OperandRole::Return, None],
@@ -4414,7 +4490,8 @@ pub const fn operand_roles(opcode: Opcode) -> [OperandRole; 3] {
         GuardType | GuardClass | GuardNotNull | GuardInt32 | GuardF64 => [General, General, None],
         GuardBounds => [General, General, None],
         Bailout => [SmallImmediate, None, None],
-        Invoke | InvokeSuper => [General, General, SmallImmediate],
+        Invoke | InvokeSuper | InvokeJumpIfFalse | InvokeJumpIfTrue | InvokeInvoke
+        | InvokeLoadConstInvoke => [General, General, SmallImmediate],
         CallDirect => [General, Flag, SmallImmediate],
         CallClosure | Launch => [General, General, SmallImmediate],
         CallPrimitive | CallForeign => [General, None, SmallImmediate],
@@ -4447,7 +4524,7 @@ pub const fn operand_roles(opcode: Opcode) -> [OperandRole; 3] {
             [General, None, SmallImmediate],
         DefineDerivedClass | DefineDerivedClassWithImplements => [General, General, Flag],
         GetFieldShape | SetFieldShape => [General, General, General],
-        DefineArrayWithGenerics | GetFieldClass | SetFieldClass => [General, General, None],
+        DefineArrayWithGenerics | GetFieldClass | GetFieldClassInvoke | SetFieldClass => [General, General, None],
         ImplementInterfaceOrType => [General, General, None],
         NewClassInstance | InvokeMethodDirect => [General, General, SmallImmediate],
         Await => [General, General, None],
@@ -4468,7 +4545,7 @@ pub const fn extension_description(opcode: Opcode) -> &'static str {
         DefineClass | DefineInterface | DefineType | DefineDerivedClass
         | DefineClassWithImplements | DefineDerivedClassWithImplements
         | ImplementInterfaceOrType | DefineArrayWithGenerics
-        | NewObjectShape | GetFieldClass | SetFieldClass =>
+        | NewObjectShape | GetFieldClass | GetFieldClassInvoke | SetFieldClass =>
             "x0=SpecializedDescriptor index",
         MapLookupOrInsert => "x0=value GPR",
         GetFieldShape | SetFieldShape =>
@@ -4478,7 +4555,7 @@ pub const fn extension_description(opcode: Opcode) -> &'static str {
             "x0=SpecializedDescriptor index, then C packed register operands",
         InvokeSpread => "x0=MethodSymbol (runtime arity), x1=home ClassId or u32::MAX",
         LoadI32 => "x0=i32 bits",
-        LoadConst => "x0=ConstIndex",
+        LoadConst | LoadConstInvoke => "x0=ConstIndex",
         Jump | JumpIfFalse | JumpIfTrue => "x0=i32 relative word displacement",
         Switch => "x0=SwitchTableId",
         BindInterface => "x0=TypeGuardId (persistent contract)",
@@ -4488,7 +4565,8 @@ pub const fn extension_description(opcode: Opcode) -> &'static str {
         GuardClass => "x0=ClassGuardId, x1=DeoptId",
         GuardBounds | GuardNotNull | GuardInt32 | GuardF64 => "x0=DeoptId",
         Bailout => "x0=DeoptId",
-        Invoke | InvokeSuper => "x0=IcSlot, then packed explicit argument GPRs",
+        Invoke | InvokeSuper | InvokeJumpIfFalse | InvokeJumpIfTrue | InvokeInvoke
+        | InvokeLoadConstInvoke => "x0=IcSlot, then packed explicit argument GPRs",
         CallDirect => "x0=FuncId, then packed complete call-frame GPRs",
         CallClosure => "x0=CallConv, then packed argument GPRs",
         Launch => "x0=reserved(0), then packed argument GPRs",
@@ -4586,14 +4664,15 @@ mod tests {
 
     #[test]
     fn specialized_opcode_ids_are_stable_and_decodable() {
-        for id in 135u8..=153u8 {
+        for id in 135u8..=159u8 {
             let opcode = Opcode::from_u8(id).expect("specialized opcode must decode");
             assert!(opcode.is_specialized());
             assert_eq!(opcode as u8, id);
         }
         assert!(!Opcode::Launch.is_specialized());
         assert_eq!(Opcode::from_u8(153), Some(Opcode::InvokeMethodDirect));
-        assert_eq!(Opcode::from_u8(154), None);
+        assert_eq!(Opcode::from_u8(154), Some(Opcode::LoadConstInvoke));
+        assert_eq!(Opcode::from_u8(160), None);
     }
 
     #[test]

@@ -76,3 +76,5 @@ default = ["llvm-jit"]
 # Second trace tier: hot Cranelift traces are recompiled by LLVM (O3, host CPU).
 # Build with `--no-default-features` on machines without an LLVM 23 install.
 llvm-jit = ["dep:inkwell", "dep:llvm-sys"]
+# Instrumented interpreter builds for discovering dynamically executed opcode sequences.
+opcode-profile = []

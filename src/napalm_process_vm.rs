@@ -198,6 +198,8 @@ impl Interpreter<'_> {
                     return Err(RuntimeError::new("RangeError: invalid process exit code"));
                 }
                 // Deliberately terminates the host process, not just a fiber.
+                #[cfg(feature = "opcode-profile")]
+                self.opcode_profile.report();
                 std::process::exit(number as i32)
             }
         }

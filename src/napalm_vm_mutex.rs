@@ -408,12 +408,16 @@ impl Interpreter<'_> {
             let function = unsafe { &*self.hot_function };
             let mask = unsafe { *function.shared_operands.get_unchecked(pc) };
             if mask == 0 {
+                #[cfg(feature = "opcode-profile")]
+                self.record_opcode_profile(pc);
                 unsafe { handler(self, op) };
                 continue;
             }
             if !unsafe { self.shared_enter_op(op, mask) } {
                 break;
             }
+            #[cfg(feature = "opcode-profile")]
+            self.record_opcode_profile(pc);
             unsafe { handler(self, op) };
             if self.shared_op_active {
                 unsafe { self.shared_exit_op() };

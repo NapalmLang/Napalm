@@ -17,7 +17,7 @@ use smallbox::{SmallBox, smallbox, space::S1};
 use smallvec::SmallVec;
 
 use crate::napalm_bytecode::{
-    BytecodePc, BytecodeProgram, BytecodeVerifier, Decoder, Opcode, Word,
+    tag_superinstructions, BytecodePc, BytecodeProgram, BytecodeVerifier, Decoder, Opcode, Word,
 };
 use crate::napalm_ir::{Constant, FuncId};
 
@@ -86,6 +86,18 @@ impl Optimize {
         BytecodeVerifier::verify_program(program)
             .map_err(|e| error("pre-optimization verifier", e.to_string()))?;
         let mut work = program.clone();
+        let mut retag = HashSet::default();
+        for function in &mut work.functions {
+            let logical = Decoder::new(&function.chunk.code)
+                .map(|decoded| decoded.map(|inst| (inst.pc, inst.opcode)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| error("decode superinstructions", e.to_string()))?;
+            for (pc, opcode) in logical {
+                if opcode != opcode.logical_opcode() { retag.insert(function.id); }
+                let word = &mut function.chunk.code[pc.0 as usize];
+                word.0 = (word.0 & !0xff) | opcode.logical_opcode() as u32;
+            }
+        }
         let input_words = work.functions.iter().map(|f| f.chunk.code.len()).sum::<usize>();
         let mut passes_changed = 0;
         for pass in &mut self.passes {
@@ -94,6 +106,12 @@ impl Optimize {
             if self.verify_after_each_pass {
                 BytecodeVerifier::verify_program(&work)
                     .map_err(|e| error(pass.name(), e.to_string()))?;
+            }
+        }
+        for function in &mut work.functions {
+            if retag.contains(&function.id) {
+                tag_superinstructions(&mut function.chunk.code)
+                    .map_err(|e| error("retag superinstructions", e.to_string()))?;
             }
         }
         BytecodeVerifier::verify_program(&work)

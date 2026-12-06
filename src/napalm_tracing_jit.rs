@@ -1648,6 +1648,7 @@ fn decode_at(
         0
     };
 
+    let opcode = opcode.logical_opcode();
     let mut args = smallvec::SmallVec::new();
     if matches!(
         opcode,

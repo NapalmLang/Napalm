@@ -713,7 +713,7 @@ fn classify_ops(
         let op = function.original_ops[index];
         let prepared = function.ops[index];
         let opcode = data.bytecode.chunk.code.get(function.raw_pcs[index] as usize)
-            .and_then(|word| word.opcode())
+            .and_then(|word| word.opcode()).map(Opcode::logical_opcode)
             .ok_or_else(|| format!("invalid opcode at op {index}"))?;
         // A fused small Map literal consumes its property stores: the
         // runtime helper resumes after them (see `reachable_ops`).
@@ -1241,7 +1241,7 @@ impl Builder<'_> {
             let parent = if level == 0 { Some(self.source.root) } else { self.source.callees.get(&chain[level - 1].0) };
             let parent_opcode = parent.and_then(|parent| {
                 let raw_pc = *parent.function.raw_pcs.get(*call_op)?;
-                parent.bytecode.chunk.code.get(raw_pc as usize)?.opcode()
+                parent.bytecode.chunk.code.get(raw_pc as usize)?.opcode().map(Opcode::logical_opcode)
             });
             if parent_opcode == Some(Opcode::NewClassInstance) {
                 return Err(format!("op {op_index}: an inlined constructor frame cannot be rebuilt"));
@@ -2231,7 +2231,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
                         // inlined body with explicit arguments; the inlined
                         // frames are published as GC shadow frames meanwhile.
                         let opcode = data.bytecode.chunk.code.get(data.function.raw_pcs[index] as usize)
-                            .and_then(|word| word.opcode());
+                            .and_then(|word| word.opcode()).map(Opcode::logical_opcode);
                         // String concatenation allocates: run it with the
                         // inlined frames published as GC shadow frames.
                         if matches!((helper, generic, opcode), (WfRuntimeHelper::Op, false, Some(Opcode::StringConcat)))

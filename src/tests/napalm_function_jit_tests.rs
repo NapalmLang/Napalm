@@ -10,6 +10,42 @@ fn whole_function_program(source: &str) -> (BytecodeProgram, FuncId, BuiltinMani
     (compile_program(&mut hir).unwrap(), entry, manifest)
 }
 
+#[cfg(not(feature = "opcode-profile"))]
+#[test]
+fn napalm_native_tiers_execute_tagged_invoke_chains() {
+    let (program, entry, manifest) = whole_function_program(r#"
+        var calls = 0
+        function sum(a, b, c) { calls = calls + 1; return a + b + c; }
+        var i = 0
+        var result = 0
+        while (i < 3000) {
+            result = result + sum(i, 1, 2)
+            i = i + 1
+        }
+    "#);
+    assert!(program.functions.iter().any(|function| {
+        crate::napalm_bytecode::Decoder::new(&function.chunk.code)
+            .any(|instruction| instruction.unwrap().opcode == Opcode::InvokeInvoke)
+    }));
+    for (loop_threshold, entry_threshold) in [(2, 0), (u32::MAX, 64)] {
+        let mut vm = source_vm(&program, &manifest);
+        vm.set_jit_options(Some(TracingJitOptions {
+            hot_loop_threshold: loop_threshold,
+            hot_entry_threshold: entry_threshold,
+            ..Default::default()
+        }));
+        vm.run_module(entry).unwrap();
+        assert_eq!(source_result(&vm), 4_507_500.0);
+        if entry_threshold == 0 {
+            let stats = vm.jit_stats().unwrap();
+            assert!(stats.native_entries > 0, "{stats:?}");
+        } else {
+            let stats = vm.whole_function_jit_stats().unwrap();
+            assert!(stats.native_entries > 0, "{stats:?}");
+        }
+    }
+}
+
 #[test]
 fn napalm_whole_function_tiering_avoids_redundant_recursive_entry_traces() {
     let (program, entry, manifest) = whole_function_program(r#"

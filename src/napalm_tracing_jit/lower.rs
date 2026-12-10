@@ -1264,7 +1264,8 @@ pub(crate) fn lower_trace_member(
                     (*cell, TraceHeapKind::Cell)
                 }
                 TraceInst::HeapStringAsciiCodePointAt { string, .. }
-                | TraceInst::HeapStringCodePointAt { string, .. } => (*string, TraceHeapKind::String),
+                | TraceInst::HeapStringCodePointAt { string, .. }
+                | TraceInst::HeapStringCharAt { string, .. } => (*string, TraceHeapKind::String),
                 _ => continue,
             };
             let key = (trace.canonical_value(value), kind as u32);
@@ -5360,6 +5361,29 @@ impl CraneliftLoweringState<'_, '_> {
                 self.cache_value(result, object);
             }
 
+            StringConcat { left, right, exit } => {
+                let left = self.lower_value(*left)?;
+                let right = self.lower_value(*right)?;
+                let callee = self.builder.ins().load(
+                    self.pointer_type,
+                    Self::mem(self.memory.act),
+                    self.activation,
+                    offset_of!(TraceActivation, string_concat) as i32,
+                );
+                let signature = self.builder.import_signature(lir::Signature::new(
+                    &[self.pointer_type, types::I64, types::I64],
+                    &[types::I64],
+                    lir::CallConv::Host,
+                ));
+                let runtime = self.runtime_context();
+                let call = self.builder.ins().call_indirect(signature, callee, &[runtime, left, right]);
+                let string = self.builder.inst_results(call)[0];
+                // Zero: nothing was published; the exit replays the bytecode.
+                let failed = self.builder.ins().icmp_imm(IntCC::Equal, string, 0);
+                self.emit_side_exit(*exit, failed)?;
+                self.cache_value(one_result(node)?, string);
+            }
+
             HeapListPush { list, value, exit } => {
                 let tagged_list = self.lower_value(*list)?;
                 let tagged_value = self.lower_value(*value)?;
@@ -5496,8 +5520,25 @@ impl CraneliftLoweringState<'_, '_> {
                 );
             }
 
-            HeapStringLen { string, exit } => {
-                let (entry, _) = self.heap_entry_for_value(*string, TraceHeapKind::String, *exit)?;
+            HeapStringLen { string, valid_utf8, exit } => {
+                let entry = if *valid_utf8 {
+                    let (entry, _, metadata) = self.heap_entry_with_metadata_for_value(
+                        *string,
+                        TraceHeapKind::String,
+                        *exit,
+                    )?;
+                    let byte_len32 = self.heap_metadata_payload(metadata);
+                    let invalid = self.builder.ins().icmp_imm_u(
+                        IntCC::Equal,
+                        byte_len32,
+                        TRACE_STRING_INVALID_UTF8 as i64,
+                    );
+                    let invalid = self.bool32(invalid);
+                    self.emit_side_exit(*exit, invalid)?;
+                    entry
+                } else {
+                    self.heap_entry_for_value(*string, TraceHeapKind::String, *exit)?.0
+                };
                 let len = self.heap_entry_len(entry);
                 let len = self.builder.ins().ireduce(types::I32, len);
                 self.cache_value(one_result(node)?, len);
@@ -5519,13 +5560,14 @@ impl CraneliftLoweringState<'_, '_> {
                     code_points,
                     byte_len,
                 );
-                // Metadata saturates at 24 bits. A saturated byte length cannot
-                // prove ASCII because a non-ASCII string may have exactly MAX
-                // code points while occupying more than MAX UTF-8 bytes.
-                let metadata_exact = self.builder.ins().icmp_imm_s(
-                    IntCC::NotEqual,
+                // Metadata saturates below 24 bits. A saturated byte length cannot
+                // prove ASCII because a non-ASCII string may have exactly that many
+                // code points while occupying more UTF-8 bytes. Invalid UTF-8 (whose
+                // stray bytes also count one code point each) is excluded too.
+                let metadata_exact = self.builder.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThan,
                     byte_len32,
-                    TRACE_HEAP_METADATA_MAX as i64,
+                    TRACE_STRING_BYTES_SATURATED as i64,
                 );
                 let same_length = self.bool32(same_length);
                 let metadata_exact = self.bool32(metadata_exact);
@@ -5554,10 +5596,12 @@ impl CraneliftLoweringState<'_, '_> {
                     *exit,
                 )?;
                 let byte_len32 = self.heap_metadata_payload(metadata);
-                let exact = self.builder.ins().icmp_imm_s(
-                    IntCC::NotEqual,
+                // Saturated lengths are inexact; invalid UTF-8 replays in the
+                // interpreter, which decodes stray bytes byte-wise.
+                let exact = self.builder.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThan,
                     byte_len32,
-                    TRACE_HEAP_METADATA_MAX as i64,
+                    TRACE_STRING_BYTES_SATURATED as i64,
                 );
                 let exact = self.bool32(exact);
                 let saturated = self.bool_not(exact);
@@ -5581,6 +5625,48 @@ impl CraneliftLoweringState<'_, '_> {
                     signature,
                     callee,
                     &[data, byte_len, index],
+                );
+                let result = self.builder.inst_results(call)[0];
+                self.cache_value(one_result(node)?, result);
+            }
+
+            HeapStringCharAt { string, index, exit } => {
+                let (entry, _, metadata) = self.heap_entry_with_metadata_for_value(
+                    *string,
+                    TraceHeapKind::String,
+                    *exit,
+                )?;
+                // Exact byte lengths only (valid UTF-8 below the saturation
+                // point); the helper needs the view's true extent.
+                let byte_len32 = self.heap_metadata_payload(metadata);
+                let exact = self.builder.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThan,
+                    byte_len32,
+                    TRACE_STRING_BYTES_SATURATED as i64,
+                );
+                let exact = self.bool32(exact);
+                let inexact = self.bool_not(exact);
+                self.emit_side_exit(*exit, inexact)?;
+
+                let byte_len = self.builder.ins().uextend(types::I64, byte_len32);
+                let code_points = self.heap_entry_len(entry);
+                let index = self.lower_value(*index)?;
+                let index = self.normalize_list_index(index, code_points, *exit)?;
+                let data = self.heap_entry_data(entry);
+
+                let signature = self.builder.import_signature(lir::Signature::new(
+                    &[self.pointer_type, self.pointer_type, self.pointer_type, self.pointer_type],
+                    &[types::I32],
+                    lir::CallConv::Host,
+                ));
+                let callee = self.builder.ins().iconst(
+                    self.pointer_type,
+                    crate::napalm_interpreter::native_string_char_at as *const () as usize as i64,
+                );
+                let call = self.builder.ins().call_indirect(
+                    signature,
+                    callee,
+                    &[data, byte_len, code_points, index],
                 );
                 let result = self.builder.inst_results(call)[0];
                 self.cache_value(one_result(node)?, result);

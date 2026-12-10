@@ -279,6 +279,12 @@ pub const TRACE_HEAP_KIND_MASK: u32 = 0xff;
 pub const TRACE_HEAP_METADATA_SHIFT: u32 = 8;
 pub const TRACE_HEAP_METADATA_MAX: u32 = 0x00ff_ffff;
 pub const TRACE_MAP_DICTIONARY_SHAPE: u32 = TRACE_HEAP_METADATA_MAX;
+/// String sidecar metadata: the String is not valid UTF-8. Native paths whose
+/// stock primitive rejects invalid text (`length`, `codePointAt`) exit on it.
+pub const TRACE_STRING_INVALID_UTF8: u32 = TRACE_HEAP_METADATA_MAX;
+/// String sidecar metadata for valid text holds the UTF-8 byte length,
+/// saturated at this value; only smaller values are exact byte lengths.
+pub const TRACE_STRING_BYTES_SATURATED: u32 = TRACE_HEAP_METADATA_MAX - 1;
 
 /// `TraceHeapEntry::data` normally stores a stable external pointer. Shaped Maps
 /// keep their dense values inside the moving GC object, so they store a byte
@@ -505,6 +511,10 @@ pub struct TraceActivation {
     /// shape id / class key, slot count, pointer to the tagged slot values.
     /// Returns the new tagged object, or 0 (nothing allocated) to side-exit.
     pub new_object: NativeNewObjectFn,
+    /// `TraceInst::StringConcat`: join two Strings into a new String from the
+    /// TLAB without a safepoint. Arguments: runtime, left, right (tagged).
+    /// Returns the new tagged String, or 0 (nothing published) to side-exit.
+    pub string_concat: NativeStringConcatFn,
     /// Reactive field hook (see `NativeReactiveFieldFn`). Only reactive VMs
     /// record the instructions that call it.
     pub reactive_field: NativeReactiveFieldFn,
@@ -524,6 +534,8 @@ pub struct TraceActivation {
 
 /// Fallback `new_object` helper: always side-exits to the interpreter.
 unsafe extern "C" fn unavailable_new_object(_: *mut c_void, _: u32, _: u64, _: u32, _: *const u64) -> u64 { 0 }
+/// Fallback `string_concat` helper: always side-exits to the interpreter.
+unsafe extern "C" fn unavailable_string_concat(_: *mut c_void, _: u64, _: u64) -> u64 { 0 }
 
 /// Fallback `reactive_field` helper for runtimes without reactivity, which
 /// never record the instructions that call it.
@@ -574,6 +586,7 @@ impl TraceActivation {
             factory_commit: inputs.factory_commit,
             list_push: inputs.list_push,
             new_object: unavailable_new_object,
+            string_concat: unavailable_string_concat,
             reactive_field: unavailable_reactive_field,
             reactive_probe: unavailable_reactive_probe,
             reactive_commit: unavailable_reactive_commit,
@@ -618,6 +631,8 @@ pub type NativeFactoryCommitFn = unsafe extern "C" fn(*mut TraceActivation, u32,
 /// status`, see `TraceActivation::list_push`.
 pub type NativeListPushFn = unsafe extern "C" fn(*mut c_void, u64, u64, usize, usize) -> u32;
 pub type NativeNewObjectFn = unsafe extern "C" fn(*mut c_void, u32, u64, u32, *const u64) -> u64;
+/// `(runtime, left, right) -> String word | 0`, see `TraceActivation::string_concat`.
+pub type NativeStringConcatFn = unsafe extern "C" fn(*mut c_void, u64, u64) -> u64;
 
 /// `TraceActivation::new_object` kind tags.
 pub const TRACE_NEW_OBJECT_SHAPED_MAP: u32 = 0;
@@ -795,6 +810,12 @@ pub enum TraceStringMethod {
     /// produced by `Subscript` in the same trace (compared by code point).
     Eq,
     Ne,
+    /// `string.length` / `string.count`: the cached code-point count of any
+    /// valid UTF-8 String (invalid text replays the Invoke, which throws).
+    Length,
+    /// `string.codePointAt(i)`: an in-range Int32 code-point index into a
+    /// valid String (inline for ASCII, a pure index helper otherwise).
+    CodePointAt,
 }
 
 pub trait TraceRuntime {
@@ -839,6 +860,10 @@ pub trait TraceRuntime {
     /// Native helper behind `TraceInst::NewObject` (see `TraceActivation::new_object`).
     /// `None` keeps the fallback, which always side-exits.
     fn trace_new_object_helper(&self) -> Option<NativeNewObjectFn> { None }
+
+    /// The `TraceActivation::string_concat` helper, if this runtime has one.
+    /// Recording emits `TraceInst::StringConcat` only when it does.
+    fn trace_string_concat_helper(&self) -> Option<NativeStringConcatFn> { None }
 
     /// Layout of the object an allocating bytecode at `location` creates, when
     /// the trace may allocate it itself (`TraceInst::NewObject`): a small
@@ -1100,6 +1125,9 @@ pub trait TraceRuntime {
     /// Recorder hint for the ASCII StringCodePointAt fast path. Generated code
     /// still rechecks ASCII dynamically using immutable String sidecar lengths.
     fn trace_string_is_ascii(&self, _value: RegisterWord) -> bool { false }
+
+    /// Code-point length of a String value, if it is one.
+    fn trace_string_len(&self, _value: RegisterWord) -> Option<usize> { None }
 
     /// Observe a Map/key pair without mutating VM state. Returning Some allows
     /// the recorder to specialize this site to shape+slot native code.
@@ -2779,21 +2807,77 @@ impl<'a> TraceRecorder<'a> {
         op: &RecordedOp,
         builder: &mut crate::napalm_trace_ir::TraceBuilder,
     ) -> Result<bool, RecordingAbort> {
-        if op.opcode != Opcode::Invoke || op.c != 1 || op.args.len() != 1 {
+        if op.opcode != Opcode::Invoke {
             return Ok(false);
         }
         let Some(method) = runtime.trace_standard_string_method(op.location.function, op.x) else {
             return Ok(false);
         };
-        let Some(table_word) = runtime.trace_ascii_char_table() else {
+        let arity = if method == TraceStringMethod::Length { 0 } else { 1 };
+        if op.c as usize != arity || op.args.len() != arity {
             return Ok(false);
-        };
+        }
         let receiver_word = runtime
             .trace_read_slot(FrameSlot::General(Reg(op.b)))
             .map_err(|_| RecordingAbort::UnsupportedCall)?;
         if runtime.trace_heap_object_kind(receiver_word) != Some(TraceHeapObjectKind::String) {
             return Ok(false);
         }
+        match method {
+            // `s.length`: the sidecar's code-point count, behind a validity
+            // check (stock `length` rejects invalid UTF-8).
+            TraceStringMethod::Length => {
+                let string = self.read_gpr(builder, op.b, TraceType::Any, TraceRep::Tagged)?;
+                let exit = builder.add_side_exit(ExitReason::GuardValue, op.location.pc);
+                builder.emit0(TraceInst::GuardMethodEpoch {
+                    expected: runtime.trace_method_epoch(),
+                    exit,
+                });
+                let string = self.guard_heap_object(builder, string, TraceHeapObjectKind::String, exit);
+                let length = builder.emit1(
+                    TraceInst::HeapStringLen { string, valid_utf8: true, exit },
+                    TraceType::Int32,
+                    TraceRep::Int32,
+                );
+                let boxed = builder.emit1(TraceInst::BoxInt32 { value: length }, TraceType::Num, TraceRep::Tagged);
+                self.write_gpr(builder, op.a, boxed);
+                return Ok(true);
+            }
+            // `s.codePointAt(i)`: on ASCII text the byte itself; on other text
+            // a pure helper through the buffer's code-point index. Invalid
+            // UTF-8 and out-of-range indices (null) replay the Invoke.
+            TraceStringMethod::CodePointAt => {
+                let ascii = runtime.trace_string_is_ascii(receiver_word);
+                let index_word = runtime
+                    .trace_read_slot(FrameSlot::General(op.args[0]))
+                    .map_err(|_| RecordingAbort::UnsupportedCall)?;
+                if word_exact_i32(index_word).is_none() {
+                    return Ok(false);
+                }
+                let string = self.read_gpr(builder, op.b, TraceType::Any, TraceRep::Tagged)?;
+                let index = self.read_gpr(builder, op.args[0].0, TraceType::Any, TraceRep::Tagged)?;
+                let exit = builder.add_side_exit(ExitReason::GuardValue, op.location.pc);
+                builder.emit0(TraceInst::GuardMethodEpoch {
+                    expected: runtime.trace_method_epoch(),
+                    exit,
+                });
+                let index = builder.emit1(TraceInst::GuardInt32 { value: index, exit }, TraceType::Int32, TraceRep::Int32);
+                let string = self.guard_heap_object(builder, string, TraceHeapObjectKind::String, exit);
+                let lookup = if ascii {
+                    TraceInst::HeapStringAsciiCodePointAt { string, index, exit }
+                } else {
+                    TraceInst::HeapStringCharAt { string, index, exit }
+                };
+                let code_point = builder.emit1(lookup, TraceType::Int32, TraceRep::Int32);
+                let boxed = builder.emit1(TraceInst::BoxInt32 { value: code_point }, TraceType::Num, TraceRep::Tagged);
+                self.write_gpr(builder, op.a, boxed);
+                return Ok(true);
+            }
+            TraceStringMethod::Subscript | TraceStringMethod::Eq | TraceStringMethod::Ne => {}
+        }
+        let Some(table_word) = runtime.trace_ascii_char_table() else {
+            return Ok(false);
+        };
         // The code point behind a value produced by the Subscript path below.
         let code_point_of = |builder: &crate::napalm_trace_ir::TraceBuilder, value: TraceValueId| {
             let trace = builder.trace();
@@ -2843,16 +2927,60 @@ impl<'a> TraceRecorder<'a> {
                 Ok(true)
             }
             TraceStringMethod::Eq | TraceStringMethod::Ne => {
-                let lhs = self.read_gpr(builder, op.b, TraceType::Any, TraceRep::Tagged)?;
-                let rhs = self.read_gpr(builder, op.args[0].0, TraceType::Any, TraceRep::Tagged)?;
-                let (Some(lhs), Some(rhs)) = (code_point_of(builder, lhs), code_point_of(builder, rhs)) else {
-                    return Ok(false);
+                let lhs_value = self.read_gpr(builder, op.b, TraceType::Any, TraceRep::Tagged)?;
+                let rhs_value = self.read_gpr(builder, op.args[0].0, TraceType::Any, TraceRep::Tagged)?;
+                let (lhs, rhs) = (code_point_of(builder, lhs_value), code_point_of(builder, rhs_value));
+                // A character against any other one-character ASCII String
+                // (typically a literal like `'o'`): guard the other side's
+                // shape and compare code points. Loop-invariant operands make
+                // the guard and the load hoistable.
+                let other = match (lhs, rhs) {
+                    (Some(_), Some(_)) => None,
+                    (Some(_), None) => Some((rhs_value, op.args[0])),
+                    (None, Some(_)) => Some((lhs_value, Reg(op.b))),
+                    (None, None) => return Ok(false),
                 };
+                if let Some((_, register)) = other {
+                    let word = runtime
+                        .trace_read_slot(FrameSlot::General(register))
+                        .map_err(|_| RecordingAbort::UnsupportedCall)?;
+                    let one_ascii_char = runtime.trace_heap_object_kind(word) == Some(TraceHeapObjectKind::String)
+                        && runtime.trace_string_is_ascii(word)
+                        && runtime.trace_string_len(word) == Some(1);
+                    if !one_ascii_char {
+                        return Ok(false);
+                    }
+                }
                 let exit = builder.add_side_exit(ExitReason::GuardValue, op.location.pc);
                 builder.emit0(TraceInst::GuardMethodEpoch {
                     expected: runtime.trace_method_epoch(),
                     exit,
                 });
+                let (lhs, rhs) = match (lhs, rhs, other) {
+                    (Some(lhs), Some(rhs), _) => (lhs, rhs),
+                    (known_lhs, known_rhs, Some((other, _))) => {
+                        let other = self.guard_heap_object(builder, other, TraceHeapObjectKind::String, exit);
+                        let length = builder.emit1(
+                            TraceInst::HeapStringLen { string: other, valid_utf8: false, exit },
+                            TraceType::Int32,
+                            TraceRep::Int32,
+                        );
+                        let one = builder.constant(TraceConstant::Int32(1));
+                        builder.emit0(TraceInst::GuardEq { lhs: length, rhs: one, exit });
+                        let zero = builder.constant(TraceConstant::Int32(0));
+                        let other_code = builder.emit1(
+                            TraceInst::HeapStringAsciiCodePointAt { string: other, index: zero, exit },
+                            TraceType::Int32,
+                            TraceRep::Int32,
+                        );
+                        match (known_lhs, known_rhs) {
+                            (Some(known), _) => (known, other_code),
+                            (_, Some(known)) => (other_code, known),
+                            (None, None) => unreachable!("one side is a character"),
+                        }
+                    }
+                    _ => unreachable!("`other` is set unless both sides are characters"),
+                };
                 let op_kind = if method == TraceStringMethod::Eq { CmpKind::Eq } else { CmpKind::Ne };
                 let condition = builder.emit1(
                     TraceInst::IntCompare { op: op_kind, lhs, rhs },
@@ -2863,6 +2991,7 @@ impl<'a> TraceRecorder<'a> {
                 self.write_gpr(builder, op.a, boxed);
                 Ok(true)
             }
+            TraceStringMethod::Length | TraceStringMethod::CodePointAt => unreachable!("handled above"),
         }
     }
 
@@ -6072,7 +6201,7 @@ impl<'a> TraceRecorder<'a> {
                 let exit = builder.add_side_exit(ExitReason::GuardValue, op.location.pc);
                 let string = self.guard_heap_object(builder, string, TraceHeapObjectKind::String, exit);
                 let result = builder.emit1(
-                    TraceInst::HeapStringLen { string, exit },
+                    TraceInst::HeapStringLen { string, valid_utf8: false, exit },
                     TraceType::Int32,
                     TraceRep::Int32,
                 );
@@ -6501,6 +6630,26 @@ impl<'a> TraceRecorder<'a> {
             // Allocation/mutation helpers below may collect, but their bytecode
             // contract keeps execution in the same frame. Preserve unrelated SSA
             // values across the memory epoch and reload only architectural outputs.
+            // Two Strings: a native TLAB helper (no safepoint, no memory epoch).
+            StringConcat if runtime.trace_string_concat_helper().is_some() && {
+                let is_string = |register: u8| runtime
+                    .trace_read_slot(FrameSlot::General(Reg(register)))
+                    .is_ok_and(|word| runtime.trace_heap_object_kind(word) == Some(TraceHeapObjectKind::String));
+                is_string(op.b) && is_string(op.c)
+            } => {
+                let left = self.read_gpr(builder, op.b, TraceType::Any, TraceRep::Tagged)?;
+                let right = self.read_gpr(builder, op.c, TraceType::Any, TraceRep::Tagged)?;
+                let exit = builder.add_side_exit(ExitReason::GuardValue, op.location.pc);
+                let joined = builder.emit1(
+                    TraceInst::StringConcat { left, right, exit },
+                    TraceType::Any,
+                    TraceRep::Tagged,
+                );
+                builder.set_proven_type(joined, Type::String);
+                self.write_gpr(builder, op.a, joined);
+                Ok(ExpectedStep::Exact(next))
+            }
+
             AllocCell | MakeClosure | AllocList | AllocListCap
             | StringConcat | StringSlice | MakeRange => {
                 self.runtime_gc_leaf(
@@ -10812,6 +10961,9 @@ impl TracingJit {
             let mut activation = TraceActivation::new(inputs);
             if let Some(helper) = runtime.trace_new_object_helper() {
                 activation.new_object = helper;
+            }
+            if let Some(helper) = runtime.trace_string_concat_helper() {
+                activation.string_concat = helper;
             }
             if let Some(helper) = runtime.trace_reactive_field_helper() {
                 activation.reactive_field = helper;

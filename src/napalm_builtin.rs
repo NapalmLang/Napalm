@@ -5,7 +5,7 @@
 //! owns the method/primitive manifest and the native implementations.
 
 use crate::napalm_interpreter::{
-    fast_random_seed, num_to_u32, BuiltinClass, BytesNative, JsonNative, FsNative, FileNative, PathNative, UriNative, ProcessNative, InputStreamNative, OutputStreamNative, PackageNative, Host, HostContext, Interpreter, NativeBuiltin, QuickPrimitive, RuntimeError, Value,
+    fast_random_seed, num_to_u32, BuiltinClass, BytesNative, JsonNative, FsNative, FileNative, PathNative, UriNative, ProcessNative, InputStreamNative, OutputStreamNative, PackageNative, Host, HostContext, Interpreter, NativeBuiltin, QuickPrimitive, RuntimeError, StringText, Value,
 };
 use crate::napalm_ir::{BlockId, Builder, BuiltinId, CaptureMode, CmpKind, FuncId, FunctionKind, Inst, IntBinOp, MethodKind, MethodSymbol, ModuleId, PrimitiveId, Program, Type, ValueId};
 
@@ -2245,6 +2245,8 @@ impl Host for BuiltinHost {
             (Some(StringSubscript), "[]", 1) => Some(TraceStringMethod::Subscript),
             (Some(StringEq), "==", 1) => Some(TraceStringMethod::Eq),
             (Some(StringNe), "!=", 1) => Some(TraceStringMethod::Ne),
+            (Some(StringCount), "length" | "count", 0) => Some(TraceStringMethod::Length),
+            (Some(StringCodePointAt), "codePointAt", 1) => Some(TraceStringMethod::CodePointAt),
             _ => None,
         }
     }
@@ -2854,6 +2856,12 @@ fn string_char_len(text: &str) -> usize {
     text.chars().count()
 }
 
+/// The receiver as valid UTF-8 text with O(1) length and indexed offsets.
+#[inline]
+fn receiver_text<'a>(context: &'a HostContext<'_>, value: Value) -> Result<StringText<'a>, RuntimeError> {
+    context.string_text(value).ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))
+}
+
 #[inline]
 fn string_char_to_byte(text: &str, index: usize) -> usize {
     if index == 0 {
@@ -2881,31 +2889,31 @@ fn string_relative_index(index: i64, len: usize) -> usize {
 /// Find a UTF-8 substring but report the position in Napalm String character
 /// indices rather than bytes. String indexing intentionally follows Unicode
 /// scalar values, matching `.length`, slicing and iteration.
-fn string_index_of_chars(haystack: &str, needle: &str, start: usize) -> Option<usize> {
-    let len = string_char_len(haystack);
-    let start = start.min(len);
+fn string_index_of_chars(text: StringText<'_>, needle: &str, start: usize) -> Option<usize> {
+    let haystack = text.as_str();
+    let start = start.min(text.char_len());
     if needle.is_empty() {
         return Some(start);
     }
-    let start_byte = string_char_to_byte(haystack, start);
-    let relative = haystack[start_byte..].find(needle)?;
-    Some(start + haystack[start_byte..start_byte + relative].chars().count())
+    let start_byte = text.byte_of(start);
+    let relative = memchr::memmem::find(&haystack.as_bytes()[start_byte..], needle.as_bytes())?;
+    Some(text.char_of(start_byte + relative))
 }
 
-fn string_last_index_of_chars(haystack: &str, needle: &str, position: usize) -> Option<usize> {
-    let len = string_char_len(haystack);
-    let position = position.min(len);
+fn string_last_index_of_chars(text: StringText<'_>, needle: &str, position: usize) -> Option<usize> {
+    let haystack = text.as_str();
+    let position = position.min(text.char_len());
     if needle.is_empty() {
         return Some(position);
     }
     // Limit the match's end, not the searched prefix's start. Forward
     // match_indices skips overlaps ("aaa".lastIndexOf("aa") must be 1).
-    let start_byte = string_char_to_byte(haystack, position);
+    let start_byte = text.byte_of(position);
     let mut end = start_byte.saturating_add(needle.len()).min(haystack.len());
     while !haystack.is_char_boundary(end) {
         end -= 1;
     }
-    haystack[..end].rfind(needle).map(|byte| haystack[..byte].chars().count())
+    memchr::memmem::rfind(&haystack.as_bytes()[..end], needle.as_bytes()).map(|byte| text.char_of(byte))
 }
 
 fn string_buffer(byte_len: Option<usize>) -> Result<String, RuntimeError> {
@@ -3093,6 +3101,13 @@ fn execute_primitive_full(
         ObjectEq => Ok(Value::from_bool(this.raw_bits() == argument(args, 0)?.raw_bits())),
         ObjectNe => Ok(Value::from_bool(this.raw_bits() != argument(args, 0)?.raw_bits())),
         ObjectToString | BoolToString | NullToString | NumToString | ListToString | MapToString | RangeToString => {
+            // Integral Nums format on the stack straight into the new String.
+            if let Some(number) = this.as_num() {
+                let mut digits = [0u8; crate::napalm_interpreter::INTEGRAL_DIGITS];
+                if let Some(text) = crate::napalm_interpreter::format_integral_num(number, &mut digits) {
+                    return Ok(context.allocate_bytes(text.as_bytes()));
+                }
+            }
             Ok(context.allocate_string(context.format_value(this)))
         }
         ObjectType => Ok(Value::NULL),
@@ -3183,22 +3198,16 @@ fn execute_primitive_full(
             if let Some(code) = context.string_code_point_fast(this, index) {
                 return Ok(code);
             }
-            let text = context.string_utf8(this)
-                .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
-            let length = string_char_len(text) as i64;
+            let text = receiver_text(context, this)?;
+            let length = text.char_len() as i64;
             let index = if index < 0 { length.saturating_add(index) } else { index };
             Ok(if index >= 0 && index < length {
-                Value::from_num(text.chars().nth(index as usize)
-                    .expect("validated code point index") as u32 as f64)
+                Value::from_num(text.char_at(index as usize) as u32 as f64)
             } else {
                 Value::NULL
             })
         }
-        StringCount => {
-            let text = context.string_utf8(this)
-                .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
-            Ok(Value::from_num(string_char_len(text) as f64))
-        }
+        StringCount => Ok(Value::from_num(receiver_text(context, this)?.char_len() as f64)),
         StringAdd => {
             // Kept as a compatibility fallback for programs compiled against an
             // older core manifest. New programs bind String.+ to the WIR helper
@@ -3239,14 +3248,13 @@ fn execute_primitive_full(
                 });
             }
             let output = {
-                let text = context.string_utf8(this)
-                    .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
-                let len = string_char_len(text);
+                let text = receiver_text(context, this)?;
+                let len = text.char_len();
                 let index = if raw < 0 { len as i64 + raw } else { raw };
                 if index < 0 || index as usize >= len {
                     None
                 } else {
-                    Some(text.chars().nth(index as usize).expect("checked String index").to_string())
+                    Some(text.char_at(index as usize).to_string())
                 }
             };
             match output {
@@ -3262,74 +3270,68 @@ fn execute_primitive_full(
             Ok(Value::from_bool(haystack.contains(needle)))
         }
         StringStartsWith => {
-            let haystack = context.string_utf8(this)
-                .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
+            let text = receiver_text(context, this)?;
             let needle = context.string_utf8(argument(args, 0)?)
                 .ok_or_else(|| RuntimeError::new("argument must be a valid UTF-8 String"))?;
-            let len = string_char_len(haystack);
             let start = if args.len() > 2 {
-                string_clamp_index(integer(argument(args, 1)?, "position")?, len)
+                string_clamp_index(integer(argument(args, 1)?, "position")?, text.char_len())
             } else {
                 0
             };
-            let byte = string_char_to_byte(haystack, start);
-            Ok(Value::from_bool(haystack[byte..].starts_with(needle)))
+            let byte = text.byte_of(start);
+            Ok(Value::from_bool(text.as_str()[byte..].starts_with(needle)))
         }
         StringEndsWith => {
-            let haystack = context.string_utf8(this)
-                .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
+            let text = receiver_text(context, this)?;
             let needle = context.string_utf8(argument(args, 0)?)
                 .ok_or_else(|| RuntimeError::new("argument must be a valid UTF-8 String"))?;
-            let len = string_char_len(haystack);
+            let len = text.char_len();
             let end = if args.len() > 2 {
                 string_clamp_index(integer(argument(args, 1)?, "end position")?, len)
             } else {
                 len
             };
-            let byte = string_char_to_byte(haystack, end);
-            Ok(Value::from_bool(haystack[..byte].ends_with(needle)))
+            let byte = text.byte_of(end);
+            Ok(Value::from_bool(text.as_str()[..byte].ends_with(needle)))
         }
         StringIndexOf => {
-            let haystack = context.string_utf8(this)
-                .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
+            let text = receiver_text(context, this)?;
             let needle = context.string_utf8(argument(args, 0)?)
                 .ok_or_else(|| RuntimeError::new("argument must be a valid UTF-8 String"))?;
-            let len = string_char_len(haystack);
             let start = if args.len() > 2 {
-                string_clamp_index(integer(argument(args, 1)?, "start position")?, len)
+                string_clamp_index(integer(argument(args, 1)?, "start position")?, text.char_len())
             } else {
                 0
             };
             Ok(Value::from_num(
-                string_index_of_chars(haystack, needle, start).map_or(-1.0, |index| index as f64)
+                string_index_of_chars(text, needle, start).map_or(-1.0, |index| index as f64)
             ))
         }
         StringLastIndexOf => {
-            let haystack = context.string_utf8(this)
-                .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
+            let text = receiver_text(context, this)?;
             let needle = context.string_utf8(argument(args, 0)?)
                 .ok_or_else(|| RuntimeError::new("argument must be a valid UTF-8 String"))?;
-            let len = string_char_len(haystack);
+            let len = text.char_len();
             let position = if args.len() > 2 {
                 string_clamp_index(integer(argument(args, 1)?, "position")?, len)
             } else {
                 len
             };
             Ok(Value::from_num(
-                string_last_index_of_chars(haystack, needle, position).map_or(-1.0, |index| index as f64)
+                string_last_index_of_chars(text, needle, position).map_or(-1.0, |index| index as f64)
             ))
         }
         StringPadStart | StringPadEnd => {
             let target = integer(argument(args, 0)?, "target length")?.max(0) as usize;
-            let text = context.string_utf8(this)
-                .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
+            let receiver = receiver_text(context, this)?;
+            let text = receiver.as_str();
             let padding = if args.len() > 2 {
                 context.string_utf8(argument(args, 1)?)
                     .ok_or_else(|| RuntimeError::new("padding must be a valid UTF-8 String"))?
             } else {
                 " "
             };
-            let needed = target.saturating_sub(string_char_len(text));
+            let needed = target.saturating_sub(receiver.char_len());
             if needed == 0 || padding.is_empty() {
                 return Ok(this);
             }
@@ -3376,29 +3378,41 @@ fn execute_primitive_full(
             } else {
                 usize::MAX
             };
-            let text = context.string_utf8(this)
+            // Shared handles keep the (immutable) text readable across the
+            // allocations below; each part is copied once, straight into its
+            // String, and the List (rooted once) owns the parts as they come.
+            let text_bytes = context.string_buffer(this)
                 .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
-            let parts: Vec<String> = if args.len() == 1 {
-                vec![text.to_owned()]
+            let separator_bytes = if args.len() == 1 {
+                None
             } else {
-                let separator = context.string_utf8(argument(args, 0)?)
-                    .ok_or_else(|| RuntimeError::new("separator must be a valid UTF-8 String"))?;
-                if separator.is_empty() {
-                    text.chars().take(limit).map(|ch| ch.to_string()).collect()
-                } else {
-                    text.split(separator).take(limit).map(str::to_owned).collect()
-                }
+                Some(context.string_buffer(argument(args, 0)?)
+                    .ok_or_else(|| RuntimeError::new("separator must be a valid UTF-8 String"))?)
             };
-            // Own the text before managed allocations and keep each new String
-            // rooted until the returned List owns all the parts.
-            let mut roots = Vec::with_capacity(parts.len());
-            let mut values = Vec::with_capacity(parts.len());
-            for part in parts {
-                let value = context.allocate_string(part);
-                roots.push(context.root(value));
-                values.push(value);
+            // SAFETY: `string_buffer` only hands out valid UTF-8.
+            let text = unsafe { std::str::from_utf8_unchecked(&text_bytes) };
+            let list = context.allocate_list(Vec::new());
+            let _list_root = context.root(list);
+            let mut push = |context: &mut HostContext<'_>, part: &str| -> Result<(), RuntimeError> {
+                let value = context.allocate_bytes(part.as_bytes());
+                context.list_push(list, value).map(|_| ())
+            };
+            match separator_bytes.as_deref() {
+                None => push(context, text)?,
+                Some([]) => {
+                    for (index, ch) in text.char_indices().take(limit) {
+                        push(context, &text[index..index + ch.len_utf8()])?;
+                    }
+                }
+                Some(separator) => {
+                    // SAFETY: as above.
+                    let separator = unsafe { std::str::from_utf8_unchecked(separator) };
+                    for part in text.split(separator).take(limit) {
+                        push(context, part)?;
+                    }
+                }
             }
-            Ok(context.allocate_list(values))
+            Ok(list)
         }
         StringReplace | StringReplaceAll => {
             let text = context.string_utf8(this)
@@ -3425,31 +3439,24 @@ fn execute_primitive_full(
             Ok(context.allocate_string(output))
         }
         StringSlice => {
-            let output = {
-                let text = context.string_utf8(this)
-                    .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
-                let len = string_char_len(text);
+            let (buffer, from, to) = {
+                let text = receiver_text(context, this)?;
+                let len = text.char_len();
                 let start = string_relative_index(integer(argument(args, 0)?, "slice start")?, len);
                 let end = if args.len() > 2 {
                     string_relative_index(integer(argument(args, 1)?, "slice end")?, len)
                 } else {
                     len
                 };
-                if end <= start {
-                    String::new()
-                } else {
-                    let from = string_char_to_byte(text, start);
-                    let to = string_char_to_byte(text, end);
-                    text[from..to].to_owned()
-                }
+                let (from, to) = if end <= start { (0, 0) } else { (text.byte_of(start), text.byte_of(end)) };
+                (context.string_buffer(this).expect("valid receiver"), from, to)
             };
-            Ok(context.allocate_string(output))
+            Ok(context.allocate_bytes(&buffer[from..to]))
         }
         StringSubstring => {
-            let output = {
-                let text = context.string_utf8(this)
-                    .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
-                let len = string_char_len(text);
+            let (buffer, from, to) = {
+                let text = receiver_text(context, this)?;
+                let len = text.char_len();
                 let mut start = string_clamp_index(integer(argument(args, 0)?, "substring start")?, len);
                 let mut end = if args.len() > 2 {
                     string_clamp_index(integer(argument(args, 1)?, "substring end")?, len)
@@ -3459,11 +3466,9 @@ fn execute_primitive_full(
                 if start > end {
                     std::mem::swap(&mut start, &mut end);
                 }
-                let from = string_char_to_byte(text, start);
-                let to = string_char_to_byte(text, end);
-                text[from..to].to_owned()
+                (context.string_buffer(this).expect("valid receiver"), text.byte_of(start), text.byte_of(end))
             };
-            Ok(context.allocate_string(output))
+            Ok(context.allocate_bytes(&buffer[from..to]))
         }
         StringTrim | StringTrimStart | StringTrimEnd => {
             let output = {
@@ -3504,22 +3509,23 @@ fn execute_primitive_full(
         }
         StringToString => Ok(this),
         StringIterate => {
-            let len = context.string_utf8(this)
-                .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?
-                .chars()
-                .count();
+            let len = receiver_text(context, this)?.char_len();
             let next = if argument(args,0)?.is_null() { 0 } else { integer(argument(args,0)?, "iterator")? + 1 };
             Ok(if next >= 0 && (next as usize) < len { Value::from_num(next as f64) } else { Value::FALSE })
         }
         StringIteratorValue => {
-            let output = {
-                let text = context.string_utf8(this)
-                    .ok_or_else(|| RuntimeError::new("receiver is not a valid UTF-8 String"))?;
-                let len = string_char_len(text);
-                let index = normalized_index(integer(argument(args,0)?, "iterator")?, len)?;
-                text.chars().nth(index).expect("normalized String iterator").to_string()
+            let code = {
+                let text = receiver_text(context, this)?;
+                let index = normalized_index(integer(argument(args,0)?, "iterator")?, text.char_len())?;
+                text.char_at(index)
             };
-            Ok(context.allocate_string(output))
+            if code.is_ascii() {
+                if let Some(shared) = context.ascii_char_string(code as u8) {
+                    return Ok(shared);
+                }
+            }
+            let mut buffer = [0u8; 4];
+            Ok(context.allocate_string(code.encode_utf8(&mut buffer)))
         }
         StringFromCodePoint => {
             let point = integer(argument(args, 0)?, "code point")?;
@@ -4054,9 +4060,48 @@ mod string_collection_compat_tests {
         assert_eq!(string_char_len(text), 4);
         assert_eq!(string_char_to_byte(text, 3), 3);
         assert_eq!(string_char_to_byte(text, 4), text.len());
-        assert_eq!(string_index_of_chars(text, "é", 0), Some(3));
-        assert_eq!(string_index_of_chars("napalm", "", 999), Some(6));
-        assert_eq!(string_last_index_of_chars("napalm", "a", 6), Some(3));
-        assert_eq!(string_last_index_of_chars("napalm", "a", 2), Some(1));
+        use crate::napalm_interpreter::with_string_text;
+        assert_eq!(with_string_text(text, |t| string_index_of_chars(t, "é", 0)), Some(3));
+        assert_eq!(with_string_text("napalm", |t| string_index_of_chars(t, "", 999)), Some(6));
+        assert_eq!(with_string_text("napalm", |t| string_last_index_of_chars(t, "a", 6)), Some(3));
+        assert_eq!(with_string_text("napalm", |t| string_last_index_of_chars(t, "a", 2)), Some(1));
+    }
+
+    #[test]
+    fn integral_numbers_format_exactly_like_the_float_formatter() {
+        use crate::napalm_interpreter::{format_integral_num, INTEGRAL_DIGITS};
+        let mut buffer = [0u8; INTEGRAL_DIGITS];
+        for value in [0.0, -0.0, 1.0, -1.0, 9.0, 10.0, 99.0, 100.0, 123_456_789.0, -987_654_321.0,
+                      4_294_967_296.0, 9_007_199_254_740_991.0, -9_007_199_254_740_991.0] {
+            assert_eq!(format_integral_num(value, &mut buffer), Some(format!("{value:.0}").as_str()), "{value}");
+        }
+        for value in [0.5, -1.25, 9_007_199_254_740_992.0, 1e300, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(format_integral_num(value, &mut buffer), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn unicode_string_indices_use_the_code_point_index() {
+        use crate::napalm_interpreter::with_string_text;
+        // Long non-ASCII text exercises crumbs, the cursor and byte->index.
+        let chars: Vec<char> = (0..3000).map(|i| ['a', 'ñ', '€', '𝄞'][i % 4]).collect();
+        let text: String = chars.iter().collect();
+        for needle in ["ñ€𝄞a", "𝄞", "a"] {
+            let needle_chars: Vec<char> = needle.chars().collect();
+            let matches_at = |i: usize| chars[i..].starts_with(&needle_chars);
+            for start in [0, 1, 63, 64, 65, 1500, 2999, 3000] {
+                let expected = (start..chars.len()).find(|&i| matches_at(i));
+                assert_eq!(with_string_text(&text, |t| string_index_of_chars(t, needle, start)), expected);
+                let expected_last = (0..=start.min(chars.len() - 1)).rev().find(|&i| matches_at(i));
+                assert_eq!(with_string_text(&text, |t| string_last_index_of_chars(t, needle, start)), expected_last);
+            }
+        }
+        with_string_text(&text, |t| {
+            assert_eq!(t.char_len(), 3000);
+            for i in (0..3000).step_by(97) {
+                assert_eq!(t.char_at(i), text.chars().nth(i).unwrap());
+                assert_eq!(t.char_of(t.byte_of(i)), i);
+            }
+        });
     }
 }

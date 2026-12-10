@@ -919,7 +919,7 @@ impl TraceRecorder<'_> {
                     let kind = match inst.opcode {
                         ListLen => TraceInst::HeapListLen { list: object, exit },
                         MapLen => TraceInst::HeapMapLen { map: object, exit },
-                        _ => TraceInst::HeapStringLen { string: object, exit },
+                        _ => TraceInst::HeapStringLen { string: object, valid_utf8: false, exit },
                     };
                     builder.emit1(kind, TraceType::Int32, TraceRep::Int32)
                 }

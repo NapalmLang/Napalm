@@ -136,3 +136,125 @@ fn napalm_strings_hot_dispatch_and_gc() {
         const result = [total, parts];
     "#, "[800, [-a, é, !]]", true);
 }
+
+#[test]
+fn napalm_strings_long_unicode_text_indexes_by_code_point() {
+    // Long multi-byte text built by appends (one shared buffer): sequential,
+    // reverse and random codePointAt (the code-point index's cursor and
+    // crumbs), slices, subscripts, searches and positioned prefix checks, in
+    // the interpreter and in traces. Expected values come from Node running
+    // the same program (BMP-only, so UTF-16 and code-point indices agree).
+    run_napalm(r#"
+        const unit = 'añb€c中dé';
+        let text = '';
+        for (let i = 0; i < 400; i++) { text = text + unit; }
+        let sum = 0;
+        for (let i = 0; i < text.length; i++) { sum = sum + text.codePointAt(i) * (i % 7 + 1); }
+        let back = 0;
+        for (let i = text.length - 1; i >= 0; i = i - 1) { back = back + text.codePointAt(i) % 97; }
+        let jumps = 0;
+        for (let k = 0; k < 500; k++) { const i = (k * 7919) % text.length; jumps = jumps + text.codePointAt(i) + i; }
+        let slices = 0;
+        for (let i = 0; i + 3 < text.length; i = i + 37) { const piece = text.slice(i, i + 3); slices = slices + piece.codePointAt(2) + piece.length; }
+        let chars = 0;
+        for (let i = 0; i < text.length; i = i + 11) { if (text[i] == '中') { chars = chars + i; } }
+        const result = [text.length, sum, back, jumps, slices, chars, text.indexOf('中dé', 2000), text.lastIndexOf('b€', 1500),
+            text.substring(3199, 3197), text.startsWith('c中', 3196), text.endsWith('añ', 3194), text.slice(1601, 1604)];
+    "#, "[3200, 46830855, 58000, 2631283, 301943, 58212, 2005, 1498, 中d, true, true, ñb€]");
+}
+
+#[test]
+fn napalm_strings_ascii_characters_compare_against_literals_in_traces() {
+    // `s[i] == 'o'`: a subscript character against a one-character literal
+    // (and the literal on the left) compares code points natively; other
+    // right-hand sides (longer, empty, non-ASCII) must keep exact semantics.
+    run_napalm_checked(r#"
+        const text = 'the quick brown fox jumps over the lazy dog '.repeat(20);
+        const others = ['o', 'oo', '', 'ó', 'x'];
+        let hits = 0;
+        let mixed = 0;
+        for (let i = 0; i < text.length; i++) {
+            if (text[i] == 'o') { hits = hits + 1; }
+            if ('e' != text[i]) { hits = hits + 0; } else { hits = hits + 100; }
+            if (text[i] == others[i % 5]) { mixed = mixed + 1; }
+        }
+        const result = [hits, mixed];
+    "#, "[6080, 20]", true);
+}
+
+/// Compiles `source` with the same front end and pipeline as `run_napalm`.
+fn string_test_program(source: &str) -> (BytecodeProgram, FuncId, BuiltinManifest) {
+    let parsed = crate::napalm_front_main::parse("strings.napalm", source);
+    assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
+    let mut hir = Program::new();
+    let manifest = napalm_builtin::install_hir_builtins(&mut hir);
+    let lowered = lower_module(&mut hir, "strings.napalm", source, "test", &parsed.module);
+    assert!(!lowered.has_errors(), "{:?}", lowered.diagnostics);
+    let entry = lowered.lowered.unwrap().entry;
+    (compile_program(&mut hir).unwrap(), entry, manifest)
+}
+
+#[test]
+fn napalm_string_appends_account_external_memory_once() {
+    // Views appended in place share one buffer. Each String reports to the GC
+    // only the native memory it allocated itself, so the reports of a whole
+    // `s = s + x` chain add up to roughly what was really allocated. Reporting
+    // every view's full length summed to O(n^2) (for 300000 appends of 8 bytes
+    // ~3.6e11 bytes), which forced a full collection every few appends.
+    let piece = NapalmString::new("abcdefgh");
+    let mut current = NapalmString::new("");
+    let mut reported = 0usize;
+    for _ in 0..20_000 {
+        current = NapalmString::concat(&current, &piece);
+        reported += current.external_bytes();
+    }
+    let length = current.len();
+    assert_eq!(length, 160_000);
+    // Geometric growth (x1.5): the capacities sum to ~3x the last one, which
+    // is at most 1.5x the final length. Per-view reporting gave ~1.6e9 here.
+    assert!(reported <= 5 * length, "reported {reported} bytes for a {length}-byte String");
+
+    // And the loop itself, interpreted and in traces.
+    let (program, entry, manifest) = string_test_program(r#"
+        let s = '';
+        for (let i = 0; i < 300000; i++) { s = s + 'abcdefgh'; }
+        const result = s.length;
+    "#);
+    for jit in [false, true] {
+        let mut vm = source_vm(&program, &manifest);
+        if !jit { vm.set_jit_options(None); }
+        vm.run_module(entry).unwrap();
+        assert_eq!(source_result(&vm), 2_400_000.0, "jit={jit}");
+    }
+}
+
+#[test]
+fn napalm_invalid_utf8_strings_never_take_valid_text_fast_paths() {
+    let (program, _entry, manifest) = string_test_program("const result = 0;");
+    let mut vm = source_vm(&program, &manifest);
+    // A stray byte counts as one code point, so code points == bytes, yet the
+    // text is not valid: the valid-text views (and the code-point index) never
+    // serve it. ASCII bytes keep their byte-wise answers; the stray byte
+    // defers to the general path, which reports the UTF-8 error.
+    let invalid = vm.heap.alloc(HeapObject::String(NapalmString::new(&b"ab\xFFc"[..])));
+    let valid = vm.heap.alloc(HeapObject::String(NapalmString::new("añb")));
+    let context = HostContext { heap: &mut vm.heap };
+    assert!(context.string_text(invalid).is_none());
+    assert!(context.string_utf8(invalid).is_none());
+    assert!(context.string_buffer(invalid).is_none());
+    assert_eq!(context.string_code_point_fast(invalid, 0).and_then(|v| v.as_num()), Some(97.0));
+    assert_eq!(context.string_code_point_fast(invalid, 2).map(Value::raw_bits), None);
+    assert_eq!(context.string_code_point_fast(valid, 1).and_then(|v| v.as_num()), Some('ñ' as u32 as f64));
+    assert_eq!(context.string_text(valid).map(|t| (t.char_len(), t.byte_of(2), t.char_of(3))), Some((3, 3, 2)));
+
+    // Validity composes across appends, except at a seam that splits (and
+    // here repairs) a multi-byte sequence.
+    let head = NapalmString::new(&b"x\xC3"[..]);
+    let tail = NapalmString::new(&b"\xA9y"[..]);
+    assert!(!head.is_valid_utf8() && !tail.is_valid_utf8());
+    let joined = NapalmString::concat(&head, &tail);
+    assert!(joined.is_valid_utf8());
+    assert_eq!((joined.code_points, joined.utf8()), (3, Some("xéy")));
+    let broken = NapalmString::concat(&NapalmString::new("ok"), &tail);
+    assert!(!broken.is_valid_utf8());
+}

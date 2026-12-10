@@ -15,6 +15,7 @@ ariadne = "0.6" # For painting nice error logs
 logos = "0.16.1" # Create ridiculously fast and easy tokenizers
 
 smallvec = { version = "1.16.6", features = ["serde", "union"] } # Inline-first vectors; `union` keeps them Vec-sized
+memchr = "2.8.3" # SIMD substring search for String indexOf/lastIndexOf
 serde = { version = "1.0.229", features = ["derive"] } # Serialization and deserialization framework for Rust
 serde_json = "1.0.154" # Canonical HIR snapshots for the --build fixed point
 ahash = "0.8.15" # Portable fallback for the runtime hasher

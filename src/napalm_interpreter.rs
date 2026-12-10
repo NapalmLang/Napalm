@@ -49,6 +49,8 @@ use self::napalm_ffi::{
     FfiFunction, FfiLibrary, FfiRuntime, FfiSignature, FfiType, NativeArg as FfiNativeArg,
     NativeResult as FfiNativeResult,
 };
+#[path = "napalm_string_index.rs"]
+pub(crate) mod string_index;
 #[path = "napalm_fetch.rs"]
 mod fetch_backend;
 #[path = "napalm_http.rs"]
@@ -1065,6 +1067,9 @@ struct StrHeader {
     refs: AtomicUsize,
     tip: AtomicUsize,
     cap: usize,
+    /// Lazily built code-point index (see `napalm_string_index`), shared by
+    /// every valid view of this buffer. Null until a non-ASCII view needs it.
+    index: AtomicPtr<string_index::StrIndex>,
 }
 
 pub(crate) struct StrBytes {
@@ -1107,6 +1112,7 @@ impl StrBytes {
                 refs: AtomicUsize::new(1),
                 tip: AtomicUsize::new(len),
                 cap,
+                index: AtomicPtr::new(std::ptr::null_mut()),
             });
             let mut cursor = Self::data(header);
             for part in parts {
@@ -1137,6 +1143,45 @@ impl StrBytes {
         header.refs.fetch_add(1, Ordering::Relaxed);
         Some(Self { header: self.header, len: end })
     }
+
+    /// Bytes this buffer has room for (what its allocation costs).
+    #[inline(always)]
+    fn capacity(&self) -> usize { unsafe { self.header.as_ref() }.cap }
+
+    /// The buffer's code-point index, created on first use.
+    #[inline]
+    fn index(&self) -> &string_index::StrIndex {
+        // SAFETY: `self` keeps the buffer (and so its index) alive.
+        unsafe { Self::header_index(self.header) }
+    }
+
+    /// The code-point index of the buffer behind `header`, created on first use.
+    ///
+    /// # Safety
+    /// The buffer must stay alive for `'a`.
+    #[inline]
+    unsafe fn header_index<'a>(header: std::ptr::NonNull<StrHeader>) -> &'a string_index::StrIndex {
+        let header = unsafe { header.as_ref() };
+        let existing = header.index.load(Ordering::Acquire);
+        if !existing.is_null() {
+            // SAFETY: published once, freed only with the buffer.
+            return unsafe { &*existing };
+        }
+        Self::create_index(header)
+    }
+
+    #[cold]
+    fn create_index(header: &StrHeader) -> &string_index::StrIndex {
+        let fresh = Box::into_raw(Box::new(string_index::StrIndex::new()));
+        match header.index.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => unsafe { &*fresh },
+            Err(winner) => {
+                // SAFETY: `fresh` was never shared.
+                drop(unsafe { Box::from_raw(fresh) });
+                unsafe { &*winner }
+            }
+        }
+    }
 }
 
 impl Clone for StrBytes {
@@ -1158,6 +1203,11 @@ impl Drop for StrBytes {
             return;
         }
         std::sync::atomic::fence(Ordering::Acquire);
+        let index = header.index.load(Ordering::Relaxed);
+        if !index.is_null() {
+            // SAFETY: created by `create_index`; this is the last reference.
+            drop(unsafe { Box::from_raw(index) });
+        }
         let layout = Self::layout(header.cap);
         // SAFETY: last reference; allocated by `from_parts` with this layout.
         unsafe { std::alloc::dealloc(self.header.as_ptr().cast::<u8>(), layout) };
@@ -1221,15 +1271,48 @@ impl From<Box<[u8]>> for StrBytes {
 /// carry their interned [`Name`]. Runtime-built strings (concatenation, fetch,
 /// loops, temporaries) never do; if one is used as an object key, the shape
 /// stores an interned copy of the key instead.
+///
+/// `meta` packs two facts fixed at creation: whether the bytes are valid UTF-8
+/// (so `utf8()` never re-validates) and how many bytes of native memory this
+/// String itself allocated. The latter is what it reports to the GC as
+/// external memory: views that share a buffer (in-place appends, clones) only
+/// count what they added, so the total matches what was really allocated.
 #[derive(Debug)]
 pub struct NapalmString {
     bytes: StrBytes,
     hash: AtomicU64,
     code_points: usize,
     name: Option<Name>,
+    meta: u32,
+}
+
+/// `NapalmString::meta` bit: the bytes are not valid UTF-8.
+const STRING_INVALID_UTF8: u32 = 1 << 31;
+/// `NapalmString::meta` bits: native bytes this String allocated (saturating).
+const STRING_OWNED_MASK: u32 = !STRING_INVALID_UTF8;
+/// Smallest String buffer reported to the GC as external memory.
+const STRING_EXTERNAL_MIN: usize = 256;
+
+#[inline(always)]
+fn string_meta(owned_bytes: usize, valid: bool) -> u32 {
+    owned_bytes.min(STRING_OWNED_MASK as usize) as u32 | if valid { 0 } else { STRING_INVALID_UTF8 }
+}
+
+/// Code-point count and UTF-8 validity of `bytes`, in one pass for ASCII and
+/// valid text. Invalid text counts with Napalm's byte-wise decoding rules.
+#[inline]
+fn analyze_string_bytes(bytes: &[u8]) -> (usize, bool) {
+    if bytes.is_ascii() {
+        return (bytes.len(), true);
+    }
+    if std::str::from_utf8(bytes).is_ok() {
+        return (string_index::count_leads(bytes), true);
+    }
+    (napalm_code_point_count(bytes), false)
 }
 
 impl Clone for NapalmString {
+    /// The clone shares the buffer, so it owns none of its memory.
     #[inline]
     fn clone(&self) -> Self {
         Self {
@@ -1237,6 +1320,7 @@ impl Clone for NapalmString {
             hash: AtomicU64::new(self.hash.load(Ordering::Relaxed)),
             code_points: self.code_points,
             name: self.name,
+            meta: self.meta & STRING_INVALID_UTF8,
         }
     }
 }
@@ -1245,31 +1329,82 @@ impl NapalmString {
     #[inline]
     fn new(bytes: impl Into<StrBytes>) -> Self {
         let bytes = bytes.into();
-        let code_points = napalm_code_point_count(bytes.as_ref());
-        Self { bytes, hash: AtomicU64::new(0), code_points, name: None }
+        let (code_points, valid) = analyze_string_bytes(bytes.as_ref());
+        let meta = string_meta(bytes.capacity(), valid);
+        Self { bytes, hash: AtomicU64::new(0), code_points, name: None, meta }
     }
 
     /// A String for script text: reuses the interned content hash.
     #[inline]
     fn interned(name: Name) -> Self {
         let bytes = name.as_bytes();
+        let (code_points, valid) = analyze_string_bytes(bytes);
         Self {
             bytes: StrBytes::copy_from(bytes),
             hash: AtomicU64::new(name.content_hash()),
-            code_points: napalm_code_point_count(bytes),
+            code_points,
             name: Some(name),
+            meta: string_meta(bytes.len(), valid),
         }
     }
 
     /// A String value for a Map key: shares the key's bytes and interned name.
     #[inline]
     fn from_map_key(key: &MapStringKey) -> Self {
+        let (code_points, valid) = analyze_string_bytes(key.bytes.as_ref());
         Self {
             bytes: key.bytes.clone(),
             hash: AtomicU64::new(key.name.map_or(0, |name| name.content_hash())),
-            code_points: napalm_code_point_count(key.bytes.as_ref()),
+            code_points,
             name: key.name,
+            meta: string_meta(0, valid),
         }
+    }
+
+    /// Native bytes this String allocated, as reported to the GC. Buffers
+    /// under `STRING_EXTERNAL_MIN` are not reported: memory proportional to the
+    /// number of objects is already bounded by ordinary collections, and each
+    /// report costs global atomics on the allocation path. External pressure
+    /// is for buffers that dwarf their small owners.
+    #[inline(always)]
+    fn external_bytes(&self) -> usize {
+        let owned = (self.meta & STRING_OWNED_MASK) as usize;
+        if owned >= STRING_EXTERNAL_MIN { owned } else { 0 }
+    }
+
+    #[inline(always)]
+    fn is_valid_utf8(&self) -> bool { self.meta & STRING_INVALID_UTF8 == 0 }
+
+    /// Every code point is one byte, so code-point and byte indices coincide.
+    #[inline(always)]
+    fn is_ascii(&self) -> bool { self.code_points == self.bytes.len() }
+
+    /// The text as `&str` in O(1), or `None` when it is not valid UTF-8.
+    #[inline(always)]
+    fn utf8(&self) -> Option<&str> {
+        // SAFETY: validity was established when these exact bytes were built.
+        self.is_valid_utf8().then(|| unsafe { std::str::from_utf8_unchecked(self.bytes.as_ref()) })
+    }
+
+    /// Byte offset of code point `index` (clamped to the end) of valid text:
+    /// O(1) for ASCII, and through the buffer's code-point index otherwise.
+    #[inline]
+    fn byte_offset(&self, index: usize) -> usize {
+        debug_assert!(self.is_valid_utf8());
+        if self.is_ascii() {
+            return index.min(self.bytes.len());
+        }
+        self.bytes.index().byte_offset(self.bytes.as_ref(), self.code_points, index)
+    }
+
+    /// Code-point index of byte offset `byte` (a code point boundary) of valid text.
+    #[inline]
+    fn code_point_at_byte(&self, byte: usize) -> usize {
+        debug_assert!(self.is_valid_utf8());
+        if self.is_ascii() {
+            return byte;
+        }
+        self.bytes.index().code_point_at_byte(self.bytes.as_ref(), byte)
     }
 
     /// The content hash (`fast_hash_bytes`), computed once on demand.
@@ -1292,6 +1427,20 @@ impl NapalmString {
     #[inline(always)]
     fn name(&self) -> Option<Name> { self.name }
 
+    /// Byte equality, using only hashes already cached as a quick reject.
+    #[inline]
+    fn same_text(&self, other: &NapalmString) -> bool {
+        let (a, b) = (self.bytes.as_ref(), other.bytes.as_ref());
+        if a.len() != b.len() {
+            return false;
+        }
+        let (x, y) = (self.hash.load(Ordering::Relaxed), other.hash.load(Ordering::Relaxed));
+        if x != 0 && y != 0 && x != y {
+            return false;
+        }
+        a == b
+    }
+
     #[inline(always)]
     fn probe(&self) -> StrProbe<'_> {
         StrProbe { bytes: self.bytes.as_ref(), hash: key_hash(self.hash()), name: self.name() }
@@ -1311,11 +1460,18 @@ impl NapalmString {
             return NapalmString { name: None, ..right.clone() };
         }
         let (a, b): (&[u8], &[u8]) = (left.bytes.as_ref(), right.bytes.as_ref());
-        let bytes = left.bytes.try_append(b).unwrap_or_else(|| {
-            let total = a.len() + b.len();
-            let cap = if total >= 64 { total + total / 2 } else { total };
-            StrBytes::from_parts(&[a, b], cap)
-        });
+        // An in-place append writes into capacity the buffer's creator already
+        // accounted for; a fresh buffer is owned (and accounted) by this String.
+        let (bytes, owned) = match left.bytes.try_append(b) {
+            Some(bytes) => (bytes, 0),
+            None => {
+                let total = a.len() + b.len();
+                let cap = if total >= 64 { total + total / 2 } else { total };
+                let bytes = StrBytes::from_parts(&[a, b], cap);
+                let owned = bytes.capacity();
+                (bytes, owned)
+            }
+        };
         let tail_complete = (a.len().saturating_sub(3)..a.len()).all(|index| {
             let needed = match a[index] {
                 0xC2..=0xDF => 2,
@@ -1325,13 +1481,125 @@ impl NapalmString {
             };
             index + needed <= a.len()
         });
-        let code_points = if tail_complete {
-            left.code_points + right.code_points
+        // A complete tail cannot combine with `right`'s first bytes, so both the
+        // count and validity compose; otherwise the seam may repair (or break)
+        // a sequence and the whole text is analyzed again.
+        let (code_points, valid) = if tail_complete {
+            (left.code_points + right.code_points, left.is_valid_utf8() && right.is_valid_utf8())
         } else {
-            napalm_code_point_count(bytes.as_ref())
+            analyze_string_bytes(bytes.as_ref())
         };
-        NapalmString { bytes, hash: AtomicU64::new(0), code_points, name: None }
+        NapalmString { bytes, hash: AtomicU64::new(0), code_points, name: None, meta: string_meta(owned, valid) }
     }
+}
+
+/// Borrowed view of a valid UTF-8 String for host primitives. Lengths and
+/// positions are in code points (Napalm's String index unit); conversions to
+/// byte offsets are O(1) for ASCII and go through the buffer's code-point
+/// index otherwise, never through a linear `chars()` walk.
+#[derive(Clone, Copy)]
+pub struct StringText<'a> {
+    string: &'a NapalmString,
+}
+
+impl<'a> StringText<'a> {
+    #[inline(always)]
+    pub fn as_str(self) -> &'a str {
+        // SAFETY: only built for valid UTF-8 Strings.
+        unsafe { std::str::from_utf8_unchecked(self.string.bytes.as_ref()) }
+    }
+
+    /// Length in code points, O(1).
+    #[inline(always)]
+    pub fn char_len(self) -> usize { self.string.code_points }
+
+    #[inline(always)]
+    pub fn is_ascii(self) -> bool { self.string.is_ascii() }
+
+    /// Byte offset of code point `index`, clamped to the end of the text.
+    #[inline(always)]
+    pub fn byte_of(self, index: usize) -> usize { self.string.byte_offset(index) }
+
+    /// Code-point index of byte offset `byte`, which must be a char boundary.
+    #[inline(always)]
+    pub fn char_of(self, byte: usize) -> usize { self.string.code_point_at_byte(byte) }
+
+    /// The code point at code-point index `index` (`index < char_len`).
+    #[inline]
+    pub fn char_at(self, index: usize) -> char {
+        let text = self.as_str();
+        let byte = self.byte_of(index);
+        text[byte..].chars().next().expect("code point index within the String")
+    }
+}
+
+/// Buffer size for [`format_integral_num`]: a sign and 16 digits.
+pub(crate) const INTEGRAL_DIGITS: usize = 24;
+
+/// The display form of an exactly representable integral Num (|v| < 2^53),
+/// written into `buffer` without the float formatter; `None` otherwise.
+/// Matches `format!("{v:.0}")` exactly, including `-0`.
+#[inline]
+pub(crate) fn format_integral_num(value: f64, buffer: &mut [u8; INTEGRAL_DIGITS]) -> Option<&str> {
+    const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if !(value.abs() < EXACT) || value.fract() != 0.0 {
+        return None;
+    }
+    let negative = value.is_sign_negative();
+    let mut magnitude = value.abs() as u64;
+    let mut start = buffer.len();
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if negative {
+        start -= 1;
+        buffer[start] = b'-';
+    }
+    // SAFETY: ASCII digits and an optional '-'.
+    Some(unsafe { std::str::from_utf8_unchecked(&buffer[start..]) })
+}
+
+/// Trace JIT helper: the code point at code-point `index` of the valid UTF-8
+/// String whose bytes (`byte_len` of them, `code_points` code points) start at
+/// `data` (a String sidecar's data pointer). Pure: it touches only the
+/// buffer's thread-safe code-point index, never the managed heap.
+///
+/// # Safety
+/// `data` must be the data pointer of a live, valid UTF-8 String view of
+/// exactly `byte_len` bytes and `code_points` code points, kept alive by the
+/// caller for the call, and `index < code_points`.
+pub(crate) unsafe extern "C" fn native_string_char_at(
+    data: *const u8,
+    byte_len: usize,
+    code_points: usize,
+    index: usize,
+) -> i32 {
+    debug_assert!(index < code_points);
+    let bytes = unsafe { std::slice::from_raw_parts(data, byte_len) };
+    let byte = if code_points == byte_len {
+        index
+    } else {
+        // SAFETY: String data pointers sit right after their buffer header.
+        let header = unsafe {
+            std::ptr::NonNull::new_unchecked(data.sub(std::mem::size_of::<StrHeader>()) as *mut StrHeader)
+        };
+        let index_table = unsafe { StrBytes::header_index(header) };
+        index_table.byte_offset(bytes, code_points, index)
+    };
+    decode_napalm_code_point(bytes, byte).0 as i32
+}
+
+/// Runs `f` over a temporary String built from `text` (unit tests of host
+/// primitives that take a [`StringText`]).
+#[cfg(test)]
+pub(crate) fn with_string_text<R>(text: &str, f: impl FnOnce(StringText<'_>) -> R) -> R {
+    let string = NapalmString::new(text);
+    f(StringText { string: &string })
 }
 
 /// Map/shape keys keep the low 32 bits of the content hash, so that hash plus
@@ -3913,7 +4181,11 @@ impl HandleTable {
                 TraceHeapKind::String,
                 bytes.as_ptr() as usize,
                 bytes.code_points,
-                bytes.len().min(crate::napalm_tracing_jit::TRACE_HEAP_METADATA_MAX as usize) as u32,
+                if bytes.is_valid_utf8() {
+                    bytes.len().min(crate::napalm_tracing_jit::TRACE_STRING_BYTES_SATURATED as usize) as u32
+                } else {
+                    crate::napalm_tracing_jit::TRACE_STRING_INVALID_UTF8
+                },
             ),
             HeapObject::List(values) => (
                 TraceHeapKind::List,
@@ -4528,7 +4800,7 @@ fn promise_state_external_bytes(state: &PromiseState) -> usize {
 #[inline]
 fn external_bytes_for(object: &HeapObject) -> usize {
     match object {
-        HeapObject::String(bytes) => bytes.len(),
+        HeapObject::String(string) => string.external_bytes(),
         HeapObject::Bytes(bytes) => bytes.len(),
         HeapObject::ByteBuffer(buffer) => buffer.capacity(),
         HeapObject::FileInfo(info) => std::mem::size_of::<fs_vm::NapalmFileInfo>() + info.external_bytes(),
@@ -6270,8 +6542,10 @@ impl HostContext<'_> {
     }
 
     /// String content equality; `None` unless both values are Strings. Two
-    /// interned Strings (script text, object keys) compare by id; otherwise the
-    /// cached hashes reject most mismatches before the bytes are touched.
+    /// interned Strings (script text, object keys) compare by id; otherwise
+    /// lengths, then hashes that are *already* cached, reject mismatches before
+    /// the bytes are compared. A hash is never computed just for this: hashing
+    /// reads every byte, which costs at least as much as comparing them.
     #[inline]
     pub fn strings_equal(&self, left: Value, right: Value) -> Option<bool> {
         if left.raw_bits() == right.raw_bits() {
@@ -6280,14 +6554,16 @@ impl HostContext<'_> {
         match (self.heap.get(left), self.heap.get(right)) {
             (Some(HeapObject::String(a)), Some(HeapObject::String(b))) => Some(match (a.name(), b.name()) {
                 (Some(x), Some(y)) => x == y,
-                _ => a.hash() == b.hash() && a.as_ref() == b.as_ref(),
+                _ => a.same_text(b),
             }),
             _ => None,
         }
     }
 
-    /// The bytes of a String whose code points are all ASCII, in O(1): the
-    /// cached code-point count equals the byte length exactly then.
+    /// The bytes of a String whose code points are all one byte, in O(1): the
+    /// cached code-point count equals the byte length exactly then. Besides
+    /// ASCII this includes invalid text made of stray bytes, which the byte-wise
+    /// `[]` semantics deliberately index one byte per position.
     pub fn ascii_string_bytes(&self, value: Value) -> Option<&[u8]> {
         match self.heap.get(value) {
             Some(HeapObject::String(string)) if string.code_points == string.as_ref().len() => Some(string.as_ref()),
@@ -6299,24 +6575,59 @@ impl HostContext<'_> {
     /// String is one byte (the cached code-point count equals the byte
     /// length) and the addressed byte is ASCII; `None` defers to the general
     /// path (multi-byte text, or a stray byte that must keep its UTF-8 error).
+    /// Valid multi-byte text resolves through the buffer's code-point index.
     #[inline]
     pub fn string_code_point_fast(&self, value: Value, index: i64) -> Option<Value> {
         let Some(HeapObject::String(string)) = self.heap.get(value) else { return None; };
         let bytes = string.as_ref();
-        if string.code_points != bytes.len() { return None; }
+        if string.code_points != bytes.len() {
+            if !string.is_valid_utf8() { return None; }
+            let len = string.code_points as i64;
+            let index = if index < 0 { len.saturating_add(index) } else { index };
+            if index < 0 || index >= len { return Some(Value::NULL); }
+            let code = StringText { string }.char_at(index as usize);
+            return Some(Value::from_num(code as u32 as f64));
+        }
         let len = bytes.len() as i64;
         let index = if index < 0 { len.saturating_add(index) } else { index };
         if index < 0 || index >= len {
             // Out of range is null on the general path too, unless the text is
             // not valid UTF-8 (which only the general path diagnoses).
-            return bytes.is_ascii().then_some(Value::NULL);
+            return string.is_valid_utf8().then_some(Value::NULL);
         }
         let byte = bytes[index as usize];
         (byte < 0x80).then(|| Value::from_num(byte as f64))
     }
 
+    /// The String's text, or `None` for non-Strings and invalid UTF-8. O(1):
+    /// validity is recorded when a String is built.
+    #[inline]
     pub fn string_utf8(&self, value: Value) -> Option<&str> {
-        std::str::from_utf8(self.string_bytes(value)?).ok()
+        match self.heap.get(value) {
+            Some(HeapObject::String(string)) => string.utf8(),
+            _ => None,
+        }
+    }
+
+    /// A shared handle on a valid UTF-8 String's bytes that outlives borrows
+    /// of the context, so a primitive can keep reading the text while it
+    /// allocates. `None` for non-Strings and invalid UTF-8.
+    #[inline]
+    pub(crate) fn string_buffer(&self, value: Value) -> Option<StrBytes> {
+        match self.heap.get(value) {
+            Some(HeapObject::String(string)) if string.is_valid_utf8() => Some(string.bytes.clone()),
+            _ => None,
+        }
+    }
+
+    /// A valid UTF-8 String with O(1) code-point length and fast code-point
+    /// to byte conversions; `None` for non-Strings and invalid UTF-8.
+    #[inline]
+    pub fn string_text(&self, value: Value) -> Option<StringText<'_>> {
+        match self.heap.get(value) {
+            Some(HeapObject::String(string)) if string.is_valid_utf8() => Some(StringText { string }),
+            _ => None,
+        }
     }
 
     pub fn foreign_bytes(&self, value: Value) -> Option<&[u8]> {
@@ -6783,6 +7094,8 @@ impl HostContext<'_> {
         if value.is_null() { out.push_str("null"); return; }
         if let Some(value) = value.as_bool() { out.push_str(if value { "true" } else { "false" }); return; }
         if let Some(value) = value.as_num() {
+            let mut digits = [0u8; INTEGRAL_DIGITS];
+            if let Some(text) = format_integral_num(value, &mut digits) { out.push_str(text); return; }
             if value.fract() == 0.0 && value.is_finite() { let _ = write!(out, "{value:.0}"); return; }
             let _ = write!(out, "{value}");
             return;
@@ -7001,6 +7314,16 @@ impl HostContext<'_> {
             StringCodePointAt => self.string_code_point_fast(this, exact_integer(args[0])?),
             StringSubscript => {
                 let raw = exact_integer(args[0])?;
+                if self.ascii_string_bytes(this).is_none() {
+                    // Valid multi-byte text: through the code-point index.
+                    let text = self.string_text(this)?;
+                    let len = text.char_len() as i64;
+                    let index = if raw < 0 { len + raw } else { raw };
+                    if index < 0 || index >= len { return Some(Value::NULL); }
+                    let mut buffer = [0u8; 4];
+                    let width = text.char_at(index as usize).encode_utf8(&mut buffer).len();
+                    return Some(self.allocate_bytes(&buffer[..width]));
+                }
                 let byte = self.ascii_string_bytes(this).map(|bytes| {
                     let len = bytes.len() as i64;
                     let index = if raw < 0 { len + raw } else { raw };
@@ -21609,7 +21932,7 @@ fn normalize_byte_index(index: i32, len: usize, allow_end: bool) -> Option<usize
 }
 
 unsafe fn h_string_len(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));match vm.heap.get(string){Some(HeapObject::String(s))=>{vm.set_reg(op.a,i32_word(s.code_points as i32));vm.advance(op)},_=>vm.fail_at(op,"StringLen operand is not string")};dispatch_next!(vm)}
-unsafe fn h_string_concat(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let left=Value::from_word(vm.reg(op.b));let right=Value::from_word(vm.reg(op.c));let (a,b)=match(vm.heap.get(left),vm.heap.get(right)){(Some(HeapObject::String(a)),Some(HeapObject::String(b)))=>(a.clone(),b.clone()),_=>{vm.fail_at(op,"StringConcat operands must be strings");return;}};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::String(NapalmString::concat(&a,&b)));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
+unsafe fn h_string_concat(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let left=Value::from_word(vm.reg(op.b));let right=Value::from_word(vm.reg(op.c));let joined=match(vm.heap.get(left),vm.heap.get(right)){(Some(HeapObject::String(a)),Some(HeapObject::String(b)))=>NapalmString::concat(a,b),_=>{vm.fail_at(op,"StringConcat operands must be strings");return;}};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::String(joined));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
 unsafe fn h_string_slice(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));let start=word_i32(vm.reg(op.c));let count=word_i32(vm.reg(op.x as u8));if count<0{vm.fail_at(op,"negative string slice length");return;}let source=match vm.heap.get(string){Some(HeapObject::String(s))=>s.clone(),_=>{vm.fail_at(op,"StringSlice operand is not string");return;}};let Some(begin)=normalize_byte_index(start,source.len(),true)else{vm.fail_at(op,"string byte offset out of bounds");return;};let Some(end)=begin.checked_add(count as usize).filter(|end|*end<=source.len())else{vm.fail_at(op,"string slice out of bounds");return;};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::String(NapalmString::new(StrBytes::from(&source[begin..end]))));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
 unsafe fn h_string_code_point_at(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));let index=word_i32(vm.reg(op.c));let code=match vm.heap.get(string){Some(HeapObject::String(bytes))=>normalize_byte_index(index,bytes.len(),false).map(|i|decode_napalm_code_point(bytes.as_ref(),i).0 as i32),_=>None};match code{Some(c)=>{vm.set_reg(op.a,i32_word(c));vm.advance(op)},None=>vm.fail_at(op,"string byte offset out of bounds")};dispatch_next!(vm)}
 unsafe fn h_make_range(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let from=Value::from_word(vm.reg(op.b)).as_num();let to=Value::from_word(vm.reg(op.c)).as_num();let(Some(from),Some(to))=(from,to)else{vm.fail_at(op,"range endpoints must be numbers");return;};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::Range{from,to,inclusive:op.x!=0});vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
@@ -21881,6 +22204,10 @@ impl TraceRuntime for Interpreter<'_> {
     }
 
     fn trace_method_epoch(&self) -> u64 { self.method_epoch }
+
+    fn trace_string_concat_helper(&self) -> Option<crate::napalm_tracing_jit::NativeStringConcatFn> {
+        Some(trace_string_concat)
+    }
 
     fn trace_new_object_helper(&self) -> Option<crate::napalm_tracing_jit::NativeNewObjectFn> {
         Some(trace_new_object)
@@ -22979,8 +23306,15 @@ impl TraceRuntime for Interpreter<'_> {
     fn trace_string_is_ascii(&self, value: RegisterWord) -> bool {
         matches!(
             self.heap.get(Value::from_word(value)),
-            Some(HeapObject::String(bytes)) if bytes.as_ref().is_ascii()
+            Some(HeapObject::String(string)) if string.is_valid_utf8() && string.is_ascii()
         )
+    }
+
+    fn trace_string_len(&self, value: RegisterWord) -> Option<usize> {
+        match self.heap.get(Value::from_word(value)) {
+            Some(HeapObject::String(string)) => Some(string.code_points),
+            _ => None,
+        }
     }
 
     fn trace_has_contract(&self, value: RegisterWord) -> bool {
@@ -23698,6 +24032,59 @@ thread_local! {
     static FORCE_NEW_OBJECT_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// One `ManagedObject` range from the TLAB for native trace helpers: the bump
+/// fast path, else a TLAB refill, both without a safepoint. `None` when only a
+/// collection could satisfy it (the caller then side-exits). A reservation
+/// must always become an object.
+#[inline]
+fn reserve_managed_without_safepoint(vm: &mut Interpreter<'_>) -> Option<usize> {
+    let fast = vm.heap.inline_map_fast_allocation_info()?;
+    if fast.cursor.is_null() || fast.limit.is_null() || !fast.alignment.is_power_of_two() {
+        return None;
+    }
+    let cursor = unsafe { *fast.cursor };
+    let limit = unsafe { *fast.limit };
+    let bumped = cursor.checked_add(fast.alignment - 1).and_then(|biased| {
+        let address = biased & !(fast.alignment - 1);
+        let end = address.checked_add(fast.bytes)?;
+        (cursor != 0 && end <= limit).then_some((address, end))
+    });
+    match bumped {
+        Some((address, end)) => {
+            unsafe { *fast.cursor = end };
+            Some(address)
+        }
+        // The TLAB is exhausted: refill it from the space, still without a
+        // safepoint. Only a heap that needs a collection makes the caller
+        // fall back to the VM (once per GC cycle rather than per TLAB).
+        None => vm.heap.reserve_object_without_safepoint(),
+    }
+}
+
+/// `TraceActivation::string_concat` (see `TraceInst::StringConcat`): `left +
+/// right` of two Strings as a new String committed into a TLAB range. Never
+/// reaches a safepoint: non-String operands, or a heap that needs a
+/// collection, return 0 and the trace side-exits, replaying the bytecode.
+unsafe extern "C" fn trace_string_concat(runtime: *mut std::ffi::c_void, left: u64, right: u64) -> u64 {
+    let vm = unsafe { &mut *(runtime as *mut Interpreter<'_>) };
+    #[cfg(test)]
+    if FORCE_NEW_OBJECT_FAILURE.with(std::cell::Cell::get) {
+        return 0;
+    }
+    if vm.gate.run_state != RunState::Running || vm.heap.needs_handle_collection() {
+        return 0;
+    }
+    let (left, right) = (Value::from_word(RegisterWord(left)), Value::from_word(RegisterWord(right)));
+    let joined = match (vm.heap.get(left), vm.heap.get(right)) {
+        (Some(HeapObject::String(a)), Some(HeapObject::String(b))) => NapalmString::concat(a, b),
+        _ => return 0,
+    };
+    // Dropping `joined` on failure is harmless: at worst an in-place append
+    // left some unused bytes past the buffer's last view.
+    let Some(address) = reserve_managed_without_safepoint(vm) else { return 0 };
+    unsafe { vm.heap.alloc_reserved_managed(address, HeapObject::String(joined)) }.raw_bits()
+}
+
 /// `TraceActivation::new_object` (see `TraceInst::NewObject`): allocate one
 /// fully initialized object from the current TLAB. Never reaches a safepoint:
 /// anything but the bump fast path returns 0 and the trace side-exits, replaying
@@ -23732,30 +24119,7 @@ unsafe extern "C" fn trace_new_object(
         },
         _ => return 0,
     };
-    let Some(fast) = vm.heap.inline_map_fast_allocation_info() else { return 0 };
-    if fast.cursor.is_null() || fast.limit.is_null() || !fast.alignment.is_power_of_two() {
-        return 0;
-    }
-    let cursor = unsafe { *fast.cursor };
-    let limit = unsafe { *fast.limit };
-    let bumped = cursor.checked_add(fast.alignment - 1).and_then(|biased| {
-        let address = biased & !(fast.alignment - 1);
-        let end = address.checked_add(fast.bytes)?;
-        (cursor != 0 && end <= limit).then_some((address, end))
-    });
-    let address = match bumped {
-        Some((address, end)) => {
-            unsafe { *fast.cursor = end };
-            address
-        }
-        // The TLAB is exhausted: refill it from the space, still without a
-        // safepoint. Only a heap that needs a collection makes the caller
-        // fall back to the VM (once per GC cycle rather than per TLAB).
-        None => match vm.heap.reserve_object_without_safepoint() {
-            Some(address) => address,
-            None => return 0,
-        },
-    };
+    let Some(address) = reserve_managed_without_safepoint(vm) else { return 0 };
     let object = match instance_slot {
         None => {
             let mut inline = InlineMapValues::new();

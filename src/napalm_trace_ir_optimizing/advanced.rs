@@ -607,7 +607,9 @@ enum Memory {
     ListLen(TraceValueId), List(TraceValueId, TraceValueId), MapLen(TraceValueId),
     Map(TraceValueId, TraceValueId, Vec<u8>, u32, u32),
     MapPic(TraceValueId, TraceValueId, Vec<u8>, Vec<TraceShapeSlot>),
-    StringLen(TraceValueId),
+    /// A String's length; the flag separates the UTF-8-validating flavor,
+    /// whose exit must never be dropped by reusing an unvalidated length.
+    StringLen(TraceValueId, bool),
     /// One code point of a String: Strings are immutable, nothing clobbers it.
     StringChar(TraceValueId, TraceValueId, bool),
     /// Immutable closure capture array slot.
@@ -637,8 +639,10 @@ fn load(kind: &TraceInst, rep: TraceRep) -> Option<Memory> {
         TraceInst::HeapMapLen { map, .. } => Memory::MapLen(*map),
         TraceInst::HeapMapGetShaped { map, key, expected_key, shape, slot, .. } => Memory::Map(*map, *key, expected_key.clone(), *shape, *slot),
         TraceInst::HeapMapGetPic { map, key, expected_key, entries, .. } => Memory::MapPic(*map, *key, expected_key.clone(), entries.clone()),
-        TraceInst::HeapStringLen { string, .. } => Memory::StringLen(*string),
-        TraceInst::HeapStringAsciiCodePointAt { string, index, .. } => Memory::StringChar(*string, *index, true),
+        TraceInst::HeapStringLen { string, valid_utf8, .. } => Memory::StringLen(*string, *valid_utf8),
+        // Both index by code point (equal for ASCII text), hence one key.
+        TraceInst::HeapStringAsciiCodePointAt { string, index, .. }
+        | TraceInst::HeapStringCharAt { string, index, .. } => Memory::StringChar(*string, *index, true),
         TraceInst::HeapStringCodePointAt { string, index, .. } => Memory::StringChar(*string, *index, false),
         _ => return None,
     })
@@ -962,7 +966,7 @@ fn memory_store_clobbers(trace: &Trace, store: &Memory, cached: &Memory) -> bool
         (Memory::ListLen(_), _)
         | (Memory::MapLen(_), _)
         | (Memory::MapPic(..), _)
-        | (Memory::StringLen(_), _)
+        | (Memory::StringLen(..), _)
         | (Memory::StringChar(..), _)
         | (Memory::Capture(..), _) => false,
     }

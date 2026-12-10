@@ -2447,12 +2447,14 @@ unsafe extern "C" fn napalm_wfjit_string_concat(vm: *mut c_void, left: u64, righ
     if vm.gate.run_state != RunState::Running { return WFJIT_BAILOUT; }
     count_helper(vm, "string_concat", 0);
     let (left, right) = (Value::from_word(RegisterWord(left)), Value::from_word(RegisterWord(right)));
-    let (a, b) = match (vm.heap.get(left), vm.heap.get(right)) {
-        (Some(HeapObject::String(a)), Some(HeapObject::String(b))) => (a.clone(), b.clone()),
+    // The joined text lives in its own native buffer, so it is built before
+    // anything can collect, without cloning the operands.
+    let joined = match (vm.heap.get(left), vm.heap.get(right)) {
+        (Some(HeapObject::String(a)), Some(HeapObject::String(b))) => NapalmString::concat(a, b),
         _ => return WFJIT_BAILOUT,
     };
     vm.maybe_collect();
-    vm.heap.alloc(HeapObject::String(NapalmString::concat(&a, &b))).raw_bits()
+    vm.heap.alloc(HeapObject::String(joined)).raw_bits()
 }
 
 /// v2 pure leaf helpers for native builtin methods (`WfInst::Primitive`).
@@ -2474,15 +2476,13 @@ unsafe extern "C" fn napalm_wfjit_string_code_point_at(vm: *mut c_void, receiver
     let index = index as i64;
     let receiver = Value::from_word(RegisterWord(receiver));
     let context = HostContext { heap: &mut vm.heap };
-    if let Some(code) = context.string_code_point_fast(receiver, index) {
-        return code.raw_bits();
+    // The fast path answers every valid String (ASCII directly, other text
+    // through its code-point index). What is left is invalid UTF-8, an error
+    // the interpreter reports.
+    match context.string_code_point_fast(receiver, index) {
+        Some(code) => code.raw_bits(),
+        None => WFJIT_BAILOUT,
     }
-    // Same semantics as the interpreter's general path.
-    let Some(text) = context.string_utf8(receiver) else { return WFJIT_BAILOUT; };
-    let length = text.chars().count() as i64;
-    let index = if index < 0 { length.saturating_add(index) } else { index };
-    if index < 0 || index >= length { return Value::NULL.raw_bits(); }
-    Value::from_num(text.chars().nth(index as usize).map_or(0, |c| c as u32) as f64).raw_bits()
 }
 
 unsafe extern "C" fn napalm_wfjit_bytes_index(vm: *mut c_void, receiver: u64, index_bits: u64) -> u64 {

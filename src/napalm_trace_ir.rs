@@ -386,7 +386,10 @@ pub enum TraceInst {
         slot: u32,
         exit: SideExitId,
     },
-    HeapStringLen { string: TraceValueId, exit: SideExitId },
+    /// Code-point count of a String. `valid_utf8` adds the stock `length`
+    /// rule that invalid UTF-8 is an error: such Strings take `exit` instead
+    /// (the typed StringLen opcode counts them byte-wise and leaves it false).
+    HeapStringLen { string: TraceValueId, valid_utf8: bool, exit: SideExitId },
     /// ASCII fast path for StringCodePointAt. Strings are immutable; generated
     /// code dynamically proves byte_len == code_point_len before loading one byte.
     HeapStringAsciiCodePointAt { string: TraceValueId, index: TraceValueId, exit: SideExitId },
@@ -394,6 +397,17 @@ pub enum TraceInst {
     /// the String and byte offset, then calls a pure native decoder with no VM
     /// synchronization or GC boundary.
     HeapStringCodePointAt { string: TraceValueId, index: TraceValueId, exit: SideExitId },
+    /// Stock `codePointAt` semantics on any valid UTF-8 String: the code point
+    /// at a *code-point* index, resolved by a pure native helper through the
+    /// buffer's code-point index. Invalid text, saturated byte lengths and
+    /// out-of-range indices take `exit`.
+    HeapStringCharAt { string: TraceValueId, index: TraceValueId, exit: SideExitId },
+    /// `left + right` of two Strings as a fresh String, through the
+    /// `TraceActivation::string_concat` helper. It allocates from the TLAB
+    /// without a safepoint (no GC, no memory epoch); operands that are not
+    /// Strings, or a heap that needs a collection, take `exit`, which replays
+    /// the StringConcat bytecode.
+    StringConcat { left: TraceValueId, right: TraceValueId, exit: SideExitId },
     /// Fast path for `await` when the observed Promise is already fulfilled.
     /// Pending/rejected/non-Promise values side-exit to the original Await opcode.
     HeapAwaitFulfilled { promise: TraceValueId, exit: SideExitId },
@@ -457,7 +471,9 @@ impl TraceInst {
             | HeapMapGetShaped { map: lhs, key: rhs, .. }
             | HeapMapGetPic { map: lhs, key: rhs, .. }
             | HeapStringAsciiCodePointAt { string: lhs, index: rhs, .. }
-            | HeapStringCodePointAt { string: lhs, index: rhs, .. } => { f(lhs); f(rhs); },
+            | HeapStringCodePointAt { string: lhs, index: rhs, .. }
+            | HeapStringCharAt { string: lhs, index: rhs, .. }
+            | StringConcat { left: lhs, right: rhs, .. } => { f(lhs); f(rhs); },
             HeapListSet { list, index, value, .. }
             | HeapMapSetShaped { map: list, key: index, value, .. } => { f(list); f(index); f(value); },
             Select { condition, if_true, if_false } => { f(condition); f(if_true); f(if_false); },
@@ -500,7 +516,8 @@ impl TraceInst {
             | HeapMapLen { exit, .. } | HeapMapGetShaped { exit, .. } | HeapMapGetPic { exit, .. }
             | HeapMapSetShaped { exit, .. } | HeapStringLen { exit, .. }
             | HeapStringAsciiCodePointAt { exit, .. }
-            | HeapStringCodePointAt { exit, .. }
+            | HeapStringCodePointAt { exit, .. } | HeapStringCharAt { exit, .. }
+            | StringConcat { exit, .. }
             | HeapAwaitFulfilled { exit, .. } | IsInstanceObserved { exit, .. }
             | NewObject { exit, .. } => Some(*exit),
             _ => None,
@@ -527,7 +544,7 @@ impl TraceInst {
             | Self::HeapListLen { .. } | Self::HeapListGet { .. }
             | Self::HeapMapLen { .. } | Self::HeapMapGetShaped { .. } | Self::HeapMapGetPic { .. }
             | Self::HeapStringLen { .. } | Self::HeapStringAsciiCodePointAt { .. }
-            | Self::HeapStringCodePointAt { .. })
+            | Self::HeapStringCodePointAt { .. } | Self::HeapStringCharAt { .. })
     }
 
     pub fn set_exit(&mut self, new: SideExitId) {
@@ -546,7 +563,7 @@ impl TraceInst {
             | HeapListLen { exit, .. } | HeapListGet { exit, .. }
             | HeapMapLen { exit, .. } | HeapMapGetShaped { exit, .. } | HeapMapGetPic { exit, .. }
             | HeapStringLen { exit, .. } | HeapStringAsciiCodePointAt { exit, .. }
-            | HeapStringCodePointAt { exit, .. } | F64ToInt32 { exit, .. }
+            | HeapStringCodePointAt { exit, .. } | HeapStringCharAt { exit, .. } | F64ToInt32 { exit, .. }
             | F64ToUInt32 { exit, .. } | Int32ToUInt32 { exit, .. }
             | IntBinaryChecked { exit, .. } | NewObject { exit, .. } => *exit = new,
             _ => panic!("instruction does not support entry exit replacement"),
@@ -1280,6 +1297,13 @@ pub fn verify_trace(t: &Trace) -> Result<(), Vec<String>> {
                     t.value(t.canonical_value(*field)).is_some_and(|value| value.rep != TraceRep::Tagged)
                 }) {
                     errors.push("NewObject fields must be tagged values".into());
+                }
+            }
+            TraceInst::StringConcat { left, right, .. } => {
+                if [left, right].into_iter().any(|operand| {
+                    t.value(t.canonical_value(*operand)).is_some_and(|value| value.rep != TraceRep::Tagged)
+                }) {
+                    errors.push("StringConcat operands must be tagged values".into());
                 }
             }
             TraceInst::HeapMapGetShaped { expected_key, slot, .. }

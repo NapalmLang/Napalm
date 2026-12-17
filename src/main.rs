@@ -85,7 +85,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use mimalloc::MiMalloc;
+use mimalloc_pprof::MiMalloc;
 
 use crate::napalm_interpreter::{ExecutionResult, Interpreter};
 use crate::napalm_ir::Program;

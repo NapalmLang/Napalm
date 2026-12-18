@@ -1,3 +1,4 @@
+use crate::napalm_arena::ScratchVec as Vec;
 use super::*;
 
 pub(super) fn type_functions(ty: &Type, roots: &mut HashSet<FuncId>) {

@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
-use crate::napalm_collections::{HashMap, HashSet, SmallMap, SmallMap16};
+use crate::napalm_arena::ScratchVec as Vec;
+use crate::napalm_arena::{ScratchMap as HashMap, ScratchSet as HashSet, ScratchSmallMap as SmallMap, ScratchSmallMap16 as SmallMap16};
 use bumpalo::{Bump, collections::Vec as BumpVec};
 use smallvec::SmallVec;
 
@@ -62,6 +63,7 @@ pub fn optimization_passes() -> Optimize {
 /// the hot optimizer data structures thread-local and preserves deterministic
 /// function ordering in `Program::functions`.
 pub fn optimize_program_parallel(program: &mut Program, worker_count: usize) {
+    let _scratch = crate::napalm_arena::StageArena::enter("hir-optimization");
     let function_count = program.functions.len();
     let total_nodes = program
         .functions
@@ -198,7 +200,7 @@ fn rewrite_known_function_calls(program: &mut Program) -> bool {
         let (replacements, changed_blocks) = {
             let function = &program.functions[function_index];
             let mut replacements = Vec::<(InstId, Inst)>::new();
-            let mut changed_blocks = SmallVec::<[usize; 8]>::new();
+            let mut changed_blocks = Vec::<usize>::new();
             for (block_ix, block) in function.blocks.iter().enumerate() {
                 let replacements_before = replacements.len();
                 for &id in &block.insts {
@@ -891,7 +893,7 @@ fn boundary_constant_proves(required: &Type, constant: &Constant) -> bool {
 /// implicit and deliberately absent.
 fn boundary_successors(function: &Function) -> Vec<Vec<usize>> {
     let n = function.blocks.len();
-    let mut succs = vec![Vec::new(); n];
+    let mut succs = crate::scratch_vec![Vec::new(); n];
     for (block_ix, block) in function.blocks.iter().enumerate() {
         let Some(last) = block.insts.last() else { continue; };
         let Some(node) = function.node(*last) else { continue; };
@@ -910,12 +912,12 @@ fn boundary_successors(function: &Function) -> Vec<Vec<usize>> {
 /// only affects how fast a dataflow converges, never its result.
 fn boundary_block_order(function: &Function, succs: &[Vec<usize>]) -> Vec<usize> {
     let n = function.blocks.len();
-    let mut visited = vec![false; n];
+    let mut visited = crate::scratch_vec![false; n];
     let mut postorder = Vec::with_capacity(n);
     let entry = function.entry.0 as usize;
     if entry < n {
         // Iterative DFS: (block, index of the next successor to visit).
-        let mut stack = vec![(entry, 0usize)];
+        let mut stack = crate::scratch_vec![(entry, 0usize)];
         visited[entry] = true;
         while let Some(top) = stack.last_mut() {
             let block = top.0;
@@ -944,7 +946,7 @@ fn boundary_block_order(function: &Function, succs: &[Vec<usize>]) -> Vec<usize>
 /// relies on `compute_reachable` being conservative (every block that can run,
 /// including handler-reachable ones, is marked reachable).
 fn boundary_phi_inputs(function: &Function, reachable: &[bool]) -> Vec<Vec<ValueId>> {
-    let mut inputs = vec![Vec::new(); function.values.len()];
+    let mut inputs = crate::scratch_vec![Vec::new(); function.values.len()];
     for (block_ix, block) in function.blocks.iter().enumerate() {
         if !reachable.get(block_ix).copied().unwrap_or(false) { continue; }
         let Some(last) = block.insts.last() else { continue; };
@@ -980,12 +982,12 @@ fn boundary_proven_values(
     handler_blocks: &[bool],
     reachable: &[bool],
 ) -> Vec<bool> {
-    use std::collections::VecDeque;
+    use crate::napalm_arena::ScratchDeque as VecDeque;
 
     let n = function.values.len();
-    let mut proven = vec![false; n];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut forwarded: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut proven = crate::scratch_vec![false; n];
+    let mut dependents: Vec<Vec<usize>> = crate::scratch_vec![Vec::new(); n];
+    let mut forwarded: Vec<Vec<usize>> = crate::scratch_vec![Vec::new(); n];
 
     for (index, value) in function.values.iter().enumerate() {
         let mut known = false;
@@ -1078,7 +1080,7 @@ fn boundary_proven_values(
 }
 
 fn boundary_live_nodes(function: &Function) -> Vec<bool> {
-    let mut live = vec![false; function.nodes.len()];
+    let mut live = crate::scratch_vec![false; function.nodes.len()];
     for block in &function.blocks {
         for &id in &block.insts {
             live[id.0 as usize] = true;
@@ -1088,7 +1090,7 @@ fn boundary_live_nodes(function: &Function) -> Vec<bool> {
 }
 
 fn boundary_handlers(function: &Function) -> Vec<bool> {
-    let mut handlers = vec![false; function.blocks.len()];
+    let mut handlers = crate::scratch_vec![false; function.blocks.len()];
     for region in &function.exception_regions {
         if let Some(handler) = handlers.get_mut(region.handler.0 as usize) {
             *handler = true;
@@ -1122,7 +1124,7 @@ impl FunctionOptimization for ProvenTypeBoundaryElimination {
         let reachable = compute_reachable(function);
         let phi_inputs = boundary_phi_inputs(function, &reachable);
         let handlers = boundary_handlers(function);
-        let mut changed_blocks = vec![false; function.blocks.len()];
+        let mut changed_blocks = crate::scratch_vec![false; function.blocks.len()];
         let mut changed = false;
 
         for expected in &expected_types {
@@ -1186,7 +1188,7 @@ impl FunctionOptimization for DominatingContractElimination {
         let reachable = compute_reachable(function);
         let is_reachable = |block: usize| reachable.get(block).copied().unwrap_or(false);
         let succs = boundary_successors(function);
-        let mut preds = vec![Vec::<usize>::new(); n];
+        let mut preds = crate::scratch_vec![Vec::<usize>::new(); n];
         for (block_ix, targets) in succs.iter().enumerate() {
             if !is_reachable(block_ix) { continue; }
             for &target in targets { preds[target].push(block_ix); }
@@ -1200,7 +1202,7 @@ impl FunctionOptimization for DominatingContractElimination {
             .collect();
 
         let mut changed = false;
-        let mut changed_blocks = vec![false; n];
+        let mut changed_blocks = crate::scratch_vec![false; n];
         // Flat bitsets and scratch space, reused for every contract.
         let mut generated = Vec::<u64>::new();
         let mut inputs = Vec::<u64>::new();
@@ -1346,8 +1348,8 @@ impl FunctionOptimization for DominatorCSE {
             return false;
         }
 
-        let arena = Bump::new();
-        let mut succs = bumpalo::vec![in &arena; SmallVec::<[usize; 2]>::new(); n];
+        let arena = crate::napalm_arena::bump();
+        let mut succs = bumpalo::vec![in &arena; Vec::<usize>::new(); n];
         for (block_ix, block) in function.blocks.iter().enumerate() {
             if let Some(term) = block.insts.last().and_then(|id| function.node(*id)) {
                 for edge in term.kind.edges() {
@@ -1402,7 +1404,7 @@ impl FunctionOptimization for DominatorCSE {
         for (index, &block) in rpo.iter().enumerate() {
             rpo_index[block] = index;
         }
-        let mut preds = bumpalo::vec![in &arena; SmallVec::<[usize; 2]>::new(); n];
+        let mut preds = bumpalo::vec![in &arena; Vec::<usize>::new(); n];
         for &block in &rpo {
             for &succ in &succs[block] {
                 if reachable[succ] {
@@ -1445,7 +1447,7 @@ impl FunctionOptimization for DominatorCSE {
             }
         }
 
-        let mut children = bumpalo::vec![in &arena; SmallVec::<[usize; 2]>::new(); n];
+        let mut children = bumpalo::vec![in &arena; Vec::<usize>::new(); n];
         for &block in rpo.iter().skip(1) {
             if idom[block] != usize::MAX {
                 children[idom[block]].push(block);
@@ -1471,7 +1473,7 @@ impl FunctionOptimization for DominatorCSE {
         fn visit(
             function: &mut Function,
             block: usize,
-            children: &[SmallVec<[usize; 2]>],
+            children: &[Vec<usize>],
             exceptional_edges: &HashSet<(usize, usize)>,
             values: &mut HashMap<PureKey, ValueId>,
             arena: &Bump,
@@ -2218,7 +2220,7 @@ impl FunctionOptimization for FastLocalSimplify {
         }
 
         let mut changed = false;
-        let mut removed = vec![false; function.nodes.len()];
+        let mut removed = crate::scratch_vec![false; function.nodes.len()];
 
         for block_ix in 0..function.blocks.len() {
             let insts = function.blocks[block_ix].insts.clone();
@@ -2986,7 +2988,7 @@ fn simplify_terminator(function: &Function, kind: Inst) -> Option<Inst> {
             }
 
             let old_len = cases.len();
-            let mut seen = HashSet::with_capacity_and_hasher(cases.len(), Default::default());
+            let mut seen = HashSet::with_capacity_and_hasher_in(cases.len(), Default::default(), Default::default());
             cases.retain(|case| {
                 seen.insert(case.value) && !same_edge_payload(&case.edge, &default_edge)
             });
@@ -3093,8 +3095,8 @@ fn block_params_used_elsewhere(function: &Function, owner: BlockId) -> bool {
 }
 
 fn compute_reachable(function: &Function) -> Vec<bool> {
-    let mut reachable = vec![false; function.blocks.len()];
-    let mut exceptional_successors = vec![Vec::<BlockId>::new(); function.blocks.len()];
+    let mut reachable = crate::scratch_vec![false; function.blocks.len()];
+    let mut exceptional_successors = crate::scratch_vec![Vec::<BlockId>::new(); function.blocks.len()];
     for region in &function.exception_regions {
         for &protected in &region.protected_blocks {
             if let Some(successors) = exceptional_successors.get_mut(protected.0 as usize) {
@@ -3141,7 +3143,7 @@ fn compute_reachable(function: &Function) -> Vec<bool> {
 }
 
 fn live_node_bitmap(function: &Function) -> Vec<bool> {
-    let mut live = vec![false; function.nodes.len()];
+    let mut live = crate::scratch_vec![false; function.nodes.len()];
     for block in &function.blocks {
         for id in block.insts.iter().copied() {
             if let Some(slot) = live.get_mut(id.0 as usize) {
@@ -3191,8 +3193,8 @@ impl FunctionOptimization for CopyPropagation {
         // an identity phi. Self-fed backedges are ignored, which also catches the
         // common loop-invariant parameter pattern.
         let reachable = compute_reachable(function);
-        let mut candidate = vec![None; value_count];
-        let mut conflict = vec![false; value_count];
+        let mut candidate = crate::scratch_vec![None; value_count];
+        let mut conflict = crate::scratch_vec![false; value_count];
         for _ in 0..4 {
             candidate.fill(None);
             conflict.fill(false);
@@ -3287,7 +3289,7 @@ impl FunctionOptimization for CopyPropagation {
             }
         }
 
-        let mut removable = vec![false; function.nodes.len()];
+        let mut removable = crate::scratch_vec![false; function.nodes.len()];
         for id in live {
             let node = &function.nodes[id.0 as usize];
             if !matches!(&node.kind, Inst::Move(_)) {
@@ -3402,7 +3404,7 @@ impl FunctionOptimization for DeadCodeElimination {
             return false;
         }
 
-        let arena = Bump::new();
+        let arena = crate::napalm_arena::bump();
         let live = arena.alloc_slice_fill_copy(function.nodes.len(), false);
         let uses = arena.alloc_slice_fill_copy(function.values.len(), 0usize);
 
@@ -3543,6 +3545,7 @@ fn live_instruction_ids(function: &Function) -> Vec<InstId> {
 
 #[cfg(test)]
 mod sound_type_boundary_tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_ir::{Builder, FunctionKind, InterfaceFieldType, Program};
 
@@ -3938,6 +3941,7 @@ mod sound_type_boundary_tests {
 
 #[cfg(test)]
 mod typed_object_tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_ir::{Builder, FunctionKind, InterfaceFieldType, Program};
 

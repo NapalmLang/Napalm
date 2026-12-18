@@ -6,6 +6,7 @@
 //! existing guard eliminator, numeric specialization, class devirtualization and
 //! tracing JIT recorder.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use crate::napalm_ir::{ClassSet, Function, Inst, Type, ValueDef, ValueId};
 use crate::napalm_ir_optimizer::FunctionOptimization;
 
@@ -245,7 +246,7 @@ impl FunctionOptimization for TypedObjectSpecialization {
         // Precompute the SSA operands feeding every block parameter. Doing this
         // once keeps the fixed point O(values + CFG edges) per round instead of
         // rescanning every terminator for every loop/header parameter.
-        let mut incoming = vec![Vec::<ValueId>::new(); function.values.len()];
+        let mut incoming = crate::scratch_vec![Vec::<ValueId>::new(); function.values.len()];
         for block in &function.blocks {
             let Some(terminator) = block.insts.last().and_then(|id| function.node(*id)) else {
                 continue;
@@ -262,7 +263,7 @@ impl FunctionOptimization for TypedObjectSpecialization {
             }
         }
 
-        let mut facts = vec![Fact::Unreached; function.values.len()];
+        let mut facts = crate::scratch_vec![Fact::Unreached; function.values.len()];
         // Most SSA producers precede their users, so each round consumes facts
         // already computed earlier in the same value-order sweep. Only true CFG
         // cycles need another round. If the bounded solver does not converge we
@@ -314,6 +315,7 @@ impl FunctionOptimization for TypedObjectSpecialization {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_ir::{Builder, FunctionKind, Program};
 

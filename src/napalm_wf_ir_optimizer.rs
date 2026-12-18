@@ -1,4 +1,5 @@
 //! Shared traversal, CFG analysis and verified pass scheduling.
+use crate::napalm_arena::ScratchVec as Vec;
 use super::{WfDeopt, WfDeoptState, WfEdge, WfFunction, WfInst, WfTerminator, WfTy, WfValue};
 
 /// A pass can use CFG and dominators without rebuilding them if it preserves edges.
@@ -32,6 +33,7 @@ impl Analyses {
 
 impl Optimize<'_> {
     pub fn run(&self, f: &mut WfFunction) -> Result<(), String> {
+        let _scratch = crate::napalm_arena::StageArena::enter("wf-optimization");
         verify(f)?;
         let mut analyses = Analyses::default();
         let profile = std::env::var_os("NAPALM_JIT_PASS_EVENTS").is_some();
@@ -170,14 +172,14 @@ pub(super) struct Cfg {
 impl Cfg {
     pub fn new(f: &WfFunction) -> Self {
         let n = f.blocks.len();
-        let mut pred = vec![smallvec::SmallVec::new(); n];
+        let mut pred = crate::scratch_vec![smallvec::SmallVec::new(); n];
         for (b, data) in f.blocks.iter().enumerate() {
             for e in edges(data.terminator.as_ref().unwrap()) {
                 pred[e.target.0 as usize].push(b);
             }
         }
-        let mut seen = vec![false; n];
-        let mut stack = vec![(0, false)];
+        let mut seen = crate::scratch_vec![false; n];
+        let mut stack = crate::scratch_vec![(0, false)];
         let mut rpo = Vec::new();
         while let Some((b, exit)) = stack.pop() {
             if exit {
@@ -194,11 +196,11 @@ impl Cfg {
             );
         }
         rpo.reverse();
-        let mut rank = vec![usize::MAX; n];
+        let mut rank = crate::scratch_vec![usize::MAX; n];
         for (i, &b) in rpo.iter().enumerate() {
             rank[b] = i;
         }
-        let mut parent = vec![usize::MAX; n];
+        let mut parent = crate::scratch_vec![usize::MAX; n];
         parent[0] = 0;
         loop {
             let mut changed = false;
@@ -221,12 +223,12 @@ impl Cfg {
                 break;
             }
         }
-        let mut children = vec![smallvec::SmallVec::new(); n];
+        let mut children = crate::scratch_vec![smallvec::SmallVec::new(); n];
         for &b in &rpo[1..] {
             children[parent[b]].push(b);
         }
-        let mut enter = vec![usize::MAX; n];
-        let mut leave = vec![0; n];
+        let mut enter = crate::scratch_vec![usize::MAX; n];
+        let mut leave = crate::scratch_vec![0; n];
         stack.push((0, false));
         let mut clock = 0;
         while let Some((b, exit)) = stack.pop() {
@@ -260,7 +262,7 @@ fn verify_with_cfg(f: &WfFunction, cfg: &Cfg) -> Result<(), String> {
     if f.blocks.is_empty() || !f.blocks[0].params.is_empty() || f.param_types.len() != f.arity {
         return Err("invalid WF entry signature".into());
     }
-    let mut defs = vec![None; n];
+    let mut defs = crate::scratch_vec![None; n];
     for (b, data) in f.blocks.iter().enumerate() {
         for (v, pos) in data
             .params

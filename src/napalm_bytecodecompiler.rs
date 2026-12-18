@@ -29,7 +29,8 @@
 #![allow(clippy::type_complexity)]
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, VecDeque};
+use crate::napalm_arena::{ScratchHeap as BinaryHeap, ScratchDeque as VecDeque};
+use crate::napalm_arena::ScratchVec as Vec;
 use std::fmt;
 
 use bumpalo::{collections::Vec as BumpVec, Bump};
@@ -47,7 +48,7 @@ use crate::napalm_bytecode::{
     tag_superinstructions, TypeGuardId, Word, SpecializedDescriptor, SpecializedMethod, SpecializedMethodTarget,
     GENERAL_REGISTER_COUNT, MAX_NAPALM_ARITY,
 };
-use crate::napalm_collections::{HashMap, HashSet};
+use crate::napalm_arena::{ScratchMap as HashMap, ScratchSet as HashSet};
 use crate::napalm_bytecode_optimizer::optimization_passes;
 use crate::napalm_ir::{
     verify_function, BlockId, ClassId, ClassSet, Constant, DeoptId, EffectBehavior, FuncId,
@@ -145,7 +146,7 @@ pub struct FunctionCompileStats {
 
 #[derive(Clone, Debug, Default)]
 pub struct CompileStats {
-    pub functions: Vec<FunctionCompileStats>,
+    pub functions: std::vec::Vec<FunctionCompileStats>,
     pub total_bytecode_words: usize,
     pub max_general_registers: u16,
     /// Total words before the post-lowering optimizer runs.
@@ -163,7 +164,7 @@ pub struct CompilationOutput {
 pub enum CompileError {
     IrVerification {
         function: FuncId,
-        errors: Vec<String>,
+        errors: std::vec::Vec<String>,
     },
     UnknownFunction(FuncId),
     UnknownBlock {
@@ -455,11 +456,11 @@ struct CfgInfo {
 
 fn build_cfg(function: &Function) -> Result<CfgInfo, CompileError> {
     let block_count = function.blocks.len();
-    let mut successors = vec![Vec::new(); block_count];
+    let mut successors = crate::scratch_vec![Vec::new(); block_count];
     let mut incoming_args = function
         .blocks
         .iter()
-        .map(|block| vec![Vec::new(); block.params.len()])
+        .map(|block| crate::scratch_vec![Vec::new(); block.params.len()])
         .collect::<Vec<_>>();
 
     for block in &function.blocks {
@@ -558,12 +559,12 @@ fn analyze_dead_code<'arena>(
             needed_values.insert(value);
         }
         return Ok(DeadCodeInfo {
-            live_nodes: vec![true; node_count],
+            live_nodes: crate::scratch_vec![true; node_count],
             materialized_values: needed_values,
         });
     }
 
-    let mut live_nodes = vec![false; node_count];
+    let mut live_nodes = crate::scratch_vec![false; node_count];
     let mut needed_values = BitSet::new(value_count, arena);
     let mut node_queue = VecDeque::new();
     let mut value_queue = VecDeque::new();
@@ -682,7 +683,7 @@ fn component_rpo(
     visited: &mut [bool],
 ) -> Vec<BlockId> {
     let mut postorder = Vec::new();
-    let mut stack = vec![(seed, false)];
+    let mut stack = crate::scratch_vec![(seed, false)];
 
     while let Some((block, expanded)) = stack.pop() {
         let index = block.0 as usize;
@@ -729,7 +730,7 @@ fn component_rpo(
 }
 
 fn layout_blocks(function: &Function, cfg: &CfgInfo, profile_guided: bool) -> Vec<BlockId> {
-    let mut visited = vec![false; function.blocks.len()];
+    let mut visited = crate::scratch_vec![false; function.blocks.len()];
     let mut layout = component_rpo(
         function.entry,
         cfg,
@@ -762,10 +763,10 @@ struct PositionTable {
 }
 
 fn assign_positions(function: &Function, layout: &[BlockId]) -> PositionTable {
-    let mut block_start = vec![0; function.blocks.len()];
-    let mut block_end = vec![0; function.blocks.len()];
-    let mut node_use = vec![0; function.nodes.len()];
-    let mut node_def = vec![0; function.nodes.len()];
+    let mut block_start = crate::scratch_vec![0; function.blocks.len()];
+    let mut block_end = crate::scratch_vec![0; function.blocks.len()];
+    let mut node_use = crate::scratch_vec![0; function.nodes.len()];
+    let mut node_def = crate::scratch_vec![0; function.nodes.len()];
     let mut cursor = 0u32;
 
     for &block_id in layout {
@@ -1164,7 +1165,7 @@ struct AffinityGraph {
 impl AffinityGraph {
     fn new(value_count: usize) -> Self {
         Self {
-            edges: vec![Vec::new(); value_count],
+            edges: crate::scratch_vec![Vec::new(); value_count],
         }
     }
 
@@ -1310,7 +1311,7 @@ struct InterferenceGraph {
 impl InterferenceGraph {
     fn new(value_count: usize) -> Self {
         Self {
-            edges: vec![Vec::new(); value_count],
+            edges: crate::scratch_vec![Vec::new(); value_count],
         }
     }
 
@@ -1401,13 +1402,13 @@ struct CoalescedGroups {
 
 fn singleton_groups(intervals: &[LiveInterval]) -> CoalescedGroups {
     let mut groups = Vec::new();
-    let mut value_group = vec![usize::MAX; intervals.len()];
+    let mut value_group = crate::scratch_vec![usize::MAX; intervals.len()];
     for (value, interval) in intervals.iter().enumerate() {
         if interval.ranges.is_empty() {
             continue;
         }
         value_group[value] = groups.len();
-        groups.push(vec![value]);
+        groups.push(crate::scratch_vec![value]);
     }
     CoalescedGroups {
         groups,
@@ -1432,7 +1433,7 @@ fn coalesce_affinity_groups(
             if interval.ranges.is_empty() {
                 None
             } else {
-                Some(vec![value])
+                Some(crate::scratch_vec![value])
             }
         })
         .collect::<Vec<_>>();
@@ -1490,7 +1491,7 @@ fn coalesce_affinity_groups(
 
     // Compact sparse group IDs so all subsequent allocator structures are dense.
     let mut compact_groups = Vec::new();
-    let mut old_to_new = vec![usize::MAX; groups.len()];
+    let mut old_to_new = crate::scratch_vec![usize::MAX; groups.len()];
     for (old, group) in groups.into_iter().enumerate() {
         let Some(group) = group else {
             continue;
@@ -1725,17 +1726,17 @@ fn color_allocation_groups(
 ) -> Result<(Vec<Option<Reg>>, u16), AllocationFailure> {
     debug_assert!(GENERAL_REGISTER_COUNT <= 256);
     let (groups, value_group) = build_allocation_groups(intervals, interference, coalesced);
-    let mut group_regs = vec![None::<usize>; groups.len()];
-    let mut neighbor_colors = vec![RegisterMask::default(); groups.len()];
-    let mut saturation = vec![0usize; groups.len()];
-    let mut versions = vec![0u32; groups.len()];
+    let mut group_regs = crate::scratch_vec![None::<usize>; groups.len()];
+    let mut neighbor_colors = crate::scratch_vec![RegisterMask::default(); groups.len()];
+    let mut saturation = crate::scratch_vec![0usize; groups.len()];
+    let mut versions = crate::scratch_vec![0u32; groups.len()];
     let mut queue = BinaryHeap::new();
 
     for group in 0..groups.len() {
         queue.push(queue_entry(group, &groups, &saturation, &versions));
     }
 
-    let mut affinity_scores = vec![0u64; GENERAL_REGISTER_COUNT];
+    let mut affinity_scores = crate::scratch_vec![0u64; GENERAL_REGISTER_COUNT];
     let mut max_reg = None::<usize>;
     let mut colored = 0usize;
 
@@ -1799,7 +1800,7 @@ fn color_allocation_groups(
         }
     }
 
-    let mut value_regs = vec![None; intervals.len()];
+    let mut value_regs = crate::scratch_vec![None; intervals.len()];
     for (group, data) in groups.iter().enumerate() {
         let reg = Reg(group_regs[group].unwrap() as u8);
         for &value in &data.members {
@@ -1991,8 +1992,8 @@ fn build_frame_layout(
 
     let frame = FrameLayout {
         general_register_count: allocation.frame_register_count,
-        parameters,
-        captures,
+        parameters: parameters.into_vec(),
+        captures: captures.into_vec(),
         return_kind: register_kind(&function.signature.result),
     };
     frame
@@ -2202,7 +2203,7 @@ impl InstanceFusionPlan {
                 // to an unrelated effect between these adjacent HIR nodes.
                 plan.by_allocation.insert(alloc_id, InstanceFusion {
                     constructor: *callee,
-                    args: args[1..].to_vec(),
+                    args: Vec::from(&args[1..]),
                 });
                 plan.suppressed_calls.insert(call_id);
             }
@@ -2463,10 +2464,10 @@ impl<'a> FunctionEmitter<'a> {
             assembler,
             block_labels,
             pc_map: PcMap {
-                block_start: vec![None; function.blocks.len()],
-                block_end: vec![None; function.blocks.len()],
-                before_inst: vec![None; function.nodes.len()],
-                after_inst: vec![None; function.nodes.len()],
+                block_start: crate::scratch_vec![None; function.blocks.len()],
+                block_end: crate::scratch_vec![None; function.blocks.len()],
+                before_inst: crate::scratch_vec![None; function.nodes.len()],
+                after_inst: crate::scratch_vec![None; function.nodes.len()],
             },
             constant_cache: HashMap::default(),
             type_guard_cache: HashMap::default(),
@@ -2561,8 +2562,8 @@ impl<'a> FunctionEmitter<'a> {
         let mut entry = LiveRegisterEntry {
             pc,
             live: LiveRegisterMap::default(),
-            constants: Vec::new(),
-            types: Vec::new(),
+            constants: std::vec::Vec::new(),
+            types: std::vec::Vec::new(),
         };
         // A register claimed by two intervals here would make its type ambiguous;
         // `position` is a use position so this should not happen, but never
@@ -2593,6 +2594,9 @@ impl<'a> FunctionEmitter<'a> {
         if !ambiguous.is_empty() {
             entry.types.retain(|(reg, _)| !ambiguous.contains(reg));
         }
+        // Allocation and worklist order must not affect serialized metadata.
+        entry.types.sort_unstable_by_key(|(reg, _)| reg.0);
+        entry.constants.sort_unstable_by_key(|(reg, _)| reg.0);
         entry
     }
 
@@ -3530,7 +3534,7 @@ impl FunctionEmitter<'_> {
                     };
                     let descriptor = SpecializedDescriptor::Class {
                         class: *class,
-                        methods: methods.clone(),
+                        methods: methods.clone().into_vec(),
                         implements: info.implements.clone(),
                     };
                     self.stats.specialized_opcodes += 1;
@@ -3820,7 +3824,7 @@ impl FunctionEmitter<'_> {
                             .collect::<Result<Vec<_>, _>>()?;
                         self.assembler.emit_specialized(
                             Opcode::NewObjectWithProperties, self.result_reg(node)?, Reg(0),
-                            &args, SpecializedDescriptor::ObjectProperties { names: fusion.names },
+                            &args, SpecializedDescriptor::ObjectProperties { names: fusion.names.into_vec() },
                         ).map_err(|error| self.assemble_error(error))?
                     }
                 } else if self.options.emit_specialized_bytecode {
@@ -4285,8 +4289,9 @@ impl FunctionEmitter<'_> {
 /// Check a speculative optimization against the backend's actual register
 /// allocator rather than imposing arbitrary IR-size or accumulator limits.
 pub(crate) fn check_register_allocation(function: &Function) -> Result<(), CompileError> {
+    let _scratch = crate::napalm_arena::StageArena::enter("bytecode");
     let options = CompileOptions::default();
-    let arena = Bump::new();
+    let arena = crate::napalm_arena::bump();
     let cfg = build_cfg(function)?;
     let dce = analyze_dead_code(&arena, function, &cfg, options.eliminate_dead_code)?;
     let layout = layout_blocks(function, &cfg, options.profile_guided_layout);
@@ -4313,7 +4318,7 @@ fn compile_function(
 
     // All analysis bitsets share one function-scoped arena. No arena-backed
     // data escapes into the emitted bytecode or its metadata.
-    let arena = Bump::new();
+    let arena = crate::napalm_arena::bump();
     let cfg = build_cfg(function)?;
     let dce = analyze_dead_code(&arena, function, &cfg, options.eliminate_dead_code)?;
     let layout = layout_blocks(function, &cfg, options.profile_guided_layout);
@@ -4586,19 +4591,19 @@ fn finalize_deopts(
                 inlined_frames.push(BytecodeInlinedFrameState {
                     function: frame.function,
                     resume_pc,
-                    slots: lower_snapshot_slots(function, info, &frame.slots)?,
+                    slots: lower_snapshot_slots(function, info, &frame.slots)?.into_vec(),
                 });
             }
 
             lowered_points.push(BytecodeDeoptPoint {
                 id: point.id,
                 resume_pc,
-                slots,
-                inlined_frames,
+                slots: slots.into_vec(),
+                inlined_frames: inlined_frames.into_vec(),
             });
         }
 
-        bytecode.functions[output_index].chunk.deopts = lowered_points;
+        bytecode.functions[output_index].chunk.deopts = lowered_points.into_vec();
     }
 
     for (function, entries) in resume_entries {
@@ -4662,7 +4667,7 @@ fn prepend_contract_declarations(
             });
         }
         prefix.extend(std::mem::take(&mut function.chunk.code));
-        function.chunk.code = prefix;
+        function.chunk.code = prefix.into_vec();
         function.frame.general_register_count = function.frame.general_register_count.max(1);
         shifts.insert(function.id, shift);
     }
@@ -4705,6 +4710,7 @@ fn compile_program_impl(
     hir: &Program,
     options: &CompileOptions,
 ) -> Result<CompilationOutput, CompileError> {
+    let _scratch = crate::napalm_arena::StageArena::enter("bytecode");
     let mut bytecode = BytecodeProgram::new();
     bytecode.metadata = lower_runtime_metadata(hir)?;
 
@@ -4786,6 +4792,7 @@ fn compile_program_impl(
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_bytecode::{disassemble, BytecodeVerifier, Decoder};
     use crate::napalm_ir::{Builder, IntBinOp};

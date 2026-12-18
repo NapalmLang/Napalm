@@ -30,7 +30,8 @@
 //! any foreign/conflicting binding disables devirtualization of the affected
 //! method selector instead of being guessed.
 
-use crate::napalm_collections::{HashMap, HashSet};
+use crate::napalm_arena::ScratchVec as Vec;
+use crate::napalm_arena::{ScratchMap as HashMap, ScratchSet as HashSet};
 use crate::napalm_ir::{
     BuiltinId, CallConv, ClassId, ClassSet, Constant, FieldSlot, FuncId, Function, FunctionKind, Inst,
     InstId, MethodKind, MethodSymbol, ModuleId, ModuleSlot, Program, StructuralLayoutId, Type,
@@ -319,7 +320,7 @@ impl ClassHierarchy {
 
     /// `class` itself plus every class whose verified superclass chain reaches it.
     fn subtree(&self, class: ClassId) -> Vec<ClassId> {
-        let mut out = vec![class];
+        let mut out = crate::scratch_vec![class];
         let mut index = 0;
         while index < out.len() {
             if let Some(children) = self.children.get(&out[index]) {
@@ -807,11 +808,11 @@ impl Planner<'_> {
         }
     }
 
-    fn receiver_args(receiver: ValueId, args: &[ValueId]) -> Vec<ValueId> {
+    fn receiver_args(receiver: ValueId, args: &[ValueId]) -> std::vec::Vec<ValueId> {
         let mut call_args = Vec::with_capacity(args.len() + 1);
         call_args.push(receiver);
         call_args.extend(args.iter().copied());
-        call_args
+        call_args.into_vec()
     }
 
     fn visit(&mut self, id: InstId) {
@@ -1184,7 +1185,7 @@ fn inline_body(function: &Function) -> Option<InlineBody> {
         defined.extend(node.results.iter().copied());
         insts.push((node.kind.clone(), node.results.clone(), types, node.source));
     }
-    defined.contains(&returned).then(|| InlineBody { params: entry.params.clone(), insts, returned })
+    defined.contains(&returned).then(|| InlineBody { params: Vec::from(entry.params.as_slice()), insts, returned })
 }
 
 /// Whether `value` is (a copy or binding of) an allocation made by `function`.

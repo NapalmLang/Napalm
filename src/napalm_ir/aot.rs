@@ -1,6 +1,7 @@
 //! Ahead-of-time passes. Only the build pipeline installs these transforms.
 //! Budgets limit code growth/evaluation work, never the outer HIR fixed point.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use super::*;
 use crate::napalm_ir_optimizer::InstFactory;
 
@@ -89,8 +90,8 @@ impl Cfg {
     fn new(function: &Function) -> Self {
         let n = function.blocks.len();
         let reachable = compute_reachable(function);
-        let mut preds = vec![Vec::new(); n];
-        let mut owner = vec![None; function.values.len()];
+        let mut preds = crate::scratch_vec![Vec::new(); n];
+        let mut owner = crate::scratch_vec![None; function.values.len()];
         for (b, block) in function.blocks.iter().enumerate() {
             for &param in &block.params { owner[param.0 as usize] = Some(b); }
             for &id in &block.insts {
@@ -105,14 +106,14 @@ impl Cfg {
             }
         }
         let entry = function.entry.0 as usize;
-        let mut dom = vec![reachable.clone(); n];
+        let mut dom = crate::scratch_vec![reachable.clone(); n];
         dom[entry].fill(false);
         dom[entry][entry] = true;
         loop {
             let mut changed = false;
             for b in 0..n {
                 if b == entry || !reachable[b] { continue; }
-                let mut next = vec![true; n];
+                let mut next = crate::scratch_vec![true; n];
                 for &pred in &preds[b] {
                     for i in 0..n { next[i] &= dom[pred][i]; }
                 }

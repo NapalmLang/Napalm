@@ -3,11 +3,12 @@
 //! The frontend produces the existing engine AST directly, retaining source byte
 //! spans. The legacy Napalm parser is used only by historical backend regressions.
 pub use crate::napalm_front::*;
+use crate::napalm_arena::{ScratchVec, ScratchBox, boxed};
 use logos::Logos;
 use bumpalo::{Bump, collections::Vec as BumpVec};
 use smallvec::SmallVec;
 use compact_str::CompactString;
-use crate::napalm_collections::{HashMap, HashSet};
+use crate::napalm_arena::{ScratchMap as HashMap, ScratchSet as HashSet};
 
 #[path = "napalm_generators.rs"]
 mod generators;
@@ -139,9 +140,9 @@ struct Tok {
 #[derive(Clone, Debug)]
 enum BindingPattern {
     Ident(Ident),
-    Array { items: Vec<Option<BindingPattern>>, rest: Option<Box<BindingPattern>>, span: Span },
-    Object { items: Vec<(Expr, BindingPattern)>, rest: Option<Box<BindingPattern>>, span: Span },
-    Default { pattern: Box<BindingPattern>, value: Expr },
+    Array { items: ScratchVec<Option<BindingPattern>>, rest: Option<ScratchBox<BindingPattern>>, span: Span },
+    Object { items: ScratchVec<(Expr, BindingPattern)>, rest: Option<ScratchBox<BindingPattern>>, span: Span },
+    Default { pattern: ScratchBox<BindingPattern>, value: Expr },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,7 +175,7 @@ struct Parser<'a> {
     arena: &'a Bump,
     tokens: BumpVec<'a, Tok>,
     // Splitting closing-angle tokens mutates the stream during type lookahead.
-    token_splits: SmallVec<[(usize, Tok); 4]>,
+    token_splits: ScratchVec<(usize, Tok)>,
     pos: usize,
     depth: usize,
     diagnostics: Vec<Diagnostic>,
@@ -237,7 +238,7 @@ struct ClassSummary {
     initialized: HashSet<CompactString>,
     /// Required contract fields an abstract class leaves to its subclasses,
     /// as `(field, contract)` pairs.
-    pending: Vec<(CompactString, String)>,
+    pending: ScratchVec<(CompactString, String)>,
 }
 
 fn classify_variable_type(source: &str, span: Span) -> TypeAnnotation {
@@ -247,7 +248,7 @@ fn classify_variable_type(source: &str, span: Span) -> TypeAnnotation {
             .map(|part| classify_variable_type(part, span)).collect()), span);
     }
     if source.trim_start().starts_with('{') {
-        let arena = Bump::new();
+        let arena = crate::napalm_arena::bump();
         let mut parser = Parser::new(source, 0, source.len(), &arena);
         parser.lines();
         if let Ok(fields) = parser.interface_fields() {
@@ -425,8 +426,8 @@ fn split_generic_type(source: &str) -> Option<(&str, &str)> {
     (depth == 0).then_some((base, args))
 }
 
-fn split_type_top_level(source: &str, separator: char) -> Vec<&str> {
-    let mut out = Vec::new();
+fn split_type_top_level(source: &str, separator: char) -> ScratchVec<&str> {
+    let mut out = ScratchVec::new();
     let mut start = 0usize;
     let mut angle = 0isize;
     let mut paren = 0isize;
@@ -469,7 +470,8 @@ fn encloses_complete_type(source: &str, open: char, close: char) -> bool {
 }
 
 pub fn parse(_name: &str, source: &str) -> ParseOutput {
-    let arena = Bump::new();
+    let _scratch = crate::napalm_arena::StageArena::enter("front");
+    let arena = crate::napalm_arena::bump();
     let mut p = Parser::new(source, 0, source.len(), &arena);
     p.prescan_contracts();
     let statements = p.statements(None);
@@ -672,6 +674,7 @@ const REACTIVE_PRELUDE_NAMES: [&str; 4] = ["Context", "Source", "Computed", "Eff
 /// its statements come first, because classes are defined when their
 /// declaration executes. Returns the combined source the spans refer to.
 pub fn with_reactive_prelude(source: &str, module: &ModuleAst) -> Option<(String, ModuleAst)> {
+    let _scratch = crate::napalm_arena::StageArena::enter("front");
     if !mentions_identifier(source, "Context") {
         return None;
     }
@@ -690,7 +693,7 @@ pub fn with_reactive_prelude(source: &str, module: &ModuleAst) -> Option<(String
     combined.push('\n');
     let start = combined.len();
     combined.push_str(REACTIVE_PRELUDE);
-    let arena = Bump::new();
+    let arena = crate::napalm_arena::bump();
     let (mut statements, mut interfaces, mut type_aliases, mut generic_class_uses) = {
         let mut p = Parser::new(&combined, start, combined.len(), &arena);
         p.prescan_contracts();
@@ -778,7 +781,7 @@ impl<'a> Parser<'a> {
             source,
             tokens,
             arena,
-            token_splits: SmallVec::new(),
+            token_splits: ScratchVec::new(),
             pos: 0,
             depth: 0,
             diagnostics,
@@ -1875,7 +1878,7 @@ impl<'a> Parser<'a> {
     fn binding_default(&mut self, pattern: BindingPattern) -> Result<BindingPattern> {
         if self.eat("=") {
             self.lines();
-            Ok(BindingPattern::Default { pattern: Box::new(pattern), value: self.expr(1)? })
+            Ok(BindingPattern::Default { pattern: boxed(pattern), value: self.expr(1)? })
         } else { Ok(pattern) }
     }
 
@@ -1891,13 +1894,13 @@ impl<'a> Parser<'a> {
         let start = self.peek().span.start;
         if self.eat("[") {
             self.lines();
-            let mut items = Vec::new();
+            let mut items = ScratchVec::new();
             let mut rest = None;
             while !self.at("]") {
                 if self.eat(",") { items.push(None); self.lines(); continue; }
                 if self.eat("...") {
                     self.lines();
-                    rest = Some(Box::new(self.binding_pattern()?));
+                    rest = Some(boxed(self.binding_pattern()?));
                     self.lines();
                     if !self.at("]") { return self.error("rest element must be last, without a default or trailing comma"); }
                     break;
@@ -1912,12 +1915,12 @@ impl<'a> Parser<'a> {
         }
         if self.eat("{") {
             self.lines();
-            let mut items = Vec::new();
+            let mut items = ScratchVec::new();
             let mut rest = None;
             while !self.at("}") {
                 if self.eat("...") {
                     self.lines();
-                    rest = Some(Box::new(BindingPattern::Ident(self.ident()?)));
+                    rest = Some(boxed(BindingPattern::Ident(self.ident()?)));
                     self.lines();
                     if !self.at("}") { return self.error("rest property must be last, without a default or trailing comma"); }
                     break;
@@ -2529,7 +2532,7 @@ impl<'a> Parser<'a> {
                     // read earlier parameters; `T` is checked after the default
                     // has been substituted.
                     let pattern = match default {
-                        Some(value) => BindingPattern::Default { pattern: Box::new(pattern), value },
+                        Some(value) => BindingPattern::Default { pattern: boxed(pattern), value },
                         None => pattern,
                     };
                     let span = pattern.span();
@@ -4826,7 +4829,7 @@ impl<'a> Parser<'a> {
         initialized.extend(initialized_properties);
         initialized.extend(constructor_properties.iter().map(|property| property.value.clone()));
         initialized.extend(property_names.iter().filter(|property| !uninitialized_fields.contains(*property)).cloned());
-        let mut pending = Vec::<(CompactString, String)>::new();
+        let mut pending = ScratchVec::<(CompactString, String)>::new();
         let inherited_pending = super_summary.as_ref().map(|summary| summary.pending.clone()).unwrap_or_default();
         let required = contract_fields
             .iter()
@@ -4883,7 +4886,7 @@ impl<'a> Parser<'a> {
                 .map(CompactString::from),
         );
         summary.initialized = initialized;
-        summary.pending = pending;
+        summary.pending = pending.into();
         if super_summary.is_some() {
             self.class_summaries.insert(name.value.to_string(), summary);
         } else {
@@ -6021,7 +6024,7 @@ fn validate_bindings(
 ) {
     struct Validator<'a> {
         immutable: &'a HashSet<Span>,
-        scopes: Vec<HashMap<CompactString, bool>>,
+        scopes: ScratchVec<HashMap<CompactString, bool>>,
         diagnostics: &'a mut Vec<Diagnostic>,
     }
     impl Validator<'_> {
@@ -6301,7 +6304,7 @@ fn validate_bindings(
     }
     let mut v = Validator {
         immutable,
-        scopes: vec![HashMap::default()],
+        scopes: crate::scratch_vec![HashMap::default()],
         diagnostics,
     };
     v.statements(&module.statements);
@@ -6331,7 +6334,7 @@ mod napalm_syntax_tests {
     #[test]
     fn speculative_types_restore_split_shift_tokens() {
         let source = "<Outer<Inner>> + 1";
-        let arena = Bump::new();
+        let arena = crate::napalm_arena::bump();
         let mut parser = Parser::new(source, 0, source.len(), &arena);
         let original: Vec<_> = parser.tokens.iter().map(|t| (t.kind, t.span)).collect();
         // Parsing the nested type splits >>, but the following + rejects a call.
@@ -6358,7 +6361,7 @@ mod napalm_syntax_tests {
         assert_parses("let nested: Array<Array<number>>=[[1]]; nested[0][0] >>= 1;");
 
         let source = "<Outer<Inner>>= 1";
-        let arena = Bump::new();
+        let arena = crate::napalm_arena::bump();
         let mut parser = Parser::new(source, 0, source.len(), &arena);
         let original: Vec<_> = parser.tokens.iter().map(|t| (t.kind, t.span)).collect();
         for _ in 0..3 {

@@ -4,6 +4,7 @@
 //! This pass catches equivalent shapes exposed later by inlining, SCCP, PRE, or
 //! other Trace IR rewrites.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use super::*;
 
 fn tagged_bool(trace: &Trace, value: TraceValueId) -> Option<bool> {
@@ -156,6 +157,7 @@ impl TraceOptimization for BooleanMaterializationElimination {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_bytecode::{BytecodePc, Reg};
     use crate::napalm_ir::{CmpKind, FuncId};

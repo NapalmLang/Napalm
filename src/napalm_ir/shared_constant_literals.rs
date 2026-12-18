@@ -18,7 +18,8 @@
 //! calls; otherwise an unanalyzed caller could observe the shared object.
 //! The same proof is used by automatic memoization for maps with computed fields.
 
-use crate::napalm_collections::{HashMap, HashSet};
+use crate::napalm_arena::ScratchVec as Vec;
+use crate::napalm_arena::{ScratchMap as HashMap, ScratchSet as HashSet};
 
 use crate::napalm_ir::{
     CallConv, Constant, FuncId, Function, FunctionKind, Inst, InstId, MethodKind, ModuleId,
@@ -89,7 +90,7 @@ pub fn share_constant_literals(program: &mut Program) -> bool {
     }
 
     let module_bodies = unique_module_bodies(program);
-    let mut init_stores = vec![HashSet::default(); program.functions.len()];
+    let mut init_stores = crate::scratch_vec![HashSet::default(); program.functions.len()];
     let mut candidates = Vec::new();
     for (fi, function) in program.functions.iter().enumerate() {
         for (block_ix, block) in function.blocks.iter().enumerate() {
@@ -154,7 +155,7 @@ pub(super) fn memoizable_map_operations(program: &Program) -> HashSet<(FuncId, I
     if !program_is_eligible(program) { return allowed; }
     let mut sites = Vec::new();
     let mut stores_by_site = Vec::new();
-    let mut init_stores = vec![HashSet::default(); program.functions.len()];
+    let mut init_stores = crate::scratch_vec![HashSet::default(); program.functions.len()];
     for (fi, function) in program.functions.iter().enumerate() {
         for block in &function.blocks {
             for (pos, &id) in block.insts.iter().enumerate() {
@@ -344,7 +345,7 @@ impl<'p> Analysis<'p> {
         let taint = program
             .functions
             .iter()
-            .map(|function| vec![Taint::default(); function.values.len()])
+            .map(|function| crate::scratch_vec![Taint::default(); function.values.len()])
             .collect();
         Self {
             program,
@@ -352,7 +353,7 @@ impl<'p> Analysis<'p> {
             init_stores,
             candidate_bits,
             taint,
-            returns: vec![Taint::default(); program.functions.len()],
+            returns: crate::scratch_vec![Taint::default(); program.functions.len()],
         }
     }
 
@@ -493,7 +494,7 @@ impl<'p> Analysis<'p> {
         let mut use_counts: Vec<Vec<u32>> = program
             .functions
             .iter()
-            .map(|function| vec![0; function.values.len()])
+            .map(|function| crate::scratch_vec![0; function.values.len()])
             .collect();
 
         for (fi, function) in program.functions.iter().enumerate() {

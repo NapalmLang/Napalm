@@ -4,8 +4,9 @@
 //! verified pass scheduling. The passes themselves live in
 //! `napalm_lir_optimizing.rs`.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use super::{ValueList, Block, BlockData, ConvOp, Edge, Function, Inst, InstData, InstNode, IntBinOp, IntCC, Type, Value, types};
-use crate::napalm_collections::HashMap;
+use crate::napalm_arena::ScratchMap as HashMap;
 
 /// A LIR optimization pass. Passes that add or remove CFG edges must say so,
 /// so the cached CFG/dominator analyses are rebuilt.
@@ -36,6 +37,7 @@ pub struct Optimize<'a> {
 
 impl Optimize<'_> {
     pub fn run(&self, f: &mut Function) -> Result<(), String> {
+        let _scratch = crate::napalm_arena::StageArena::enter("lir-optimization");
         f.verify()?;
         // Passes only see reachable blocks; drop the others up front.
         compact(f);
@@ -133,9 +135,9 @@ impl Cfg {
         let succs: Vec<Vec<Block>> = (0..count).map(|index| successors(f, Block(index as u32))).collect();
         let entry = entry(f);
         // Iterative DFS postorder.
-        let mut visited = vec![false; count];
+        let mut visited = crate::scratch_vec![false; count];
         let mut postorder = Vec::with_capacity(count);
-        let mut stack = vec![(entry, 0usize)];
+        let mut stack = crate::scratch_vec![(entry, 0usize)];
         visited[entry.index()] = true;
         while let Some(&mut (block, ref mut next)) = stack.last_mut() {
             if let Some(&successor) = succs[block.index()].get(*next) {
@@ -150,11 +152,11 @@ impl Cfg {
             }
         }
         let rpo: Vec<Block> = postorder.into_iter().rev().collect();
-        let mut rpo_index = vec![u32::MAX; count];
+        let mut rpo_index = crate::scratch_vec![u32::MAX; count];
         for (position, block) in rpo.iter().enumerate() {
             rpo_index[block.index()] = position as u32;
         }
-        let mut preds = vec![Vec::new(); count];
+        let mut preds = crate::scratch_vec![Vec::new(); count];
         for &block in &rpo {
             for &successor in &succs[block.index()] {
                 if !preds[successor.index()].contains(&block) {
@@ -163,7 +165,7 @@ impl Cfg {
             }
         }
         // Cooper, Harvey and Kennedy: "A Simple, Fast Dominance Algorithm".
-        let mut idom: Vec<Option<Block>> = vec![None; count];
+        let mut idom: Vec<Option<Block>> = crate::scratch_vec![None; count];
         idom[entry.index()] = Some(entry);
         let intersect = |idom: &[Option<Block>], mut a: Block, mut b: Block| {
             while a != b {
@@ -191,7 +193,7 @@ impl Cfg {
             }
         }
         idom[entry.index()] = None;
-        let mut dom_children = vec![Vec::new(); count];
+        let mut dom_children = crate::scratch_vec![Vec::new(); count];
         for &block in &rpo {
             if let Some(parent) = idom[block.index()] {
                 dom_children[parent.index()].push(block);
@@ -221,7 +223,7 @@ impl Cfg {
 
     /// Dominance frontier of every reachable block.
     pub fn frontiers(&self) -> Vec<Vec<Block>> {
-        let mut frontiers = vec![Vec::new(); self.preds.len()];
+        let mut frontiers = crate::scratch_vec![Vec::new(); self.preds.len()];
         for &block in &self.rpo {
             let preds = &self.preds[block.index()];
             if preds.len() < 2 { continue; }
@@ -267,9 +269,9 @@ impl PostDominators {
         let reverse_succs = |node: usize| -> Vec<usize> {
             if node == exit { returns.clone() } else { cfg.preds[node].iter().map(|b| b.index()).collect() }
         };
-        let mut visited = vec![false; count + 1];
+        let mut visited = crate::scratch_vec![false; count + 1];
         let mut postorder = Vec::new();
-        let mut stack = vec![(exit, reverse_succs(exit), 0usize)];
+        let mut stack = crate::scratch_vec![(exit, reverse_succs(exit), 0usize)];
         visited[exit] = true;
         while let Some((node, succs, next)) = stack.last_mut() {
             if let Some(&succ) = succs.get(*next) {
@@ -285,7 +287,7 @@ impl PostDominators {
             }
         }
         let order: Vec<usize> = postorder.into_iter().rev().collect();
-        let mut index = vec![usize::MAX; count + 1];
+        let mut index = crate::scratch_vec![usize::MAX; count + 1];
         for (position, &node) in order.iter().enumerate() { index[node] = position; }
         // Reverse-graph predecessors: original successors (+ exit for returns).
         let reverse_preds = |node: usize| -> Vec<usize> {
@@ -294,7 +296,7 @@ impl PostDominators {
             preds.dedup();
             preds
         };
-        let mut ipdom = vec![usize::MAX; count + 1];
+        let mut ipdom = crate::scratch_vec![usize::MAX; count + 1];
         ipdom[exit] = exit;
         let intersect = |ipdom: &[usize], mut a: usize, mut b: usize| {
             while a != b {
@@ -321,7 +323,7 @@ impl PostDominators {
         // Control dependences: `b` is control dependent on every branch `x`
         // whose successors reach `b`'s post-dominator chain without `b`
         // post-dominating `x`.
-        let mut control = vec![Vec::new(); count];
+        let mut control = crate::scratch_vec![Vec::new(); count];
         for &node in &order {
             if node == exit { continue; }
             let preds = reverse_preds(node);
@@ -372,7 +374,7 @@ pub fn natural_loops(cfg: &Cfg) -> Vec<Loop> {
             .filter(|&pred| cfg.dominates(header, pred))
             .collect();
         if latches.is_empty() { continue; }
-        let mut member = vec![false; count];
+        let mut member = crate::scratch_vec![false; count];
         member[header.index()] = true;
         let mut stack = latches.clone();
         while let Some(block) = stack.pop() {
@@ -427,7 +429,7 @@ pub fn preheader(f: &mut Function, cfg: &Cfg, lp: &Loop, create: bool) -> Option
 /// The defining instruction of every value produced by a reachable
 /// instruction (`None` for block parameters).
 pub fn defs(f: &Function, cfg: &Cfg) -> Vec<Option<Inst>> {
-    let mut defs = vec![None; f.value_types.len()];
+    let mut defs = crate::scratch_vec![None; f.value_types.len()];
     for &block in &cfg.rpo {
         for &inst in &f.blocks[block.index()].insts {
             for &result in &f.insts[inst.index()].results {
@@ -441,7 +443,7 @@ pub fn defs(f: &Function, cfg: &Cfg) -> Vec<Option<Inst>> {
 /// The block defining every value of a reachable block (parameters
 /// included).
 pub fn def_blocks(f: &Function, cfg: &Cfg) -> Vec<Option<Block>> {
-    let mut blocks = vec![None; f.value_types.len()];
+    let mut blocks = crate::scratch_vec![None; f.value_types.len()];
     for &block in &cfg.rpo {
         for &param in &f.blocks[block.index()].params { blocks[param.index()] = Some(block); }
         for &inst in &f.blocks[block.index()].insts {
@@ -453,7 +455,7 @@ pub fn def_blocks(f: &Function, cfg: &Cfg) -> Vec<Option<Block>> {
 
 /// Uses of every value in reachable blocks (edge arguments included).
 pub fn use_counts(f: &Function, cfg: &Cfg) -> Vec<u32> {
-    let mut counts = vec![0u32; f.value_types.len()];
+    let mut counts = crate::scratch_vec![0u32; f.value_types.len()];
     for &block in &cfg.rpo {
         for &inst in &f.blocks[block.index()].insts {
             for arg in f.insts[inst.index()].data.args() {
@@ -543,7 +545,7 @@ pub fn compact(f: &mut Function) {
     if cfg.rpo.len() == f.blocks.len() && cfg.rpo.iter().enumerate().all(|(i, b)| b.index() == i) {
         return;
     }
-    let mut remap = vec![None; f.blocks.len()];
+    let mut remap = crate::scratch_vec![None; f.blocks.len()];
     for (position, &block) in cfg.rpo.iter().enumerate() {
         remap[block.index()] = Some(Block(position as u32));
     }
@@ -561,7 +563,7 @@ pub fn compact(f: &mut Function) {
             }
         }
     }
-    f.blocks = blocks;
+    f.blocks = blocks.into_vec();
     f.entry = Some(Block(0));
 }
 
@@ -572,7 +574,7 @@ pub fn compact(f: &mut Function) {
 pub fn verify_dominance(f: &Function) -> Result<(), String> {
     let cfg = Cfg::new(f);
     // Definition site: (block, position in block; params at usize::MAX-free 0).
-    let mut site: Vec<Option<(Block, usize)>> = vec![None; f.value_types.len()];
+    let mut site: Vec<Option<(Block, usize)>> = crate::scratch_vec![None; f.value_types.len()];
     for &block in &cfg.rpo {
         for &param in &f.blocks[block.index()].params {
             site[param.index()] = Some((block, 0));
@@ -686,7 +688,7 @@ impl MemoryModel {
                 }
             }
         }
-        Self { slots, parents: f.alias_parents.clone() }
+        Self { slots, parents: f.alias_parents.as_slice().into() }
     }
 
     /// inner is outer or one of its descendants.
@@ -742,7 +744,7 @@ impl LoopMemory {
                 let data = &f.insts[inst.index()].data;
                 match data {
                     InstData::Store { .. } => memory.stores.push(access_location(f, data).unwrap()),
-                    _ if clobbers_memory(f, data) => memory.calls.push(f.call_untouched.get(&inst).cloned().unwrap_or_default()),
+                    _ if clobbers_memory(f, data) => memory.calls.push(f.call_untouched.get(&inst).map(|v| Vec::from(v.as_slice())).unwrap_or_default()),
                     _ => {}
                 }
             }
@@ -1204,7 +1206,7 @@ impl ValueRanges {
         let pred_position = cfg.rpo.iter()
             .flat_map(|&block| cfg.preds[block.index()].iter().enumerate().map(move |(position, &pred)| ((pred, block), position)))
             .collect();
-        let mut ranges = Self { base: vec![None; f.value_types.len()], incoming: vec![Vec::new(); f.value_types.len()], pred_position };
+        let mut ranges = Self { base: crate::scratch_vec![None; f.value_types.len()], incoming: crate::scratch_vec![Vec::new(); f.value_types.len()], pred_position };
         let has_loops = cfg.rpo.iter().any(|&b| cfg.preds[b.index()].iter().any(|&p| cfg.retreating(p, b)));
         let mut stable = false;
         for iteration in 0..12 {
@@ -1231,7 +1233,7 @@ impl ValueRanges {
         let mut facts = RangeFacts::default();
         let mut changed = false;
         enum Step { Enter(Block), Exit(usize) }
-        let mut stack = vec![Step::Enter(entry(f))];
+        let mut stack = crate::scratch_vec![Step::Enter(entry(f))];
         while let Some(step) = stack.pop() {
             let block = match step {
                 Step::Exit(mark) => { facts.rollback(mark); continue; }
@@ -1493,7 +1495,7 @@ fn inst_known(f: &Function, data: &InstData, ty: Type, get: &dyn Fn(Value) -> Kn
 pub fn known_bits(f: &Function, cfg: &Cfg) -> Vec<KnownBits> {
     let count = f.value_types.len();
     // `None`: not yet seen (optimistic for loop parameters).
-    let mut known: Vec<Option<KnownBits>> = vec![None; count];
+    let mut known: Vec<Option<KnownBits>> = crate::scratch_vec![None; count];
     for &param in &f.blocks[entry(f).index()].params { known[param.index()] = Some(KnownBits::default()); }
     let mut stable = false;
     for _ in 0..8 {
@@ -1533,7 +1535,7 @@ pub fn known_bits(f: &Function, cfg: &Cfg) -> Vec<KnownBits> {
         }
         if !changed { stable = true; break; }
     }
-    if !stable { return vec![KnownBits::default(); count]; }
+    if !stable { return crate::scratch_vec![KnownBits::default(); count]; }
     known.into_iter().map(Option::unwrap_or_default).collect()
 }
 
@@ -1543,7 +1545,7 @@ pub fn known_bits(f: &Function, cfg: &Cfg) -> Vec<KnownBits> {
 /// other use demands every bit.
 pub fn demanded_bits(f: &Function, cfg: &Cfg, defs: &[Option<Inst>], known: &[KnownBits]) -> Vec<u64> {
     let count = f.value_types.len();
-    let mut demanded = vec![0u64; count];
+    let mut demanded = crate::scratch_vec![0u64; count];
     let mut work: Vec<Value> = Vec::new();
     let mut param_of: HashMap<Value, (Block, usize)> = HashMap::default();
     for &block in &cfg.rpo {

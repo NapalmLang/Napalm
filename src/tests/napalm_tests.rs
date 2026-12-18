@@ -347,19 +347,19 @@ fn napalm_decorators_report_runtime_contract_errors() {
 
 #[test]
 fn napalm_decorators_example_covers_members_and_gc() {
-    run_napalm_checked(include_str!("..\\..\\scripts\\decorators.napalm"), "decorators-ok", true);
+    run_napalm_checked(include_str!("../../scripts/decorators.napalm"), "decorators-ok", true);
 }
 
 #[test]
 fn native_decorators_executable_example() {
-    run_napalm(include_str!("..\\..\\scripts\\native_decorators.napalm"), "native-decorators-ok");
+    run_napalm(include_str!("../../scripts/native_decorators.napalm"), "native-decorators-ok");
 }
 
 #[test]
 fn shared_concurrent_executable_example() {
     // Shared Map/Set promotion, lock-free Papaya inserts, per-object
     // VmAdaptativeMutex contention and cross-worker shapes (doubles as benchmark).
-    run_napalm(include_str!("..\\..\\scripts\\shared_concurrent.napalm"), "shared-concurrent-ok");
+    run_napalm(include_str!("../../scripts/shared_concurrent.napalm"), "shared-concurrent-ok");
 }
 
 #[test]

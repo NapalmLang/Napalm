@@ -16,9 +16,10 @@
 #![allow(dead_code)]
 #![allow(clippy::needless_return)]
 
+use crate::napalm_arena::ScratchVec as Vec;
 use std::any::Any;
-use crate::napalm_collections::HashMap;
-use std::collections::VecDeque;
+use crate::napalm_arena::ScratchMap as HashMap;
+use crate::napalm_arena::ScratchDeque as VecDeque;
 use std::mem::{discriminant, replace, Discriminant};
 use std::marker::PhantomData;
 
@@ -211,15 +212,15 @@ pub enum WirEdit {
 /// Structural edits are bucketed per block. Replacements are keyed by InstId;
 /// their block is resolved through `FuncState` at application time.
 pub struct WirEditQueue {
-    by_block: Vec<SmallVec<[WirEdit; 8]>>,
-    replacements: SmallVec<[(InstId, Inst); 16]>,
+    by_block: Vec<Vec<WirEdit>>,
+    replacements: Vec<(InstId, Inst)>,
 }
 
 impl Default for WirEditQueue {
     fn default() -> Self {
         Self {
             by_block: Vec::new(),
-            replacements: SmallVec::new(),
+            replacements: Vec::new(),
         }
     }
 }
@@ -227,8 +228,8 @@ impl Default for WirEditQueue {
 impl WirEditQueue {
     pub fn with_block_count(blocks: usize) -> Self {
         Self {
-            by_block: vec![SmallVec::new(); blocks],
-            replacements: SmallVec::new(),
+            by_block: crate::scratch_vec![Vec::new(); blocks],
+            replacements: Vec::new(),
         }
     }
 
@@ -239,7 +240,7 @@ impl WirEditQueue {
     #[inline]
     fn ensure_blocks(&mut self, n: usize) {
         if self.by_block.len() < n {
-            self.by_block.resize_with(n, SmallVec::new);
+            self.by_block.resize_with(n, Vec::new);
         }
     }
 
@@ -412,7 +413,7 @@ impl WirEditQueue {
         }
 
         if structural {
-            let mut edits: SmallVec<[WirEdit; 16]> = SmallVec::new();
+            let mut edits: Vec<WirEdit> = Vec::new();
             edits.extend(self.by_block[block_ix].drain(..));
 
             let old = function.blocks[block_ix].insts.clone();
@@ -426,9 +427,9 @@ impl WirEditQueue {
                 sequence: usize,
             }
 
-            let mut before: Vec<SmallVec<[InstId; 4]>> = vec![SmallVec::new(); old_len + 1];
-            let mut after: Vec<SmallVec<[InstId; 4]>> = vec![SmallVec::new(); old_len];
-            let mut ranges: SmallVec<[RangeEdit; 16]> = SmallVec::new();
+            let mut before: Vec<Vec<InstId>> = crate::scratch_vec![Vec::new(); old_len + 1];
+            let mut after: Vec<Vec<InstId>> = crate::scratch_vec![Vec::new(); old_len];
+            let mut ranges: Vec<RangeEdit> = Vec::new();
             let mut sequence = 0usize;
 
             for edit in edits {
@@ -525,7 +526,7 @@ impl WirEditQueue {
                 fs.ensure_inst(id);
                 fs.set_pos(id, Some((block_ix, pos)));
             }
-            function.blocks[block_ix].insts = out;
+            function.blocks[block_ix].insts = out.into_vec();
         }
 
         repair_effect_chain(function, block_ix);
@@ -541,14 +542,14 @@ fn assert_removed_results_are_dead(
     old: &[InstId],
     new: &[InstId],
 ) {
-    let mut remains = vec![false; function.nodes.len()];
+    let mut remains = crate::scratch_vec![false; function.nodes.len()];
     for id in new.iter().copied() {
         if let Some(slot) = remains.get_mut(id.0 as usize) {
             *slot = true;
         }
     }
 
-    let mut removed_values = vec![false; function.values.len()];
+    let mut removed_values = crate::scratch_vec![false; function.values.len()];
     let mut removed_any_value = false;
     for id in old.iter().copied() {
         if remains.get(id.0 as usize).copied().unwrap_or(false) {
@@ -615,7 +616,7 @@ pub struct FuncState {
 
 impl FuncState {
     fn new(function: &Function) -> Self {
-        let mut positions = vec![None; function.nodes.len()];
+        let mut positions = crate::scratch_vec![None; function.nodes.len()];
         for (block_ix, block) in function.blocks.iter().enumerate() {
             for (pos, id) in block.insts.iter().copied().enumerate() {
                 if id.0 as usize >= positions.len() {
@@ -739,15 +740,15 @@ pub trait OptimizationWIR {
 pub struct OptimizationPass {
     pub optimizations: SmallVec<[Box<dyn OptimizationWIR>; 8]>,
     pass_meta: Option<SmallBox<dyn Any, S1>>,
-    by_tag: HashMap<Discriminant<Inst>, SmallVec<[usize; 8]>>,
+    by_tag: crate::napalm_collections::HashMap<Discriminant<Inst>, SmallVec<[usize; 8]>>,
 }
 
 impl OptimizationPass {
-    pub fn new(optimizations: Vec<Box<dyn OptimizationWIR>>) -> Self {
+    pub fn new(optimizations: std::vec::Vec<Box<dyn OptimizationWIR>>) -> Self {
         Self {
             optimizations: SmallVec::from_vec(optimizations),
             pass_meta: None,
-            by_tag: HashMap::default(),
+            by_tag: Default::default(),
         }
     }
 
@@ -778,13 +779,14 @@ impl OptimizationPass {
 
     /// Worklist optimizer. Only instructions near an edit are revisited.
     pub fn pass_optimizations(&mut self, function: &mut Function, recheck_window: usize) {
+        let _scratch = crate::napalm_arena::StageArena::enter("hir-optimization");
         let mut state = FuncState::new(function);
         let mut edits = WirEditQueue::with_block_count(function.blocks.len());
 
         // Unlike the old ticket bitmap, this tracks membership in the queue,
         // not "ever seen in this block". Popping clears the bit, so a later
         // local rewrite can enqueue the instruction again.
-        let mut queued = vec![false; function.nodes.len()];
+        let mut queued = crate::scratch_vec![false; function.nodes.len()];
 
         for block_ix in 0..function.blocks.len() {
             let seed = function.blocks[block_ix].insts.clone();
@@ -946,6 +948,7 @@ impl Optimize {
     }
 
     pub fn optimize_program(&mut self, program: &mut Program) {
+        let _scratch = crate::napalm_arena::StageArena::enter("hir-optimization");
         for function in &mut program.functions {
             self.optimize_function(function);
         }
@@ -965,6 +968,7 @@ impl Optimize {
     }
 
     pub fn optimize_function(&mut self, function: &mut Function) {
+        let _scratch = crate::napalm_arena::StageArena::enter("hir-optimization");
         for stage in &mut self.stages {
             match stage {
                 OptimizationStage::Nodes(pass) => {

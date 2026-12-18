@@ -45,15 +45,14 @@ impl Optimize {
     }
 
     pub fn optimize_trace(&mut self, trace: &mut Trace) -> Result<(), Vec<String>> {
+        let _scratch = crate::napalm_arena::StageArena::enter("trace-optimization");
         verify_trace(trace)?;
-        let mut arena = bumpalo::Bump::new();
         for pass in &mut self.passes {
             pass.optimize_trace(trace);
-            arena.reset();
-            let aliases = arena.alloc_slice_fill_with(trace.values.len(), |index| {
-                trace.canonical_value(TraceValueId(index as u32))
-            });
-            apply_canonical_references(trace, aliases);
+            let aliases: crate::napalm_arena::ScratchVec<_> = (0..trace.values.len())
+                .map(|index| trace.canonical_value(TraceValueId(index as u32)))
+                .collect();
+            apply_canonical_references(trace, &aliases);
             if self.verify_after_each_pass {
                 verify_trace(trace).map_err(|errors| {
                     errors
@@ -91,7 +90,7 @@ pub(crate) fn alias_value(trace: &mut Trace, from: TraceValueId, to: TraceValueI
 }
 
 pub(crate) fn canonicalize_references(trace: &mut Trace) {
-    let aliases: smallvec::SmallVec<[TraceValueId; 32]> = trace
+    let aliases: crate::napalm_arena::ScratchVec<TraceValueId> = trace
         .values
         .iter()
         .map(|v| trace.canonical_value(v.id))

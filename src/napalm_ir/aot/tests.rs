@@ -1,3 +1,4 @@
+use std::vec::Vec;
 use super::*;
 use crate::napalm_build_pipeline::BuildCompilationPipeline;
 use crate::napalm_ir::{verify_function, Builder};

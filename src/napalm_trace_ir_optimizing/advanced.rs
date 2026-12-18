@@ -1,8 +1,9 @@
 //! Analyses for the trace CFG: preheader -> linear guarded body -> backedge.
 //! Side exits are leaves, so execution order is also the dominator-tree order.
+use crate::napalm_arena::ScratchVec as Vec;
 use super::*;
 use crate::napalm_ir::{CmpKind, F64BinOp, F64UnaryOp};
-use std::collections::VecDeque;
+use crate::napalm_arena::ScratchDeque as VecDeque;
 
 pub(super) fn order(trace: &Trace) -> Vec<usize> {
     let pre = PreheaderMask::new(trace);
@@ -138,8 +139,8 @@ pub struct SparseConditionalConstantPropagation;
 impl TraceOptimization for SparseConditionalConstantPropagation {
     fn optimize_trace(&mut self, trace: &mut Trace) -> bool {
         let n = trace.values.len();
-        let mut lattice = vec![Lattice::Unknown; n];
-        let mut users = vec![Vec::new(); n];
+        let mut lattice = crate::scratch_vec![Lattice::Unknown; n];
+        let mut users = crate::scratch_vec![Vec::new(); n];
         for node in &trace.nodes {
             for &result in &node.results {
                 node.kind.clone().visit_operands(|v| users[v.0 as usize].push(result));
@@ -153,7 +154,7 @@ impl TraceOptimization for SparseConditionalConstantPropagation {
             if let TraceValueOrigin::Alias(v) = value.origin { users[v.0 as usize].push(value.id); }
         }
         let mut queue: VecDeque<_> = trace.values.iter().map(|v| v.id).collect();
-        let mut queued = vec![true; n];
+        let mut queued = crate::scratch_vec![true; n];
         while let Some(id) = queue.pop_front() {
             queued[id.0 as usize] = false;
             let get = |v: TraceValueId| lattice[v.0 as usize];
@@ -345,7 +346,7 @@ impl TraceOptimization for ClassTypePropagation {
                         trace.stats.eliminated_guards += 1;
                         changed = true;
                     } else {
-                        let narrowed = classes.get(&value).map(|old| expected.iter().copied().filter(|c| old.contains(c)).collect()).unwrap_or(expected);
+                        let narrowed: Vec<u64> = classes.get(&value).map(|old| expected.iter().copied().filter(|c| old.contains(c)).collect()).unwrap_or_else(|| expected.into());
                         classes.insert(value, narrowed.clone());
                         for &result in &trace.nodes[id].results { classes.insert(result, narrowed.clone()); }
                     }
@@ -371,8 +372,8 @@ impl TraceOptimization for ClassTypePropagation {
 fn anchor_exit(trace: &mut Trace) -> SideExitId {
     let id = SideExitId(trace.exits.len() as u32);
     trace.exits.push(SideExit { id, target: ExitTarget::Interpreter(trace.anchor.location),
-        frames: vec![FrameSnapshot { disposition: FrameDisposition::Existing { depth_from_top: 0 }, writes: vec![] }], linked_trace: None,
-        virtuals: Vec::new(), absolute_writes: Vec::new() });
+        frames: std::vec![FrameSnapshot { disposition: FrameDisposition::Existing { depth_from_top: 0 }, writes: std::vec![] }], linked_trace: None,
+        virtuals: std::vec::Vec::new(), absolute_writes: std::vec::Vec::new() });
     id
 }
 
@@ -637,8 +638,8 @@ fn load(kind: &TraceInst, rep: TraceRep) -> Option<Memory> {
         TraceInst::HeapListLen { list, .. } => Memory::ListLen(*list),
         TraceInst::HeapListGet { list, index, .. } => Memory::List(*list, *index),
         TraceInst::HeapMapLen { map, .. } => Memory::MapLen(*map),
-        TraceInst::HeapMapGetShaped { map, key, expected_key, shape, slot, .. } => Memory::Map(*map, *key, expected_key.clone(), *shape, *slot),
-        TraceInst::HeapMapGetPic { map, key, expected_key, entries, .. } => Memory::MapPic(*map, *key, expected_key.clone(), entries.clone()),
+        TraceInst::HeapMapGetShaped { map, key, expected_key, shape, slot, .. } => Memory::Map(*map, *key, Vec::from(expected_key.as_slice()), *shape, *slot),
+        TraceInst::HeapMapGetPic { map, key, expected_key, entries, .. } => Memory::MapPic(*map, *key, Vec::from(expected_key.as_slice()), Vec::from(entries.as_slice())),
         TraceInst::HeapStringLen { string, valid_utf8, .. } => Memory::StringLen(*string, *valid_utf8),
         // Both index by code point (equal for ASCII text), hence one key.
         TraceInst::HeapStringAsciiCodePointAt { string, index, .. }
@@ -653,7 +654,7 @@ fn store(kind: &TraceInst, trace: &Trace) -> Option<(Memory, TraceValueId)> {
         TraceInst::HeapStoreField { object, slot, value, .. } => (Memory::Field(*object, *slot), *value),
         TraceInst::HeapStoreCell { cell, value, .. } => (Memory::Cell(*cell), *value),
         TraceInst::HeapListSet { list, index, value, .. } => (Memory::List(*list, *index), *value),
-        TraceInst::HeapMapSetShaped { map, key, expected_key, shape, slot, value, .. } => (Memory::Map(*map, *key, expected_key.clone(), *shape, *slot), *value),
+        TraceInst::HeapMapSetShaped { map, key, expected_key, shape, slot, value, .. } => (Memory::Map(*map, *key, Vec::from(expected_key.as_slice()), *shape, *slot), *value),
         _ => return None,
     })
 }
@@ -1787,7 +1788,7 @@ fn guard_fingerprint(trace: &Trace, kind: &TraceInst) -> Option<GuardFingerprint
             ..
         } => GuardFingerprint::Type(canonical(trace, *value), *expected),
         TraceInst::GuardClass { value, classes, .. } => {
-            let mut classes = classes.clone();
+            let mut classes = Vec::from(classes.as_slice());
             classes.sort_unstable();
             classes.dedup();
             GuardFingerprint::Class(canonical(trace, *value), classes)
@@ -2082,7 +2083,7 @@ impl TraceOptimization for DeadCodeElimination {
 
         let mut live_values = HashSet::<TraceValueId>::default();
         let mut work = Vec::<TraceValueId>::new();
-        let mut live_nodes = vec![false; trace.nodes.len()];
+        let mut live_nodes = crate::scratch_vec![false; trace.nodes.len()];
         let push = |value: TraceValueId,
                     live_values: &mut HashSet<TraceValueId>,
                     work: &mut Vec<TraceValueId>| {
@@ -2196,6 +2197,7 @@ impl TraceOptimization for DeadCodeElimination {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_bytecode::{BytecodePc, Reg};
     use crate::napalm_ir::FuncId;

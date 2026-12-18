@@ -36,7 +36,8 @@
 
 #![allow(dead_code)]
 
-use crate::napalm_collections::{HashMap, HashSet, SmallMap16};
+use crate::napalm_arena::ScratchVec as Vec;
+use crate::napalm_arena::{ScratchMap as HashMap, ScratchSet as HashSet, ScratchSmallMap16 as SmallMap16};
 use smallvec::SmallVec;
 
 use crate::napalm_ir::{
@@ -89,7 +90,8 @@ pub struct EscapeInfo {
 pub struct EscapeAnalysis;
 
 impl EscapeAnalysis {
-    pub fn analyze(function: &Function) -> Vec<EscapeInfo> {
+    pub fn analyze(function: &Function) -> std::vec::Vec<EscapeInfo> {
+        let _scratch = crate::napalm_arena::StageArena::enter("hir-analysis");
         let analysis = Analysis::run(function);
         analysis
             .candidates
@@ -160,7 +162,7 @@ struct Cfg {
 impl Cfg {
     fn build(function: &Function) -> Self {
         let n = function.blocks.len();
-        let mut succs = vec![Vec::new(); n];
+        let mut succs = crate::scratch_vec![Vec::new(); n];
         for (ix, block) in function.blocks.iter().enumerate() {
             let Some(term) = block.insts.last().and_then(|id| function.node(*id)) else {
                 continue;
@@ -185,11 +187,11 @@ impl Cfg {
         }
 
         let entry = function.entry.0 as usize;
-        let mut reachable = vec![false; n];
+        let mut reachable = crate::scratch_vec![false; n];
         let mut post = Vec::with_capacity(n);
         if entry < n {
             reachable[entry] = true;
-            let mut stack = vec![(entry, 0usize)];
+            let mut stack = crate::scratch_vec![(entry, 0usize)];
             while let Some(top) = stack.last_mut() {
                 let (block, next) = *top;
                 if next < succs[block].len() {
@@ -206,12 +208,12 @@ impl Cfg {
             }
         }
         let rpo: Vec<usize> = post.into_iter().rev().collect();
-        let mut rpo_index = vec![NONE; n];
+        let mut rpo_index = crate::scratch_vec![NONE; n];
         for (index, &block) in rpo.iter().enumerate() {
             rpo_index[block] = index;
         }
 
-        let mut preds = vec![Vec::new(); n];
+        let mut preds = crate::scratch_vec![Vec::new(); n];
         for &block in &rpo {
             for &succ in &succs[block] {
                 preds[succ].push(block);
@@ -219,7 +221,7 @@ impl Cfg {
         }
 
         // Cooper-Harvey-Kennedy iterative dominators.
-        let mut idom = vec![NONE; n];
+        let mut idom = crate::scratch_vec![NONE; n];
         if !rpo.is_empty() {
             idom[entry] = entry;
             let mut changed = true;
@@ -245,19 +247,19 @@ impl Cfg {
             }
         }
 
-        let mut children = vec![Vec::new(); n];
+        let mut children = crate::scratch_vec![Vec::new(); n];
         for &block in &rpo {
             if block != entry && idom[block] != NONE {
                 children[idom[block]].push(block);
             }
         }
-        let mut dom_pre = vec![0u32; n];
-        let mut dom_post = vec![0u32; n];
+        let mut dom_pre = crate::scratch_vec![0u32; n];
+        let mut dom_post = crate::scratch_vec![0u32; n];
         if !rpo.is_empty() {
             let mut counter = 0u32;
             dom_pre[entry] = counter;
             counter += 1;
-            let mut stack = vec![(entry, 0usize)];
+            let mut stack = crate::scratch_vec![(entry, 0usize)];
             while let Some(top) = stack.last_mut() {
                 let (block, next) = *top;
                 if next < children[block].len() {
@@ -356,7 +358,7 @@ struct Candidate {
     /// physical hidden-shape slot is deliberately not part of PEA state.
     properties: Vec<(StructuralLayoutId, PropertySlotId)>,
     /// Typed aliases produced by successful persistent contract binds.
-    aliases: SmallVec<[ValueId; 2]>,
+    aliases: Vec<ValueId>,
     /// A single structural contract may be virtualized when its validation is
     /// statically proven.
     structural_bind: Option<StructuralBind>,
@@ -734,10 +736,10 @@ fn prepare_structural_map(
         return false;
     }
 
-    let mut present_at_bind = vec![false; fields.len()];
-    let mut value_at_bind = vec![None; fields.len()];
-    let mut first_before_bind = vec![None::<StructuralStoreSite>; fields.len()];
-    let mut stores = vec![Vec::<StructuralStoreSite>::new(); fields.len()];
+    let mut present_at_bind = crate::scratch_vec![false; fields.len()];
+    let mut value_at_bind = crate::scratch_vec![None; fields.len()];
+    let mut first_before_bind = crate::scratch_vec![None::<StructuralStoreSite>; fields.len()];
+    let mut stores = crate::scratch_vec![Vec::<StructuralStoreSite>::new(); fields.len()];
     let mut escape_before_bind = false;
 
     for (&block, block_uses) in uses {
@@ -1061,7 +1063,7 @@ impl Analysis {
                     source: node.source,
                     slots: Vec::new(),
                     properties: Vec::new(),
-                    aliases: SmallVec::new(),
+                    aliases: Vec::new(),
                     structural_bind: None,
                     list_bind: None,
                     list_partial_escape: false,
@@ -1071,7 +1073,7 @@ impl Analysis {
             }
         }
 
-        let mut valid = vec![true; candidates.len()];
+        let mut valid = crate::scratch_vec![true; candidates.len()];
 
         // Deopt snapshots would need rematerialization metadata.
         for deopt in &function.deopts {
@@ -1086,8 +1088,8 @@ impl Analysis {
             }
         }
 
-        let mut uses: Vec<HashMap<usize, Vec<Use>>> = vec![HashMap::default(); candidates.len()];
-        let mut seen: SmallVec<[ValueId; 8]> = SmallVec::new();
+        let mut uses: Vec<HashMap<usize, Vec<Use>>> = crate::scratch_vec![HashMap::default(); candidates.len()];
+        let mut seen: Vec<ValueId> = Vec::new();
         for &block in &cfg.rpo {
             for (pos, &inst) in function.blocks[block].insts.iter().enumerate() {
                 let Some(node) = function.node(inst) else {
@@ -1190,8 +1192,8 @@ impl Analysis {
             }
         }
 
-        let mut structural_safe = vec![true; candidates.len()];
-        let mut list_safe = vec![true; candidates.len()];
+        let mut structural_safe = crate::scratch_vec![true; candidates.len()];
+        let mut list_safe = crate::scratch_vec![true; candidates.len()];
         for index in 0..candidates.len() {
             structural_safe[index] = prepare_structural_map(function, &cfg, &mut candidates[index], &uses[index]);
             list_safe[index] = prepare_typed_list(function, &mut candidates[index], &uses[index]);
@@ -1248,13 +1250,13 @@ fn crosses_exception(
     if function.exception_regions.is_empty() {
         return false;
     }
-    let mut handlers = vec![Vec::new(); function.blocks.len()];
+    let mut handlers = crate::scratch_vec![Vec::new(); function.blocks.len()];
     for region in &function.exception_regions {
         for block in &region.protected_blocks {
             handlers[block.0 as usize].push(region.handler.0 as usize);
         }
     }
-    let mut live_in = vec![false; function.blocks.len()];
+    let mut live_in = crate::scratch_vec![false; function.blocks.len()];
     loop {
         let mut changed = false;
         for &block in cfg.rpo.iter().rev() {
@@ -1344,16 +1346,16 @@ fn analyze_candidate(cfg: &Cfg, candidate: &Candidate, uses: &HashMap<usize, Vec
     let alloc_block = candidate.block;
     let in_region = |block: usize| cfg.strictly_dominates(alloc_block, block);
 
-    let mut in_state = vec![VState::Unknown; n];
-    let mut out_state = vec![VState::Unknown; n];
-    let mut forced_end = vec![false; n];
-    let mut queued = vec![false; n];
-    let mut worklist = std::collections::VecDeque::new();
+    let mut in_state = crate::scratch_vec![VState::Unknown; n];
+    let mut out_state = crate::scratch_vec![VState::Unknown; n];
+    let mut forced_end = crate::scratch_vec![false; n];
+    let mut queued = crate::scratch_vec![false; n];
+    let mut worklist = crate::napalm_arena::ScratchDeque::new();
     worklist.push_back(alloc_block);
     queued[alloc_block] = true;
 
     let push_succs = |block: usize,
-                      worklist: &mut std::collections::VecDeque<usize>,
+                      worklist: &mut crate::napalm_arena::ScratchDeque<usize>,
                       queued: &mut Vec<bool>| {
         for &succ in &cfg.succs[block] {
             if in_region(succ) && !queued[succ] {
@@ -1451,7 +1453,7 @@ struct VarLayout {
 
 impl VarLayout {
     fn new(candidates: &[Candidate], selected: &[usize]) -> Self {
-        let mut base = vec![NONE; candidates.len()];
+        let mut base = crate::scratch_vec![NONE; candidates.len()];
         let mut total = 0;
         for &index in selected {
             base[index] = total;
@@ -1505,11 +1507,11 @@ struct SsaBuilder {
 impl SsaBuilder {
     fn new(blocks: usize, var_types: Vec<Option<Type>>) -> Self {
         Self {
-            defs: vec![SmallMap16::default(); blocks],
-            entry: vec![SmallMap16::default(); blocks],
-            processed: vec![false; blocks],
+            defs: crate::scratch_vec![SmallMap16::default(); blocks],
+            entry: crate::scratch_vec![SmallMap16::default(); blocks],
+            processed: crate::scratch_vec![false; blocks],
             pending: Vec::new(),
-            new_params: vec![Vec::new(); blocks],
+            new_params: crate::scratch_vec![Vec::new(); blocks],
             var_types,
         }
     }
@@ -1523,7 +1525,7 @@ impl SsaBuilder {
             return value;
         }
         // Walk single-predecessor chains iteratively, then resolve backwards.
-        let mut chain: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut chain: Vec<usize> = Vec::new();
         let mut current = block;
         let value = loop {
             if let Some(&value) = self.entry[current].get(&var) {
@@ -1574,9 +1576,9 @@ struct Rewriter<'a> {
     selected: Vec<bool>,
     alloc_of: HashMap<InstId, usize>,
     /// (block, pos) -> uses of selected candidates.
-    events: HashMap<(usize, usize), SmallVec<[(usize, UseOp); 2]>>,
+    events: HashMap<(usize, usize), Vec<(usize, UseOp)>>,
     /// Immutable operands of virtual ranges/closures/lists (after rewriting).
-    fixed: Vec<SmallVec<[ValueId; 4]>>,
+    fixed: Vec<Vec<ValueId>>,
     state: Vec<VState>,
     rewritten: HashSet<InstId>,
     stats: ScalarReplacementStats,
@@ -1597,10 +1599,10 @@ fn run_round(function: &mut Function, stats: &mut ScalarReplacementStats) -> boo
     neutralize_unreachable_blocks(function, &analysis.cfg);
 
     let layout = VarLayout::new(&analysis.candidates, &selected);
-    let mut var_types = vec![None; layout.total];
-    let mut selected_mask = vec![false; analysis.candidates.len()];
+    let mut var_types = crate::scratch_vec![None; layout.total];
+    let mut selected_mask = crate::scratch_vec![false; analysis.candidates.len()];
     let mut alloc_of = HashMap::default();
-    let mut events: HashMap<(usize, usize), SmallVec<[(usize, UseOp); 2]>> = HashMap::default();
+    let mut events: HashMap<(usize, usize), Vec<(usize, UseOp)>> = HashMap::default();
     for &index in &selected {
         selected_mask[index] = true;
         var_types[layout.reference(index)] = Some(analysis.candidates[index].ty.clone());
@@ -1635,8 +1637,8 @@ fn run_round(function: &mut Function, stats: &mut ScalarReplacementStats) -> boo
         selected: selected_mask,
         alloc_of,
         events,
-        fixed: vec![SmallVec::new(); analysis.candidates.len()],
-        state: vec![VState::Unknown; analysis.candidates.len()],
+        fixed: crate::scratch_vec![Vec::new(); analysis.candidates.len()],
+        state: crate::scratch_vec![VState::Unknown; analysis.candidates.len()],
         rewritten: HashSet::default(),
         stats: ScalarReplacementStats::default(),
     };
@@ -1741,7 +1743,7 @@ impl<'a> Rewriter<'a> {
             }
         }
 
-        function.blocks[block].insts = new_insts;
+        function.blocks[block].insts = new_insts.into_vec();
         self.ssa.processed[block] = true;
     }
 
@@ -1778,7 +1780,7 @@ impl<'a> Rewriter<'a> {
                 self.fixed[index] = capacity.iter().copied().collect();
             }
             (Shape::Range { .. }, Inst::MakeRange { from, to, .. }) => {
-                self.fixed[index] = SmallVec::from_slice(&[*from, *to]);
+                self.fixed[index] = crate::scratch_vec![*from, *to];
             }
             (Shape::Closure { .. }, Inst::MakeClosure { captures, .. }) => {
                 self.fixed[index] = captures.iter().copied().collect();
@@ -1801,7 +1803,7 @@ impl<'a> Rewriter<'a> {
                         candidate.source,
                     );
                     new_insts.extend([null_inst, false_inst, true_inst]);
-                    self.fixed[index] = SmallVec::from_slice(&[false_results[0], true_results[0]]);
+                    self.fixed[index] = crate::scratch_vec![false_results[0], true_results[0]];
                     for property in 0..candidate.properties.len() {
                         self.ssa.write(
                             block,
@@ -2302,7 +2304,7 @@ fn neutralize_unreachable_blocks(function: &mut Function, cfg: &Cfg) {
             continue;
         }
         let (inst, _) = InstFactory::new(function).create(Inst::Unreachable, &[], None);
-        function.blocks[block].insts = vec![inst];
+        function.blocks[block].insts = std::vec![inst];
         repair_effect_chain(function, block);
     }
 }
@@ -2338,6 +2340,7 @@ fn debug_assert_no_removed_uses(function: &Function, candidates: &[Candidate], s
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_bytecodecompiler::BytecodeCompiler;
     use crate::napalm_interpreter::{Interpreter, ExecutionResult};

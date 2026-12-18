@@ -5,7 +5,7 @@
 //! registers but preserve unaffected SSA values across the call. Runtime-written result
 //! slots are explicitly reloaded afterwards.
 
-use crate::napalm_collections::{HashMap, HashSet, SmallMap, SmallSet};
+use crate::napalm_arena::{ScratchMap as HashMap, ScratchSet as HashSet, ScratchSmallMap as SmallMap, ScratchSmallSet as SmallSet};
 use crate::napalm_bytecode::{ArgReg, BytecodePc, Reg, RegisterKind, ReturnReg, SpecialReg, MAX_NAPALM_ARITY};
 use crate::napalm_ir::{BuiltinId, CmpKind, F64BinOp, F64UnaryOp, FuncId, IntBinOp, IntUnaryOp, StringId, Type};
 
@@ -1258,8 +1258,9 @@ impl TraceBuilder {
 /// Validate producers, use order, snapshots and loop representation boundaries
 /// before handing a trace to the unsafe native backend.
 pub fn verify_trace(t: &Trace) -> Result<(), Vec<String>> {
+    let _scratch = crate::napalm_arena::StageArena::enter("trace-verification");
     let mut errors = vec![];
-    let arena = bumpalo::Bump::new();
+    let arena = crate::napalm_arena::bump();
     let mut available = arena.alloc_slice_fill_copy(t.values.len(), false);
     for (index, value) in t.values.iter().enumerate() {
         if value.id.0 as usize != index { errors.push("noncanonical value ID".into()); }

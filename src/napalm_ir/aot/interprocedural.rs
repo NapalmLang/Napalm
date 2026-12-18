@@ -1,3 +1,4 @@
+use crate::napalm_arena::ScratchVec as Vec;
 use super::*;
 use super::scalar::{Operators, Scalar, evaluate, sccp};
 use crate::napalm_ir::{Block, EffectDef, EffectId, EffectValue, SpecializationOrigin, Value};
@@ -320,7 +321,7 @@ fn new_block(f: &mut Function, types: impl IntoIterator<Item = Type>) -> BlockId
         f.values.push(Value { id: value, ty, def: ValueDef::BlockParam(id, index as u16) });
         params.push(value);
     }
-    f.blocks.push(Block { id, params, effect, insts: Vec::new(), sealed: true });
+    f.blocks.push(Block { id, params: params.into_vec(), effect, insts: std::vec::Vec::new(), sealed: true });
     id
 }
 
@@ -370,7 +371,7 @@ fn inline_cfg_site(caller: &mut Function, call: InstId, callee: &Function, sites
             values.insert(old, new);
         }
     }
-    let to_cont = |value: ValueId| Inst::Jump { edge: Edge { target: cont, args: vec![value], effect: EffectId(0) } };
+    let to_cont = |value: ValueId| Inst::Jump { edge: Edge { target: cont, args: std::vec![value], effect: EffectId(0) } };
     for (block, &new_block_id) in callee.blocks.iter().zip(&blocks) {
         let mut insts = Vec::with_capacity(block.insts.len());
         for &id in &block.insts {
@@ -409,7 +410,7 @@ fn inline_cfg_site(caller: &mut Function, call: InstId, callee: &Function, sites
             insts.push(push_node(caller, call_kind, smallvec::smallvec![value], node.source));
             insts.push(push_node(caller, to_cont(value), SmallVec::new(), node.source));
         }
-        caller.blocks[new_block_id.0 as usize].insts = insts;
+        caller.blocks[new_block_id.0 as usize].insts = insts.into_vec();
     }
     // The call boundary trusts the callee's parameter types without a runtime
     // check. A narrowing Move expresses the same contract on the entry edge;
@@ -423,7 +424,7 @@ fn inline_cfg_site(caller: &mut Function, call: InstId, callee: &Function, sites
         caller.blocks[b].insts.push(id);
         entry_args.push(results[0]);
     }
-    let entry = Inst::Jump { edge: Edge { target: entry_block, args: entry_args, effect: EffectId(0) } };
+    let entry = Inst::Jump { edge: Edge { target: entry_block, args: entry_args.into_vec(), effect: EffectId(0) } };
     let jump = push_node(caller, entry, SmallVec::new(), call_source);
     caller.blocks[b].insts.push(jump);
 
@@ -441,10 +442,10 @@ fn inline_cfg_site(caller: &mut Function, call: InstId, callee: &Function, sites
 /// tail calls replace the current activation instead of nesting.
 fn evaluate_call(program: &Program, operators: &Operators, id: FuncId, args: &[Scalar], fuel: &mut usize, depth: usize) -> Option<Scalar> {
     if depth >= 32 { return None; }
-    let (mut f, mut incoming) = (program.function(id)?, args.to_vec());
+    let (mut f, mut incoming) = (program.function(id)?, Vec::from(args));
     'activation: loop {
         if !eligible(f) || !f.exception_regions.is_empty() { return None; }
-        let mut values = vec![None; f.values.len()];
+        let mut values = crate::scratch_vec![None; f.values.len()];
         let mut block = f.entry;
         loop {
             let current = &f.blocks[block.0 as usize];

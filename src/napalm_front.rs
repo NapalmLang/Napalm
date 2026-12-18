@@ -18,6 +18,7 @@
 #![allow(clippy::large_enum_variant)]
 #![allow(clippy::too_many_arguments)]
 
+use crate::napalm_arena::ScratchVec;
 use std::io;
 use std::ops::Range;
 
@@ -625,6 +626,18 @@ pub struct LexOutput {
 }
 
 pub fn lex(source: &str) -> LexOutput {
+    let _scratch = crate::napalm_arena::StageArena::enter("front");
+    let output = lex_scratch(source);
+    LexOutput { tokens: output.tokens.into_vec(), diagnostics: output.diagnostics }
+}
+
+#[derive(Debug)]
+struct ScratchLexOutput {
+    tokens: ScratchVec<Token>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+fn lex_scratch(source: &str) -> ScratchLexOutput {
     let (source, base_offset) = if source.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]) {
         (&source[3..], 3)
     } else {
@@ -642,9 +655,9 @@ pub fn lex(source: &str) -> LexOutput {
     }
 }
 
-fn lex_with_offset(source: &str, base_offset: usize) -> LexOutput {
+fn lex_with_offset(source: &str, base_offset: usize) -> ScratchLexOutput {
     let mut lexer = RawTokenKind::lexer(source);
-    let mut tokens = Vec::with_capacity(source.len() / 3 + 8);
+    let mut tokens = ScratchVec::with_capacity(source.len() / 3 + 8);
     let mut diagnostics = Vec::new();
 
     while let Some(raw) = lexer.next() {
@@ -701,7 +714,7 @@ fn lex_with_offset(source: &str, base_offset: usize) -> LexOutput {
 
     let eof = base_offset + source.len();
     tokens.push(Token::new(TokenKind::Eof, Span::empty(eof)));
-    LexOutput {
+    ScratchLexOutput {
         tokens,
         diagnostics,
     }
@@ -1850,7 +1863,8 @@ impl ParseOutput {
 }
 
 pub fn parse(source_name: &str, source: &str) -> ParseOutput {
-    let lexed = lex(source);
+    let _scratch = crate::napalm_arena::StageArena::enter("front");
+    let lexed = lex_scratch(source);
     let mut parser = Parser::new(source_name, source, lexed.tokens);
     parser.diagnostics.extend(lexed.diagnostics);
     let module = parser.parse_module();
@@ -1883,14 +1897,14 @@ type PResult<T> = Result<T, ()>;
 struct Parser<'a> {
     source_name: &'a str,
     source: &'a str,
-    tokens: Vec<Token>,
+    tokens: ScratchVec<Token>,
     current: usize,
     diagnostics: Vec<Diagnostic>,
     recursion_depth: usize,
 }
 
 impl<'a> Parser<'a> {
-    fn new(source_name: &'a str, source: &'a str, tokens: Vec<Token>) -> Self {
+    fn new(source_name: &'a str, source: &'a str, tokens: ScratchVec<Token>) -> Self {
         Self {
             source_name,
             source,

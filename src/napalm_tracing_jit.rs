@@ -44,6 +44,7 @@
 #![allow(clippy::type_complexity)]
 #![allow(dead_code)]
 
+use crate::napalm_arena::{ScratchVec, ScratchMap, ScratchSet};
 use crate::napalm_collections::{HashMap, HashSet, SmallMap, SmallMap16, SmallSet, SmallSet16};
 use std::error::Error;
 use std::ffi::c_void;
@@ -2431,7 +2432,7 @@ impl<'a> TraceRecorder<'a> {
             return Ok(None);
         }
         let null = builder.constant(TraceConstant::Null);
-        let mut fields = vec![null; layout.kind.slots()];
+        let mut fields = crate::scratch_vec![null; layout.kind.slots()];
         // Source order: a duplicate key keeps its last value.
         for (&slot, reg) in layout.operand_slots.iter().zip(&op.args) {
             let value = self.read_gpr(builder, reg.0, TraceType::Any, TraceRep::Tagged)?;
@@ -2439,7 +2440,7 @@ impl<'a> TraceRecorder<'a> {
         }
         let exit = exit.unwrap_or_else(|| builder.add_side_exit(ExitReason::GuardValue, op.location.pc));
         let object = builder.emit1(
-            TraceInst::NewObject { kind: layout.kind, fields, exit },
+            TraceInst::NewObject { kind: layout.kind, fields: fields.into_vec(), exit },
             TraceType::Any,
             TraceRep::Tagged,
         );
@@ -2646,7 +2647,7 @@ impl<'a> TraceRecorder<'a> {
     }
 
     /// Non-GC counterpart of runtime_gc_specialized. This is useful for
-    /// container mutations that require Rust Vec/hash-map bookkeeping but never
+    /// container mutations that require Rust ScratchVec/hash-map bookkeeping but never
     /// allocate through the Napalm collector. The trace skips opcode redispatch
     /// while preserving unrelated SSA and precise non-GC leaf semantics.
     fn runtime_leaf_specialized(
@@ -3977,7 +3978,7 @@ impl<'a> TraceRecorder<'a> {
             TraceRep::Tagged,
         );
 
-        let mut args = Vec::with_capacity(op.args.len());
+        let mut args = ScratchVec::with_capacity(op.args.len());
         for reg in &op.args {
             args.push(self.read_gpr(builder, reg.0, TraceType::Any, TraceRep::Tagged)?);
         }
@@ -3988,7 +3989,7 @@ impl<'a> TraceRecorder<'a> {
             function_index,
             Reg(op.a),
             receiver,
-            args,
+            args.into_vec(),
         );
         self.write_gpr(builder, op.a, result);
         builder.trace_mut().stats.devirtualized_calls += 1;
@@ -4104,7 +4105,7 @@ impl<'a> TraceRecorder<'a> {
             .ok_or(RecordingAbort::UnsupportedCall)?;
 
         let closure = self.read_gpr(builder, op.b, TraceType::Any, TraceRep::Tagged)?;
-        let mut args = Vec::with_capacity(op.args.len());
+        let mut args = ScratchVec::with_capacity(op.args.len());
         for reg in &op.args {
             args.push(self.read_gpr(builder, reg.0, TraceType::Any, TraceRep::Tagged)?);
         }
@@ -4126,7 +4127,7 @@ impl<'a> TraceRecorder<'a> {
             function_index,
             Reg(op.a),
             closure,
-            args,
+            args.into_vec(),
             capture_count,
             exit,
         );
@@ -4267,7 +4268,7 @@ impl<'a> TraceRecorder<'a> {
 
         // Load the current elements every native execution. The specialization is
         // only on arity/dispatch; argument values remain fully dynamic.
-        let mut args = Vec::with_capacity(arity);
+        let mut args = ScratchVec::with_capacity(arity);
         for index in 0..arity {
             let index = builder.constant(TraceConstant::Int32(index as i32));
             args.push(builder.emit1(
@@ -4283,7 +4284,7 @@ impl<'a> TraceRecorder<'a> {
             function_index,
             Reg(op.a),
             receiver,
-            args,
+            args.into_vec(),
         );
         self.write_gpr(builder, op.a, result);
         builder.trace_mut().stats.devirtualized_calls += 1;
@@ -4382,7 +4383,7 @@ impl<'a> TraceRecorder<'a> {
             exit,
         });
 
-        let mut args = Vec::with_capacity(arity);
+        let mut args = ScratchVec::with_capacity(arity);
         for index in 0..arity {
             let index = builder.constant(TraceConstant::Int32(index as i32));
             args.push(builder.emit1(
@@ -4396,7 +4397,7 @@ impl<'a> TraceRecorder<'a> {
             ));
         }
 
-        let mut registers = vec![None; 256];
+        let mut registers = crate::scratch_vec![None; 256];
         for binding in &callee.frame.parameters {
             if binding.kind != RegisterKind::Value {
                 return Err(RecordingAbort::UnsupportedCall);
@@ -6002,7 +6003,7 @@ impl<'a> TraceRecorder<'a> {
                         shape: access.shape,
                         slot: access.slot as u32,
                     };
-                    let mut entries = Vec::with_capacity(4);
+                    let mut entries = ScratchVec::with_capacity(4);
                     entries.push(current);
                     for entry in runtime.trace_structural_map_pic(op.location, layout, slot) {
                         if entries.iter().any(|known| known.shape == entry.shape) {
@@ -6018,7 +6019,7 @@ impl<'a> TraceRecorder<'a> {
                             map,
                             key,
                             expected_key: access.key_bytes,
-                            entries,
+                            entries: entries.into_vec(),
                             exit,
                         }
                     } else {
@@ -6270,7 +6271,7 @@ impl<'a> TraceRecorder<'a> {
                 let _guarded = builder.emit1(
                     TraceInst::GuardClass {
                         value: class,
-                        classes: vec![class_key],
+                        classes: std::vec![class_key],
                         exit,
                     },
                     TraceType::Any,
@@ -6316,7 +6317,7 @@ impl<'a> TraceRecorder<'a> {
                 let _guarded = builder.emit1(
                     TraceInst::GuardClass {
                         value: class,
-                        classes: vec![class_key],
+                        classes: std::vec![class_key],
                         exit,
                     },
                     TraceType::Any,
@@ -6718,7 +6719,7 @@ impl<'a> TraceRecorder<'a> {
 
             // List -> List spread is hot enough to deserve a dedicated runtime
             // helper. The trace guards both operands as Lists, commits roots, then
-            // calls the extracted Vec-extension body directly without redispatching
+            // calls the extracted ScratchVec-extension body directly without redispatching
             // h_list_spread. The handled result is therefore a native constant.
             ListSpread => {
                 let destination = self.read_gpr(builder, op.b, TraceType::Any, TraceRep::Tagged)?;
@@ -6823,7 +6824,7 @@ impl<'a> TraceRecorder<'a> {
                     if op.opcode == ListAppend && !runtime.trace_reactive_tracking_active() {
                         // ListAppend (list literals, comprehensions) has exactly
                         // the `list.push` semantics: contract check, barrier,
-                        // Vec push and external-byte accounting, none of which
+                        // ScratchVec push and external-byte accounting, none of which
                         // can collect. The native push helper keeps the append
                         // inside the trace instead of a full GC-leaf runtime
                         // boundary; a declined push (shared list, contract
@@ -6943,7 +6944,7 @@ impl<'a> TraceRecorder<'a> {
                     if let Some(class) = runtime.trace_receiver_class(physical) {
                         let exit = builder.add_side_exit(ExitReason::GuardValue, op.location.pc);
                         let result = builder.emit1(
-                            TraceInst::GuardClass { value: source, classes: vec![class], exit },
+                            TraceInst::GuardClass { value: source, classes: std::vec![class], exit },
                             TraceType::Any,
                             TraceRep::Tagged,
                         );
@@ -7064,7 +7065,7 @@ impl<'a> TraceRecorder<'a> {
         builder.ensure_loop_entries();
         // Collect root-frame entry values first. We must not mutate the vector
         // while iterating it.
-        let entries: Vec<(FrameSlot, TraceValueId, TraceType, TraceRep)> = builder
+        let entries: ScratchVec<(FrameSlot, TraceValueId, TraceType, TraceRep)> = builder
             .trace()
             .values
             .iter()
@@ -7175,6 +7176,7 @@ impl<'a> TraceRecorder<'a> {
         runtime: &mut R,
         mode: RecordingMode,
     ) -> Result<Trace, RecordOutcome> {
+        let _scratch = crate::napalm_arena::StageArena::enter("trace-recording");
         let program_ptr = runtime.trace_program() as *const BytecodeProgram;
         let program = unsafe { &*program_ptr };
 
@@ -7228,7 +7230,7 @@ impl<'a> TraceRecorder<'a> {
 
         let mut steps = 0usize;
         let mut runtime_end = false;
-        let mut visited = HashSet::with_capacity_and_hasher(self.options.max_trace_steps.min(4096), Default::default());
+        let mut visited = ScratchSet::with_capacity_and_hasher_in(self.options.max_trace_steps.min(4096), Default::default(), Default::default());
 
         loop {
             if steps >= self.options.max_trace_steps {
@@ -7315,7 +7317,7 @@ impl<'a> TraceRecorder<'a> {
                 _ => None,
             };
             if let Some(resume) = resume {
-                let mut types: Vec<(FrameSlot, Type)> = function
+                let mut types: ScratchVec<(FrameSlot, Type)> = function
                     .chunk
                     .types_at(resume)
                     .iter()
@@ -12833,7 +12835,7 @@ mod tests {
             &mut slots,
             VmBindingKey::new(VmBindingKind::MethodEpoch, 7),
         );
-        assert_eq!(words, vec![7, 7]);
+        assert_eq!(words.as_slice(), &[7, 7]);
         assert_eq!(keys.len(), 2);
         assert_ne!(keys[0], keys[1]);
     }

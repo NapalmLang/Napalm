@@ -8,6 +8,7 @@
 //! live GPRs for the interpreter. `depth` is the native chain depth. The
 //! result is a tagged word, or `WFJIT_BAILOUT` after a deoptimization.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use super::wf_ir::*;
 use super::*;
 use crate::napalm_lir::{
@@ -102,15 +103,15 @@ fn bank_entry_facts(ir: &WfFunction) -> Vec<Vec<Option<WfValue>>> {
     const REGISTERS: usize = 256;
     let count = ir.blocks.len();
     let independent = bank_gc_independent(ir);
-    let empty = || vec![None; REGISTERS];
-    let mut incoming: Vec<SmallVec<[(usize, usize); 2]>> = vec![SmallVec::new(); count];
+    let empty = || crate::scratch_vec![None; REGISTERS];
+    let mut incoming: Vec<SmallVec<[(usize, usize); 2]>> = crate::scratch_vec![SmallVec::new(); count];
     for (pred, block) in ir.blocks.iter().enumerate() {
         for (slot, edge) in wf_edges(block.terminator.as_ref().expect("WF terminator")).enumerate() {
             incoming[edge.target.0 as usize].push((pred, slot));
         }
     }
-    let mut entry = vec![None::<Vec<Option<WfValue>>>; count];
-    let mut exit = vec![None::<Vec<Option<WfValue>>>; count];
+    let mut entry = crate::scratch_vec![None::<Vec<Option<WfValue>>>; count];
+    let mut exit = crate::scratch_vec![None::<Vec<Option<WfValue>>>; count];
     entry[0] = Some(empty());
     // Fixed point with a conservative bailout for pathological cyclic CFGs.
     for _ in 0..(count.saturating_mul(4).saturating_add(16)) {
@@ -184,7 +185,7 @@ fn bank_entry_facts(ir: &WfFunction) -> Vec<Vec<Option<WfValue>>> {
             return entry.into_iter().map(|facts| facts.unwrap_or_else(empty)).collect();
         }
     }
-    vec![empty(); count]
+    crate::scratch_vec![empty(); count]
 }
 
 fn wf_edges(terminator: &WfTerminator) -> impl Iterator<Item = &WfEdge> {
@@ -1391,7 +1392,7 @@ impl Lowering<'_, '_> {
             self.b.switch_to_block(materialize);
         }
         let registers = &state.registers;
-        self.bank_known = self.deopt_known[deopt.0 as usize].take().unwrap_or_else(|| vec![None; 256]);
+        self.bank_known = self.deopt_known[deopt.0 as usize].take().unwrap_or_else(|| crate::scratch_vec![None; 256]);
         self.materialize(frame, registers);
         let root_map = self.b.ins().iconst(types::I32,
             self.ir.frame.gc_map_by_op[state.op_index as usize] as i64);
@@ -1451,6 +1452,7 @@ pub(super) fn lower_body(
     helpers: WfHelperRefs,
     entry_counter: Option<(usize, u64)>,
 ) {
+    let _scratch = crate::napalm_arena::StageArena::enter("wf-lir");
     let entry = b.create_block();
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
@@ -1499,21 +1501,21 @@ pub(super) fn lower_body(
         b,
         ir,
         fast_alloc,
-        values: vec![None; ir.value_types.len()],
+        values: crate::scratch_vec![None; ir.value_types.len()],
         relocated,
         blocks,
-        deopt_blocks: vec![None; ir.deopts.len()],
+        deopt_blocks: crate::scratch_vec![None; ir.deopts.len()],
         vm: params[0],
         frame,
         depth: params[2],
         params: params[3..].iter().copied().collect(),
         helpers,
         count_calls: wfjit_call_counters_enabled(),
-        bank_known: vec![None; 256],
+        bank_known: crate::scratch_vec![None; 256],
         gc_independent,
         field_written: SmallVec::new(),
         local_objects: SmallVec::new(),
-        deopt_known: vec![None; ir.deopts.len()],
+        deopt_known: crate::scratch_vec![None; ir.deopts.len()],
         may_nest,
         bail: None,
         tails: [None, None],
@@ -1924,6 +1926,7 @@ fn call_native_value_helper(
 
 #[cfg(test)]
 mod bank_dataflow_tests {
+    use std::vec::Vec;
     use super::*;
 
     #[test]

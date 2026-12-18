@@ -51,9 +51,10 @@
 //!
 //! `NAPALM_LIR_OPT=0` skips the pipeline.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use super::optimizer::*;
 use super::*;
-use crate::napalm_collections::{HashMap, HashSet};
+use crate::napalm_arena::{ScratchMap as HashMap, ScratchSet as HashSet};
 
 /// Optimize one LIR function in place.
 pub fn optimize(f: &mut Function) -> Result<(), String> {
@@ -256,7 +257,7 @@ fn eval_inst(f: &Function, data: &InstData, ty: Type, get: &dyn Fn(Value) -> Opt
 /// Remove the instructions in `dead` from their blocks.
 fn remove_insts(f: &mut Function, dead: &[Inst]) {
     if dead.is_empty() { return; }
-    let mut is_dead = vec![false; f.insts.len()];
+    let mut is_dead = crate::scratch_vec![false; f.insts.len()];
     for inst in dead { is_dead[inst.index()] = true; }
     for block in &mut f.blocks {
         block.insts.retain(|inst| !is_dead[inst.index()]);
@@ -290,7 +291,7 @@ fn decided_branch(f: &Function, inst: Inst, truth: bool) -> Option<InstData> {
 /// returns a token handed back to `exit` after them.
 fn walk_dominators<T>(cfg: &Cfg, root: Block, mut enter: impl FnMut(Block) -> T, mut exit: impl FnMut(Block, T)) {
     enum Step<T> { Enter(Block), Exit(Block, T) }
-    let mut stack = vec![Step::Enter(root)];
+    let mut stack = crate::scratch_vec![Step::Enter(root)];
     while let Some(step) = stack.pop() {
         match step {
             Step::Enter(block) => {
@@ -325,8 +326,8 @@ impl LirOptimization for StackScalarReplacement {
         // addresses derived from each slot (value -> (slot, byte offset)),
         // the accesses through them, and the slots whose address escapes.
         let mut derived: HashMap<Value, (usize, i64)> = HashMap::default();
-        let mut accesses: Vec<Vec<(Inst, i64, Type)>> = vec![Vec::new(); slot_count];
-        let mut escaped = vec![false; slot_count];
+        let mut accesses: Vec<Vec<(Inst, i64, Type)>> = crate::scratch_vec![Vec::new(); slot_count];
+        let mut escaped = crate::scratch_vec![false; slot_count];
         for &block in &cfg.rpo {
             for &inst in &f.blocks[block.index()].insts {
                 let node = &f.insts[inst.index()];
@@ -404,8 +405,8 @@ impl LirOptimization for SsaConstruction {
         let cfg = analyses.cfg(f);
         let entry_block = entry(f);
         let var_count = f.variables.len();
-        let mut def_blocks: Vec<Vec<Block>> = vec![Vec::new(); var_count];
-        let mut used = vec![false; var_count];
+        let mut def_blocks: Vec<Vec<Block>> = crate::scratch_vec![Vec::new(); var_count];
+        let mut used = crate::scratch_vec![false; var_count];
         for &block in &cfg.rpo {
             for &inst in &f.blocks[block.index()].insts {
                 match f.insts[inst.index()].data {
@@ -420,13 +421,13 @@ impl LirOptimization for SsaConstruction {
         }
         let frontiers = cfg.frontiers();
         // Parameter placement.
-        let mut converted = vec![false; var_count];
-        let mut added: Vec<Vec<(Variable, Value)>> = vec![Vec::new(); f.blocks.len()];
+        let mut converted = crate::scratch_vec![false; var_count];
+        let mut added: Vec<Vec<(Variable, Value)>> = crate::scratch_vec![Vec::new(); f.blocks.len()];
         for var in 0..var_count {
             if !used[var] { continue; }
-            let mut has_param = vec![false; f.blocks.len()];
+            let mut has_param = crate::scratch_vec![false; f.blocks.len()];
             let mut work: Vec<Block> = def_blocks[var].clone();
-            let mut queued = vec![false; f.blocks.len()];
+            let mut queued = crate::scratch_vec![false; f.blocks.len()];
             for b in &work { queued[b.index()] = true; }
             let mut placements = Vec::new();
             let mut supported = true;
@@ -466,12 +467,12 @@ impl LirOptimization for SsaConstruction {
         };
 
         // Renaming.
-        let mut stacks: Vec<Vec<Value>> = vec![Vec::new(); var_count];
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut stacks: Vec<Vec<Value>> = crate::scratch_vec![Vec::new(); var_count];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let mut dead: Vec<Inst> = Vec::new();
         let cfg_children = cfg.dom_children.clone();
         enum Step { Enter(Block), Exit(Vec<usize>) }
-        let mut stack = vec![Step::Enter(entry_block)];
+        let mut stack = crate::scratch_vec![Step::Enter(entry_block)];
         while let Some(step) = stack.pop() {
             match step {
                 Step::Enter(block) => {
@@ -570,7 +571,7 @@ fn remove_trivial_params(f: &mut Function, analyses: &mut Analyses, added: &[Vec
         }
         let Some((index, block, position, param, value)) = removed else { return };
         remove_block_param(f, block, position);
-        let mut aliases = vec![None; f.value_types.len()];
+        let mut aliases = crate::scratch_vec![None; f.value_types.len()];
         aliases[param.index()] = Some(value);
         replace_uses(f, &aliases);
         candidates.swap_remove(index);
@@ -722,8 +723,8 @@ impl LirOptimization for Sccp {
     fn run(&self, f: &mut Function, analyses: &mut Analyses) -> bool {
         let cfg = analyses.cfg(f);
         let entry_block = entry(f);
-        let mut users: Vec<Vec<Inst>> = vec![Vec::new(); f.value_types.len()];
-        let mut edge_users: Vec<Vec<(Block, usize, Value)>> = vec![Vec::new(); f.value_types.len()];
+        let mut users: Vec<Vec<Inst>> = crate::scratch_vec![Vec::new(); f.value_types.len()];
+        let mut edge_users: Vec<Vec<(Block, usize, Value)>> = crate::scratch_vec![Vec::new(); f.value_types.len()];
         for &block in &cfg.rpo {
             for &inst in &f.blocks[block.index()].insts {
                 let data = &f.insts[inst.index()].data;
@@ -745,15 +746,15 @@ impl LirOptimization for Sccp {
         }
         let mut state = SccpState {
             f: &*f,
-            lattice: vec![Lattice::Undefined; f.value_types.len()],
+            lattice: crate::scratch_vec![Lattice::Undefined; f.value_types.len()],
             users,
             edge_users,
-            block_executable: vec![false; f.blocks.len()],
-            edge_executable: vec![[false; 2]; f.blocks.len()],
-            block_work: vec![entry_block],
+            block_executable: crate::scratch_vec![false; f.blocks.len()],
+            edge_executable: crate::scratch_vec![[false; 2]; f.blocks.len()],
+            block_work: crate::scratch_vec![entry_block],
             inst_work: Vec::new(),
             param_work: Vec::new(),
-            queued: vec![false; f.insts.len()],
+            queued: crate::scratch_vec![false; f.insts.len()],
         };
         for &param in &f.blocks[entry_block.index()].params { state.lattice[param.index()] = Lattice::Varying; }
         state.block_executable[entry_block.index()] = true;
@@ -800,7 +801,7 @@ impl LirOptimization for Sccp {
             }
         }
         drop(state);
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let mut changed = !constant_params.is_empty();
         for (block, param, c) in constant_params {
             let (inst, results) = new_inst(f, block, const_data(c), &[f.value_type(param)]);
@@ -837,7 +838,7 @@ impl LirOptimization for InstCombine {
         let cfg = analyses.cfg(f);
         let defs = defs(f, cfg);
         let insts: Vec<Inst> = cfg.rpo.iter().flat_map(|b| f.blocks[b.index()].insts.iter().copied()).collect();
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let mut changed = false;
         for inst in insts {
             let node = &f.insts[inst.index()];
@@ -1002,7 +1003,7 @@ impl LirOptimization for SelectSimplification {
         let cfg = analyses.cfg(f);
         let defs = defs(f, cfg);
         let mut rewrites: Vec<(Inst, InstData)> = Vec::new();
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let mut swapped: Vec<Inst> = Vec::new();
         for &block in &cfg.rpo {
             for &inst in &f.blocks[block.index()].insts {
@@ -1090,7 +1091,7 @@ impl LirOptimization for Reassociation {
         let blocks = def_blocks(f, cfg);
         let rpo_index = cfg.rpo_index.clone();
         let order = cfg.rpo.clone();
-        let mut user: Vec<Option<Inst>> = vec![None; f.value_types.len()];
+        let mut user: Vec<Option<Inst>> = crate::scratch_vec![None; f.value_types.len()];
         for &block in &order {
             for &inst in &f.blocks[block.index()].insts {
                 for arg in f.insts[inst.index()].data.args() {
@@ -1108,7 +1109,7 @@ impl LirOptimization for Reassociation {
                 && associative(&f.insts[user.index()].data).is_some_and(|(o, ..)| o == op))
                 .then_some(def)
         };
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let mut changed = false;
         for block in order {
             let insts = f.blocks[block.index()].insts.clone();
@@ -1120,7 +1121,7 @@ impl LirOptimization for Reassociation {
                 // Leaves and constants of the tree.
                 let mut leaves: Vec<Value> = Vec::new();
                 let mut constants: Vec<i64> = Vec::new();
-                let mut stack = vec![root];
+                let mut stack = crate::scratch_vec![root];
                 let mut nodes = 0;
                 while let Some(node) = stack.pop() {
                     nodes += 1;
@@ -1240,7 +1241,7 @@ impl LirOptimization for KnownBitsSimplification {
         let cfg = analyses.cfg(f);
         let known = known_bits(f, cfg);
         let mut rewrites: Vec<(Inst, InstData)> = Vec::new();
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         for &block in &cfg.rpo {
             for &inst in &f.blocks[block.index()].insts {
                 let node = &f.insts[inst.index()];
@@ -1337,7 +1338,7 @@ impl LirOptimization for DemandedBitsSimplification {
         let known = known_bits(f, cfg);
         let demanded = demanded_bits(f, cfg, &defs, &known);
         let mut rewrites: Vec<(Inst, InstData)> = Vec::new();
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         for &block in &cfg.rpo {
             for &inst in &f.blocks[block.index()].insts {
                 let node = &f.insts[inst.index()];
@@ -1492,7 +1493,7 @@ impl LirOptimization for GlobalValueNumbering {
         let cfg = analyses.cfg(f);
         // Scoped table: an entered block adds keys, leaving it removes them.
         let table: std::cell::RefCell<HashMap<InstData, Value>> = std::cell::RefCell::new(HashMap::default());
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let mut changed = false;
         let resolve = |value: Value, aliases: &[Option<Value>]| aliases[value.index()].unwrap_or(value);
         let f_ref = &*f;
@@ -1556,7 +1557,7 @@ impl LirOptimization for PartialRedundancyElimination {
                 }
             }
         }
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let resolve = |aliases: &[Option<Value>], value: Value| aliases.get(value.index()).copied().flatten().unwrap_or(value);
         let mut dead: Vec<Inst> = Vec::new();
         for &block in &cfg.rpo {
@@ -1696,7 +1697,7 @@ fn meet_memory(out: &[Option<Vec<Avail>>], preds: &[Block], block: Block, mut ph
     let mut met = Vec::new();
     let mut created = 0;
     'places: for avail in first {
-        let mut incoming = vec![(preds[0], avail.held)];
+        let mut incoming = crate::scratch_vec![(preds[0], avail.held)];
         let mut region = avail.region;
         let mut invariant = avail.invariant;
         for &pred in &preds[1..] {
@@ -1724,9 +1725,9 @@ impl LirOptimization for GlobalMemoryForwarding {
             .map(|lp| (lp.header, LoopMemory::new(f, lp)))
             .collect();
         let entry_block = entry(f);
-        let mut out: Vec<Option<Vec<Avail>>> = vec![None; f.blocks.len()];
+        let mut out: Vec<Option<Vec<Avail>>> = crate::scratch_vec![None; f.blocks.len()];
         let mut phis: Vec<PendingPhi> = Vec::new();
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let resolve = |aliases: &[Option<Value>], value: Value| aliases.get(value.index()).copied().flatten().unwrap_or(value);
         let mut dead: Vec<Inst> = Vec::new();
         for &block in &cfg.rpo {
@@ -1871,7 +1872,7 @@ impl LirOptimization for GlobalDeadStoreElimination {
         }
         let slots = MemoryModel::new(f, cfg);
         let order: Vec<Block> = cfg.rpo.iter().rev().copied().collect();
-        let mut starts: Vec<Option<Vec<Location>>> = vec![None; f.blocks.len()];
+        let mut starts: Vec<Option<Vec<Location>>> = crate::scratch_vec![None; f.blocks.len()];
         let mut stable = false;
         for _ in 0..12 {
             let mut changed = false;
@@ -1914,7 +1915,7 @@ impl LirOptimization for SparseValueRangePropagation {
         let defs = defs(f, cfg);
         let Some(mut ranges) = ValueRanges::compute(f, cfg, &defs) else { return false };
         let mut rewrites: Vec<(Inst, InstData)> = Vec::new();
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let f_ref = &*f;
         ranges.walk(f_ref, cfg, &defs, false, &mut |inst, get| {
             let node = &f_ref.insts[inst.index()];
@@ -2043,8 +2044,8 @@ impl LirOptimization for SimplifyCfg {
         let cfg = analyses.cfg(f);
         let single_pred: Vec<bool> = cfg.preds.iter().map(|preds| preds.len() == 1).collect();
         let order = cfg.rpo.clone();
-        let mut merged = vec![false; f.blocks.len()];
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut merged = crate::scratch_vec![false; f.blocks.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let mut any_merge = false;
         for block in order {
             if merged[block.index()] { continue; }
@@ -2104,16 +2105,16 @@ impl LirOptimization for AggressiveDeadCode {
         let pdom = PostDominators::new(f, cfg);
         let defs = defs(f, cfg);
         let entry_block = entry(f);
-        let mut param_of: Vec<Option<(Block, usize)>> = vec![None; f.value_types.len()];
+        let mut param_of: Vec<Option<(Block, usize)>> = crate::scratch_vec![None; f.value_types.len()];
         for &block in &cfg.rpo {
             if block == entry_block { continue; }
             for (index, &param) in f.blocks[block.index()].params.iter().enumerate() {
                 param_of[param.index()] = Some((block, index));
             }
         }
-        let mut live = vec![false; f.insts.len()];
-        let mut live_param = vec![false; f.value_types.len()];
-        let mut live_block = vec![false; f.blocks.len()];
+        let mut live = crate::scratch_vec![false; f.insts.len()];
+        let mut live_param = crate::scratch_vec![false; f.value_types.len()];
+        let mut live_block = crate::scratch_vec![false; f.blocks.len()];
         let mut work: Vec<Inst> = Vec::new();
         for &block in &cfg.rpo {
             for &inst in &f.blocks[block.index()].insts {
@@ -2196,7 +2197,7 @@ impl LirOptimization for AggressiveDeadCode {
         }
         let dead_params: Vec<Vec<bool>> = f.blocks.iter().enumerate().map(|(index, data)| {
             if Block(index as u32) == entry_block || !cfg.reachable(Block(index as u32)) {
-                vec![false; data.params.len()]
+                crate::scratch_vec![false; data.params.len()]
             } else {
                 data.params.iter().map(|p| !live_param[p.index()]).collect()
             }
@@ -2552,7 +2553,7 @@ impl LirOptimization for InductionVariableSimplification {
         let loops = natural_loops(cfg);
         if loops.is_empty() { return false; }
         let defs = defs(f, cfg);
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let mut changed = false;
         // Extensions of each value (for widening).
         let mut extensions: HashMap<Value, Vec<(Inst, ConvOp)>> = HashMap::default();
@@ -2646,7 +2647,7 @@ impl LirOptimization for LoopStrengthReduction {
         if loops.is_empty() { return false; }
         let defs = defs(f, cfg);
         let blocks = def_blocks(f, cfg);
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let mut changed = false;
         for lp in &loops {
             let ivs = basic_ivs(f, &defs, lp);
@@ -2748,9 +2749,9 @@ impl LirOptimization for MemoryForwarding {
         let cfg = analyses.cfg(f);
         let slots = MemoryModel::new(f, cfg);
         let f_ref = &*f;
-        let mut aliases: Vec<Option<Value>> = vec![None; f.value_types.len()];
+        let mut aliases: Vec<Option<Value>> = crate::scratch_vec![None; f.value_types.len()];
         let mut dead: Vec<Inst> = Vec::new();
-        let mut states: Vec<Option<Vec<MemEntry>>> = vec![None; f.blocks.len()];
+        let mut states: Vec<Option<Vec<MemEntry>>> = crate::scratch_vec![None; f.blocks.len()];
         let resolve = |value: Value, aliases: &[Option<Value>]| aliases[value.index()].unwrap_or(value);
         walk_dominators(cfg, entry(f_ref), |block| {
             // Inherit the parent's state only through a single-predecessor edge.
@@ -2894,7 +2895,7 @@ impl LirOptimization for DeadCode {
         let entry_block = entry(f);
         let blocks = cfg.rpo.clone();
         let preds = cfg.preds.clone();
-        let mut dead = vec![false; f.insts.len()];
+        let mut dead = crate::scratch_vec![false; f.insts.len()];
         let mut dead_count = 0usize;
         // Block parameter -> (block, index) for parameters of reachable blocks.
         let mut param_of: HashMap<Value, (Block, usize)> = HashMap::default();
@@ -2904,7 +2905,7 @@ impl LirOptimization for DeadCode {
                 param_of.insert(param, (block, index));
             }
         }
-        let mut dead_params: Vec<Vec<bool>> = f.blocks.iter().map(|b| vec![false; b.params.len()]).collect();
+        let mut dead_params: Vec<Vec<bool>> = f.blocks.iter().map(|b| crate::scratch_vec![false; b.params.len()]).collect();
         let mut work: Vec<Value> = (0..f.value_types.len() as u32).map(Value).filter(|v| uses[v.index()] == 0).collect();
         while let Some(value) = work.pop() {
             if let Some(inst) = defs[value.index()] {
@@ -3005,6 +3006,7 @@ impl LirOptimization for Compact {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
 
     fn host(params: &[Type], returns: &[Type]) -> Signature { Signature::new(params, returns, CallConv::Host) }

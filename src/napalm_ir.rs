@@ -3511,6 +3511,7 @@ impl fmt::Display for VerifyError {
 impl std::error::Error for VerifyError {}
 
 pub fn verify_function(function: &Function) -> Result<(), Vec<VerifyError>> {
+    let _scratch = crate::napalm_arena::StageArena::enter("hir-verification");
     let mut errors = Vec::new();
 
     if function.block(function.entry).is_none() {
@@ -3575,7 +3576,7 @@ pub fn verify_function(function: &Function) -> Result<(), Vec<VerifyError>> {
         }
     }
 
-    let mut owner: Vec<Option<BlockId>> = vec![None; function.nodes.len()];
+    let mut owner = crate::scratch_vec![None::<BlockId>; function.nodes.len()];
 
     for block in &function.blocks {
         let Some(block_effect) = function.effect(block.effect) else {

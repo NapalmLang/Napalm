@@ -5,6 +5,7 @@
 //! constants shrinks the native exit value set and can remove the producer web
 //! entirely when no hot-path use remains.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use super::*;
 
 
@@ -65,6 +66,7 @@ impl TraceOptimization for SnapshotConstantPropagation {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_bytecode::{BytecodePc, Reg};
     use crate::napalm_ir::{FuncId, IntBinOp};

@@ -42,8 +42,12 @@
 // cold_path, prefetch_read, prefetch_write}`), used by the interpreter hot paths.
 #![feature(likely_unlikely)]
 #![feature(hint_prefetch)]
+#![feature(allocator_api)]
+#![feature(btreemap_alloc)]
+
 #![feature(explicit_tail_calls)]
 
+pub mod napalm_arena;
 pub mod napalm_builtin;
 pub mod napalm_burning;
 pub mod napalm_bytes;

@@ -11,6 +11,7 @@
 //! Specialized super-instructions are selected by the bytecode compiler
 //! (`CompileOptions::emit_specialized_bytecode`), not by this pass pipeline.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use crate::napalm_collections::{HashMap, HashSet};
 use std::fmt;
 use smallbox::{SmallBox, smallbox, space::S1};
@@ -58,13 +59,13 @@ pub struct OptimizationStats {
 }
 
 pub struct Optimize {
-    passes: Vec<SmallBox<dyn BytecodeOptimization, S1>>,
+    passes: std::vec::Vec<SmallBox<dyn BytecodeOptimization, S1>>,
     verify_after_each_pass: bool,
 }
 
 impl Default for Optimize {
     fn default() -> Self {
-        Self { passes: Vec::new(), verify_after_each_pass: cfg!(debug_assertions) }
+        Self { passes: std::vec::Vec::new(), verify_after_each_pass: cfg!(debug_assertions) }
     }
 }
 
@@ -82,6 +83,7 @@ impl Optimize {
     }
 
     pub fn optimize_program(&mut self, program: &mut BytecodeProgram) -> Result<OptimizationStats, OptimizationError> {
+        let _scratch = crate::napalm_arena::StageArena::enter("bytecode-optimization");
         // Publish a fully verified program or leave the caller's bytecode intact.
         BytecodeVerifier::verify_program(program)
             .map_err(|e| error("pre-optimization verifier", e.to_string()))?;
@@ -221,7 +223,7 @@ impl Boundaries {
 /// the preceding instruction if the current PC can be entered directly.
 fn entries(program: &BytecodeProgram, function_index: usize, inlined: &InlinedResumes) -> Result<Boundaries, OptimizationError> {
     let chunk = &program.functions[function_index].chunk;
-    let mut result = Boundaries(vec![false; chunk.code.len() + 1]);
+    let mut result = Boundaries(crate::scratch_vec![false; chunk.code.len() + 1]);
     result.insert(0);
     for i in decode(&chunk.code, "CFG entry discovery")? {
         if matches!(i.op, Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfTrue) {
@@ -823,7 +825,7 @@ impl BytecodeOptimization for CompactBytecode {
         for f in &mut program.functions {
             let old_code=&f.chunk.code;
             let insts=decode(old_code,self.name())?;
-            let mut mapping=vec![NOT_A_BOUNDARY; old_code.len()+1];
+            let mut mapping=crate::scratch_vec![NOT_A_BOUNDARY; old_code.len()+1];
             let mut new_code=Vec::with_capacity(old_code.len());
             // Store old instruction start and new start for later branch patching.
             let mut branches=Vec::new();
@@ -858,7 +860,7 @@ impl BytecodeOptimization for CompactBytecode {
             // two cancelling swaps have been eliminated). Never reassign its
             // old GC/liveness facts to a new PC: preserve only the snapshots
             // originally attached to surviving instructions.
-            let mut old_nops=Boundaries(vec![false; old_code.len()+1]);
+            let mut old_nops=Boundaries(crate::scratch_vec![false; old_code.len()+1]);
             for i in insts.iter().filter(|i|i.op==Opcode::Nop) { old_nops.insert(i.pc); }
             f.chunk.safepoints.retain(|e|!old_nops.contains(&e.pc.word_index()));
             for e in &mut f.chunk.safepoints {e.pc=relocation.map(e.pc)?;}
@@ -881,7 +883,7 @@ impl BytecodeOptimization for CompactBytecode {
             }
             f.chunk.source_map.retain(|s|s.start_pc.0<s.end_pc.0);
             changed|=new_code.len()!=old_code.len();
-            f.chunk.code=new_code;
+            f.chunk.code=new_code.into_vec();
             relocations.insert(f.id,relocation);
         }
         // Inlined frame snapshots refer to other functions' PCs. They must be
@@ -902,6 +904,7 @@ impl BytecodeOptimization for CompactBytecode {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_bytecode::Assembler;
 

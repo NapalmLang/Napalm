@@ -28,7 +28,8 @@ use super::{
     MemFlagsData, OverflowOp, Signature, Type, Value, ValueList, types,
 };
 use compact_str::{CompactString, format_compact};
-use std::collections::BTreeMap;
+use crate::napalm_arena::{ScratchBTreeMap as BTreeMap, ScratchVec as Vec, ScratchString as String};
+use crate::{scratch_format as format};
 use std::fmt::Write as _;
 
 fn ty(ty: Type) -> &'static str {
@@ -67,10 +68,10 @@ fn call_conv(conv: CallConv) -> &'static str {
 fn int_literal(value_ty: Type, imm: i64) -> String {
     let bits = value_ty.bits();
     if bits >= 64 {
-        return imm.to_string();
+        return format!("{imm}");
     }
     let shift = 64 - bits;
-    ((imm << shift) >> shift).to_string()
+    format!("{}", (imm << shift) >> shift)
 }
 
 fn f64_literal(bits: u64) -> String { format!("0x{bits:016X}") }
@@ -100,7 +101,7 @@ struct Emitter<'a> {
     /// `branch_weights` metadata ids, by (then, else) counts.
     weights: &'a mut BTreeMap<(u32, u32), u32>,
     /// Entry parameter values of pointer parameters -> parameter index.
-    pointer_values: crate::napalm_collections::SmallMap16<Value, usize>,
+    pointer_values: crate::napalm_arena::ScratchMap<Value, usize>,
     /// Each distinct set of regions some calls leave untouched, and its scope.
     call_scopes: Vec<(Vec<u32>, u32)>,
     scopes: &'a mut Scopes,
@@ -131,7 +132,7 @@ impl Emitter<'_> {
     /// Declare intrinsic `name` (`declaration` is its full `declare` line).
     fn intrinsic(&mut self, name: &str, declaration: impl FnOnce() -> String) {
         if !self.intrinsics.contains_key(name) {
-            self.intrinsics.insert(name.to_owned(), declaration());
+            self.intrinsics.insert(String::from(name), declaration());
         }
     }
 
@@ -230,11 +231,11 @@ impl Emitter<'_> {
     /// `!noalias` of a call that leaves some regions untouched.
     fn call_noalias(&mut self, inst: Inst) -> String {
         let Some(regions) = self.func.call_untouched.get(&inst) else { return String::new() };
-        let mut regions = regions.clone();
+        let mut regions = Vec::from(regions.as_slice());
         regions.sort_unstable();
         regions.dedup();
         let Some(&(_, scope)) = self.call_scopes.iter().find(|(set, _)| *set == regions) else { return String::new() };
-        format!(", !noalias !{}", self.scopes.list(vec![scope]))
+        format!(", !noalias !{}", self.scopes.list(crate::scratch_vec![scope]))
     }
 
     /// ` nsw` on an `add`/`sub`/`mul` the front end proved never to wrap.
@@ -463,12 +464,12 @@ impl Emitter<'_> {
             }
             InstData::Assume { condition } => {
                 let bit = self.truth(*condition);
-                self.intrinsic("llvm.assume", || "declare void @llvm.assume(i1 noundef)".to_owned());
+                self.intrinsic("llvm.assume", || String::from("declare void @llvm.assume(i1 noundef)"));
                 self.line(format!("call void @llvm.assume(i1 {bit})"));
             }
             InstData::AssumeDereferenceable { addr, bytes, align } => {
                 let pointer = self.pointer(*addr);
-                self.intrinsic("llvm.assume", || "declare void @llvm.assume(i1 noundef)".to_owned());
+                self.intrinsic("llvm.assume", || String::from("declare void @llvm.assume(i1 noundef)"));
                 self.line(format!(
                     "call void @llvm.assume(i1 true) [ \"dereferenceable\"(ptr {pointer}, i64 {bytes}), \"align\"(ptr {pointer}, i64 {align}) ]"
                 ));
@@ -502,7 +503,7 @@ impl Emitter<'_> {
             }
             InstData::Return { values } => {
                 let line = match values.as_slice() {
-                    [] => "ret void".to_owned(),
+                    [] => String::from("ret void"),
                     [value] => format!("ret {}", self.typed(*value)),
                     _ => panic!("LIR functions return at most one value"),
                 };
@@ -558,14 +559,14 @@ fn float_cc(cc: FloatCC) -> &'static str {
 struct Edges {
     incoming: Vec<Vec<(CompactString, ValueList)>>,
     /// Per instruction with successors, the label each successor edge targets.
-    labels: crate::napalm_collections::HashMap<u32, smallvec::SmallVec<[CompactString; 2]>>,
+    labels: crate::napalm_arena::ScratchMap<u32, smallvec::SmallVec<[CompactString; 2]>>,
     /// Split edge blocks to emit: (label, target block).
     splits: Vec<(CompactString, Block)>,
 }
 
 fn collect_edges(func: &Function, entry: Block) -> Edges {
     let mut edges = Edges {
-        incoming: vec![Vec::new(); func.blocks.len()],
+        incoming: crate::scratch_vec![Vec::new(); func.blocks.len()],
         labels: Default::default(),
         splits: Vec::new(),
     };
@@ -636,7 +637,7 @@ fn emit_function(
     let mut emitter = Emitter {
         func,
         out: String::new(),
-        operands: vec![None; func.value_types.len()],
+        operands: crate::scratch_vec![None; func.value_types.len()],
         next_temp: 0,
         intrinsics,
         index,
@@ -646,7 +647,7 @@ fn emit_function(
         call_scopes: Vec::new(),
         scopes,
         scope_ids: Vec::new(),
-        defs: vec![None; func.value_types.len()],
+        defs: crate::scratch_vec![None; func.value_types.len()],
     };
     for block in &func.blocks {
         for &inst in &block.insts {
@@ -660,7 +661,7 @@ fn emit_function(
         .map(|&domain| emitter.scopes.scope(domains[domain as usize], "napalm lir proof scope"))
         .collect();
     let mut sets: Vec<Vec<u32>> = func.call_untouched.values().map(|regions| {
-        let mut regions = regions.clone();
+        let mut regions = Vec::from(regions.as_slice());
         regions.sort_unstable();
         regions.dedup();
         regions
@@ -742,7 +743,14 @@ pub struct LlvmTarget<'a> {
 }
 
 /// The LLVM module text of a unit of LIR functions.
-pub fn emit_module(functions: &[&Function], target: &LlvmTarget<'_>) -> String {
+pub fn emit_module(functions: &[&Function], target: &LlvmTarget<'_>) -> std::string::String {
+    let _scratch = crate::napalm_arena::StageArena::enter("lir-llvm");
+    emit_module_scratch(functions, target).into_string()
+}
+
+/// Keep generated text in the caller's LLVM compilation arena until LLVM has
+/// parsed it. The owned facade above is for dumps and callers retaining the text.
+pub(crate) fn emit_module_scratch(functions: &[&Function], target: &LlvmTarget<'_>) -> String {
     let mut body = String::new();
     let mut intrinsics = BTreeMap::new();
     let mut tbaa = Tbaa::default();
@@ -895,7 +903,7 @@ impl Scopes {
 #[derive(Default)]
 struct Tbaa {
     /// (function index, region) -> (access tag id, parent region).
-    nodes: std::collections::BTreeMap<(usize, u32), (u32, Option<u32>)>,
+    nodes: BTreeMap<(usize, u32), (u32, Option<u32>)>,
     next: u32,
 }
 
@@ -915,6 +923,7 @@ impl Tbaa {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::super::*;
 
     #[test]

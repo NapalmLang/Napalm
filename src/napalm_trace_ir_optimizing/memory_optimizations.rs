@@ -4,8 +4,9 @@
 //! VM frame slots and lifetime-stable absolute Value slots, whose aliasing rules
 //! are much simpler and therefore permit stronger forwarding.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use super::*;
-use crate::napalm_collections::{SmallMap, SmallSet};
+use crate::napalm_arena::{ScratchSmallMap as SmallMap, ScratchSmallSet as SmallSet};
 
 fn execution_order(trace: &Trace) -> Vec<usize> {
     let preheader = PreheaderMask::new(trace);
@@ -381,6 +382,7 @@ impl TraceOptimization for RedundantLoadElimination {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_bytecode::{BytecodePc, Reg};
     use crate::napalm_ir::{CmpKind, F64BinOp, FuncId};

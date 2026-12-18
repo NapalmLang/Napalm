@@ -3,6 +3,7 @@
 //! `napalm_lir::llvm`). One trace, or a trace-tree region of several member
 //! traces, becomes one LIR function `(activation, links) -> result code`.
 
+use crate::{napalm_arena::{ScratchVec as Vec, ScratchMap as HashMap, ScratchSet as HashSet, ScratchSmallMap as SmallMap, ScratchSmallMap16 as SmallMap16, ScratchSmallSet as SmallSet, ScratchSmallSet16 as SmallSet16}};
 use super::*;
 use crate::napalm_lir::{
     self as lir, Block, BlockArg, FloatCC, FunctionBuilder, IntCC, MemFlagsData, SigRef, Type as ClifType, Value,
@@ -11,7 +12,7 @@ use crate::napalm_lir::{
 pub(crate) struct CraneliftTraceCompiler<'a> {
     trace: &'a Trace,
     options: &'a TracingJitOptions,
-    exit_plans: Vec<CompiledExitPlan>,
+    exit_plans: std::vec::Vec<CompiledExitPlan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -321,8 +322,8 @@ pub(crate) fn trace_exit_available_in_preheader(
 }
 
 pub(crate) fn push_vm_binding(
-    words: &mut Vec<u64>,
-    keys: &mut Vec<VmBindingKey>,
+    words: &mut std::vec::Vec<u64>,
+    keys: &mut std::vec::Vec<VmBindingKey>,
     slots: &mut VmBindingSlots,
     key: VmBindingKey,
 ) {
@@ -342,8 +343,8 @@ pub(crate) fn push_vm_binding(
 pub(crate) fn collect_vm_bindings(
     trace: &Trace,
 ) -> (Box<[u64]>, Box<[VmBindingKey]>, VmBindingSlots) {
-    let mut words = Vec::new();
-    let mut keys = Vec::new();
+    let mut words = std::vec::Vec::new();
+    let mut keys = std::vec::Vec::new();
     let mut slots = VmBindingSlots::default();
     let mut add = |kind: VmBindingKind, raw: u64| {
         push_vm_binding(
@@ -475,7 +476,7 @@ impl<'a> CraneliftTraceCompiler<'a> {
             }
         }
 
-        let mut exit_plans = Vec::with_capacity(trace.exits.len());
+        let mut exit_plans = std::vec::Vec::with_capacity(trace.exits.len());
         for exit in &trace.exits {
             exit_plans.push(CompiledExitPlan::from_exit(trace, exit)?);
         }
@@ -503,9 +504,9 @@ impl<'a> CraneliftTraceCompiler<'a> {
             dispatcher,
             vm_bindings,
             vm_binding_keys,
-            exit_hits: vec![0; self.exit_plans.len()],
-            side_trace_attempted: vec![false; self.exit_plans.len()],
-            native_links: vec![u32::MAX; self.exit_plans.len()].into_boxed_slice(),
+            exit_hits: std::vec![0; self.exit_plans.len()],
+            side_trace_attempted: std::vec![false; self.exit_plans.len()],
+            native_links: std::vec![u32::MAX; self.exit_plans.len()].into_boxed_slice(),
             root_trace: trace_id,
             tree_depth: 0,
             shared_trace: None,
@@ -731,6 +732,7 @@ pub(crate) fn compile_trace_function(
     options: &TracingJitOptions,
     backend: &mut CraneliftBackend,
 ) -> Result<(*const u8, Option<String>), TracingJitError> {
+    let _scratch = crate::napalm_arena::StageArena::enter("cranelift-trace");
     let head = members.first().map(|member| member.trace.id).ok_or_else(|| TracingJitError::Activation(
         "empty Cranelift trace function".to_owned(),
     ))?;
@@ -788,10 +790,11 @@ pub(crate) fn trace_lir(
     options: &TracingJitOptions,
     for_llvm: bool,
 ) -> Result<lir::Function, TracingJitError> {
+    let _scratch = crate::napalm_arena::StageArena::enter("trace-lir");
     let head = members.first().map(|member| member.trace.id).ok_or_else(|| TracingJitError::Activation(
         "empty Cranelift trace function".to_owned(),
     ))?;
-    let arena = bumpalo::Bump::new();
+    let arena = crate::napalm_arena::bump();
     let pointer_type = types::I64;
     let host = |params: &[ClifType], returns: &[ClifType]| lir::Signature::new(params, returns, lir::CallConv::Host);
     let mut function = lir::Function::new("napalm_trace", trace_signature());
@@ -818,7 +821,7 @@ pub(crate) fn trace_lir(
         let scalar_helper_refs: SmallMap16<usize, lir::FuncRef> = scalar_helper_symbols()
             .iter()
             .map(|&(name, address, arity)| {
-                let params = vec![types::F64; arity];
+                let params = crate::scratch_vec![types::F64; arity];
                 let func = builder.import_function(lir::ExtFuncData {
                     name: name.into(),
                     signature: host(&params, &[types::F64]),
@@ -1031,6 +1034,7 @@ fn finish_trace_function(
     module: &mut JITModule,
     context: &mut codegen::Context,
 ) -> Result<(*const u8, Option<String>), TracingJitError> {
+    let _scratch = crate::napalm_arena::StageArena::enter("cranelift-trace");
     let clif_text = options
         .cranelift_dump_ir
         .then(|| context.func.display().to_string());
@@ -1482,8 +1486,8 @@ impl CraneliftLoweringState<'_, '_> {
     /// so GC payload stays clobbered.
     fn mark_gc_barrier(&mut self, call: lir::Inst) {
         let m = self.memory;
-        let untouched = vec![m.act, m.reg, m.sidecar, m.profile, m.vm_value, m.str, m.binding, m.links, m.capture];
-        self.builder.func.call_untouched.insert(call, untouched);
+        let untouched = crate::scratch_vec![m.act, m.reg, m.sidecar, m.profile, m.vm_value, m.str, m.binding, m.links, m.capture];
+        self.builder.func.call_untouched.insert(call, untouched.into_vec());
     }
 
     /// The alias region of physical slot `slot` of a shaped Map (`shaped`)
@@ -1648,11 +1652,11 @@ impl CraneliftLoweringState<'_, '_> {
         let callee = self.reactive_field_callee();
         let call = self.builder.ins().call_indirect(self.reactive_field_signature, callee, args);
         let m = self.memory;
-        let mut untouched = vec![m.act, m.reg, m.sidecar, m.heap, m.profile, m.str, m.binding, m.links];
+        let mut untouched = crate::scratch_vec![m.act, m.reg, m.sidecar, m.heap, m.profile, m.str, m.binding, m.links];
         if !clobbers_vm_values {
             untouched.push(m.vm_value);
         }
-        self.builder.func.call_untouched.insert(call, untouched);
+        self.builder.func.call_untouched.insert(call, untouched.into_vec());
     }
 
     fn list_push_callee(&mut self) -> Value {
@@ -3299,7 +3303,7 @@ impl CraneliftLoweringState<'_, '_> {
             return Ok(());
         }
 
-        let proof = (key_value, expected.to_vec());
+        let proof = (key_value, Vec::from(expected));
         if self.string_key_proofs.contains(&proof) {
             return Ok(());
         }
@@ -3767,7 +3771,7 @@ impl CraneliftLoweringState<'_, '_> {
         }
         if within.is_empty() { return; }
         let inst = self.builder.last_inst().expect("the access was just emitted");
-        self.builder.func.access_scopes.insert(inst, (within, disjoint));
+        self.builder.func.access_scopes.insert(inst, (within.into_vec(), disjoint.into_vec()));
     }
 
     /// `load` of `owner`'s memory at `address`, in its identity scopes.
@@ -5183,7 +5187,7 @@ impl CraneliftLoweringState<'_, '_> {
                 let m = self.memory;
                 self.builder.func.call_untouched.insert(
                     call,
-                    vec![m.act, m.reg, m.sidecar, m.heap, m.vm_value, m.profile, m.str, m.binding, m.links],
+                    std::vec![m.act, m.reg, m.sidecar, m.heap, m.vm_value, m.profile, m.str, m.binding, m.links],
                 );
                 let status = self.builder.inst_results(call)[0];
                 // Zero: the cached value is current; the exit replays the read.
@@ -5206,7 +5210,7 @@ impl CraneliftLoweringState<'_, '_> {
                 let m = self.memory;
                 self.builder.func.call_untouched.insert(
                     call,
-                    vec![m.act, m.reg, m.sidecar, m.heap, m.profile, m.str, m.binding, m.links],
+                    std::vec![m.act, m.reg, m.sidecar, m.heap, m.profile, m.str, m.binding, m.links],
                 );
                 let result = self.builder.inst_results(call)[0];
                 let failed = self.builder.ins().icmp_imm(IntCC::Equal, result, TRACE_REACTIVE_NATIVE_FAILED as i64);
@@ -5258,7 +5262,7 @@ impl CraneliftLoweringState<'_, '_> {
                 let m = self.memory;
                 self.builder.func.call_untouched.insert(
                     call,
-                    vec![m.reg, m.sidecar, m.vm_value, m.profile, m.str, m.binding, m.links],
+                    std::vec![m.reg, m.sidecar, m.vm_value, m.profile, m.str, m.binding, m.links],
                 );
                 self.forwarded_heap_loads.clear();
             }
@@ -5710,6 +5714,7 @@ pub(crate) fn clif_type(rep: TraceRep) -> ClifType {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
 
     #[test]

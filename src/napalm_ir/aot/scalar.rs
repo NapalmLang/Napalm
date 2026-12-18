@@ -1,3 +1,4 @@
+use crate::napalm_arena::ScratchVec as Vec;
 use super::*;
 use crate::napalm_ir::MethodSymbol;
 
@@ -157,11 +158,11 @@ impl ProgramOptimization for Sccp {
 
 pub(super) fn sccp(f: &mut Function, operators: &Operators) -> bool {
     if !f.deopts.is_empty() { return false; }
-    let mut lattice = vec![Lattice::Unknown; f.values.len()];
+    let mut lattice = crate::scratch_vec![Lattice::Unknown; f.values.len()];
     let entry = f.entry.0 as usize;
     for &v in &f.blocks[entry].params { lattice[v.0 as usize] = Lattice::Varying; }
     for c in &f.captures { lattice[c.value.0 as usize] = Lattice::Varying; }
-    let mut blocks = vec![false; f.blocks.len()];
+    let mut blocks = crate::scratch_vec![false; f.blocks.len()];
     blocks[entry] = true;
     let mut edges = HashSet::default();
     loop {

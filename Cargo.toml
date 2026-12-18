@@ -44,7 +44,8 @@ libloading = "0.9.1" # Dynamic library loading
 http-body-util = "0.1.5"
 crossbeam-deque = "0.8.8" # Work-stealing deque for concurrent task scheduling
 
-bumpalo = { version = "3.20.4", features = ["collections"] } # Memory allocator similar to arena allocator
+bumpalo = { version = "3.20.4", features = ["collections", "allocator-api2"] } # Compiler stage arenas
+allocator-api2 = "0.2.21" # Arena allocation for hashbrown scratch tables
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy", "gzip", "brotli", "deflate", "zstd"] } # HTTP client for Rust
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "net", "sync"] } # Asynchronous runtime for Rust
 hyper = { version = "1.13.0", features = ["server", "http1"] }

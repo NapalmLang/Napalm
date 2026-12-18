@@ -4,6 +4,7 @@
 //! therefore performs phi translation across that backedge; it does not invent
 //! an arbitrary branch CFG or move effects across runtime synchronization.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use crate::napalm_ir::{CmpKind, F64BinOp, IntBinOp, IntUnaryOp};
 use crate::napalm_trace_ir::*;
 use crate::napalm_trace_ir_optimizer::{
@@ -15,7 +16,7 @@ use crate::napalm_trace_ir_optimizer::{
 // import `super::*`, while the public pipeline signatures use an unambiguous
 // Trace-specific name.
 pub(crate) type Optimize = TraceOptimize;
-use crate::napalm_collections::{HashMap, HashSet};
+use crate::napalm_arena::{ScratchMap as HashMap, ScratchSet as HashSet};
 
 mod advanced;
 mod allocation_sinking;
@@ -199,7 +200,7 @@ pub(crate) struct PreheaderMask {
 
 impl PreheaderMask {
     pub(crate) fn new(trace: &Trace) -> Self {
-        let mut bits = vec![false; trace.nodes.len()];
+        let mut bits = crate::scratch_vec![false; trace.nodes.len()];
         for &id in &trace.preheader {
             if let Some(bit) = bits.get_mut(id) {
                 *bit = true;
@@ -697,12 +698,12 @@ impl TraceCanonicalization {
                 trace.exits.push(SideExit {
                     id: exit,
                     target: ExitTarget::Interpreter(trace.anchor.location),
-                    frames: vec![FrameSnapshot {
+                    frames: std::vec![FrameSnapshot {
                         disposition: FrameDisposition::Existing { depth_from_top: 0 },
-                        writes: Vec::new(),
+                        writes: std::vec::Vec::new(),
                     }],
                     linked_trace: None,
-                    virtuals: Vec::new(), absolute_writes: Vec::new(),
+                    virtuals: std::vec::Vec::new(), absolute_writes: std::vec::Vec::new(),
                 });
                 let id = TraceValueId(trace.values.len() as u32);
                 trace.values.push(TraceValue {
@@ -852,12 +853,12 @@ impl TraceCanonicalization {
             trace.exits.push(SideExit {
                 id: entry_exit,
                 target: ExitTarget::Interpreter(trace.anchor.location),
-                frames: vec![FrameSnapshot {
+                frames: std::vec![FrameSnapshot {
                     disposition: FrameDisposition::Existing { depth_from_top: 0 },
-                    writes: Vec::new(),
+                    writes: std::vec::Vec::new(),
                 }],
                 linked_trace: None,
-                virtuals: Vec::new(), absolute_writes: Vec::new(),
+                virtuals: std::vec::Vec::new(), absolute_writes: std::vec::Vec::new(),
             });
 
             {
@@ -1018,12 +1019,12 @@ impl TraceCanonicalization {
             trace.exits.push(SideExit {
                 id: exit,
                 target: ExitTarget::Interpreter(trace.anchor.location),
-                frames: vec![FrameSnapshot {
+                frames: std::vec![FrameSnapshot {
                     disposition: FrameDisposition::Existing { depth_from_top: 0 },
-                    writes: Vec::new(),
+                    writes: std::vec::Vec::new(),
                 }],
                 linked_trace: None,
-                virtuals: Vec::new(), absolute_writes: Vec::new(),
+                virtuals: std::vec::Vec::new(), absolute_writes: std::vec::Vec::new(),
             });
             exit
         }
@@ -1530,7 +1531,7 @@ impl TraceCanonicalization {
     /// so a malformed out-of-range reference still counts as a use (the
     /// verifier reports it) exactly as the former hashed set did.
     fn used_values(trace: &Trace) -> Vec<bool> {
-        let mut used = vec![false; trace.values.len()];
+        let mut used = crate::scratch_vec![false; trace.values.len()];
         let mut mark = |value: TraceValueId| {
             let index = trace.canonical_value(value).0 as usize;
             if index >= used.len() {
@@ -1602,6 +1603,7 @@ impl TraceCanonicalization {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_bytecode::{BytecodePc, Reg};
     use crate::napalm_ir::{CmpKind, F64BinOp, FuncId};

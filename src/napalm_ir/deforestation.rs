@@ -18,6 +18,7 @@
 //! require a guaranteed List semantic type. An arbitrary iterable is not folded.
 //! All other escape/alias patterns deliberately fall back to the original IR.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use crate::napalm_ir::{
     Constant, Function, Inst, InstId, Type, ValueDef, ValueId,
 };
@@ -138,7 +139,7 @@ fn has_snapshot_use(function: &Function, value: ValueId) -> bool {
 }
 
 fn operand_use_counts(function: &Function) -> Vec<usize> {
-    let mut counts = vec![0usize; function.values.len()];
+    let mut counts = crate::scratch_vec![0usize; function.values.len()];
     for block in &function.blocks {
         for &id in &block.insts {
             for operand in function.nodes[id.0 as usize].kind.operands() {
@@ -281,6 +282,7 @@ fn apply_plan(function: &mut Function, plan: &Plan) {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_ir::{Builder, FunctionKind, Program};
 

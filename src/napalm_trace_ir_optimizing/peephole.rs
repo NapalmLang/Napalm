@@ -4,6 +4,7 @@
 //! wrap (shift amounts are masked to 31), checked arithmetic is never touched,
 //! and float rewrites are limited to identities that hold for every input,
 //! including NaN payloads, signed zeros, infinities and subnormal results.
+use crate::napalm_arena::ScratchVec as Vec;
 use super::advanced::{constant, float, integer, intern, order, replace};
 use super::*;
 use crate::napalm_ir::{CmpKind, F64BinOp, F64UnaryOp};
@@ -229,6 +230,7 @@ impl TraceOptimization for RedundantGuardElimination {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_bytecode::{BytecodePc, Reg};
     use crate::napalm_ir::FuncId;

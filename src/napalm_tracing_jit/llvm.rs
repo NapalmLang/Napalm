@@ -604,12 +604,13 @@ fn compile_trace_through_lir(
     engines: &mut Vec<(Module<'static>, ExecutionEngine<'static>)>,
     started: std::time::Instant,
 ) -> Result<LlvmCode, String> {
+    let _scratch = crate::napalm_arena::StageArena::enter("lir-llvm");
     let uninstrumented = |slots: &VmBindingSlots| {
         let mut slots = slots.clone();
         slots.remove(&VmBindingKey::new(VmBindingKind::ProfileCounters, 0));
         slots
     };
-    let members: Vec<CraneliftFunctionMember<'_>> = if job.region.len() > 1 {
+    let members: crate::napalm_arena::ScratchVec<CraneliftFunctionMember<'_>> = if job.region.len() > 1 {
         job.region.iter().map(|member| CraneliftFunctionMember {
             trace: &member.trace,
             exit_plans: &member.exits,
@@ -617,7 +618,7 @@ fn compile_trace_through_lir(
             profile: member.profile.as_ref(),
         }).collect()
     } else {
-        vec![CraneliftFunctionMember {
+        crate::scratch_vec![CraneliftFunctionMember {
             trace: &job.trace,
             exit_plans: &job.exits,
             vm_binding_slots: uninstrumented(&job.binding_slots),
@@ -628,7 +629,7 @@ fn compile_trace_through_lir(
     let mut function = trace_lir(&members, &options, true).map_err(|error| error.to_string())?;
     function.name = job.symbol.as_str().into();
     let function = crate::napalm_lir::optimizing::optimized(function);
-    let ir = crate::napalm_lir::llvm::emit_module(&[&function], &lir_target(host));
+    let ir = crate::napalm_lir::llvm::emit_module_scratch(&[&function], &lir_target(host));
     if job.dump {
         eprintln!("[napalm-llvm] generated {} (LIR):\n{ir}", job.symbol);
     }
@@ -646,8 +647,9 @@ fn compile_lir_unit(
     engines: &mut Vec<(Module<'static>, ExecutionEngine<'static>)>,
 ) -> Result<LlvmCode, String> {
     let started = std::time::Instant::now();
-    let functions: Vec<&crate::napalm_lir::Function> = functions.iter().collect();
-    let ir = crate::napalm_lir::llvm::emit_module(&functions, &lir_target(host));
+    let _scratch = crate::napalm_arena::StageArena::enter("lir-llvm");
+    let functions: crate::napalm_arena::ScratchVec<&crate::napalm_lir::Function> = functions.iter().collect();
+    let ir = crate::napalm_lir::llvm::emit_module_scratch(&functions, &lir_target(host));
     if dump {
         eprintln!("[napalm-llvm] generated {symbol}:\n{ir}");
     }

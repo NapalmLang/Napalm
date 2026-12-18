@@ -1,10 +1,11 @@
 //! Optimizations on completed whole-function SSA, after ABI specialization.
+use crate::napalm_arena::ScratchVec as Vec;
 use super::wf_optimizer::*;
 use super::{
     CANONICAL_NAN, TAG_BASE, TAG_FALSE, TAG_MASK, TAG_NULL, TAG_TRUE, WfBitOp, WfBlock, WfDeopt, WfFloatBin,
     WfFloatCmp, WfFunction, WfInst, WfTerminator, WfValue,
 };
-use crate::napalm_collections::HashMap as Table;
+use crate::napalm_arena::ScratchMap as Table;
 
 pub(super) fn optimize(f: &mut WfFunction) -> Result<(), String> {
     let counts = |ir: &WfFunction| {
@@ -288,13 +289,13 @@ impl WfOptimization for Values {
     fn run(&self, f: &mut WfFunction, analyses: &mut Analyses) -> bool {
         let cfg = analyses.cfg(f);
         let mut table = Table::<ExprKey, WfValue>::default();
-        let mut facts = vec![Fact::Unknown; f.value_types.len()];
+        let mut facts = crate::scratch_vec![Fact::Unknown; f.value_types.len()];
         let mut alias: Vec<_> = (0..facts.len()).map(|i| WfValue(i as u32)).collect();
         let mut boxed = alias.clone();
         let mut changed = false;
         // An undo log makes the available expressions local to a dominator path.
         let mut added = Vec::new();
-        let mut stack = vec![(0, None)];
+        let mut stack = crate::scratch_vec![(0, None)];
         while let Some((b, mark)) = stack.pop() {
             if let Some(mark) = mark {
                 for key in added.drain(mark..) {
@@ -304,9 +305,9 @@ impl WfOptimization for Values {
             }
             stack.push((b, Some(added.len())));
             stack.extend(cfg.children[b].iter().map(|&child| (child, None)));
-            let mut bank = crate::napalm_collections::SmallMap16::default();
-            let mut guards = crate::napalm_collections::SmallMap16::default();
-            let mut globals = crate::napalm_collections::SmallMap16::default();
+            let mut bank = crate::napalm_arena::ScratchSmallMap16::default();
+            let mut guards = crate::napalm_arena::ScratchSmallMap16::default();
+            let mut globals = crate::napalm_arena::ScratchSmallMap16::default();
             f.blocks[b].insts.retain_mut(|(result, i)| {
                 uses_mut(i, |v| *v = alias[v.0 as usize]);
                 if matches!(i, WfInst::BoxF64(_) | WfInst::FloatCmp { .. }) {
@@ -467,21 +468,21 @@ impl WfOptimization for BlockRepresentation {
         const NUMBER: u8 = 2;
         const BOTH: u8 = BOOL | NUMBER;
         let n = f.value_types.len();
-        let mut producer = vec![None; n];
-        let mut param_block = vec![None; n];
+        let mut producer = crate::scratch_vec![None; n];
+        let mut param_block = crate::scratch_vec![None; n];
         for (b, block) in f.blocks.iter().enumerate() {
             for &p in &block.params { param_block[p.0 as usize] = Some(b); }
             for &(v, ref inst) in &block.insts {
                 producer[v.0 as usize] = Some(inst);
             }
         }
-        let mut incoming = vec![Vec::<(usize, usize)>::new(); f.blocks.len()];
+        let mut incoming = crate::scratch_vec![Vec::<(usize, usize)>::new(); f.blocks.len()];
         for (pred, block) in f.blocks.iter().enumerate() {
             for (slot, edge) in edges(block.terminator.as_ref().unwrap()).enumerate() {
                 incoming[edge.target.0 as usize].push((pred, slot));
             }
         }
-        let mut masks = vec![0u8; n];
+        let mut masks = crate::scratch_vec![0u8; n];
         for block in f.blocks.iter().skip(1) {
             for &param in &block.params {
                 if f.ty(param) == super::WfTy::Tagged {
@@ -530,7 +531,7 @@ impl WfOptimization for BlockRepresentation {
             non_nan: bool,
         }
         let mut plans = Vec::<Plan>::new();
-        let mut raw_of = vec![None; n];
+        let mut raw_of = crate::scratch_vec![None; n];
         for b in 1..f.blocks.len() {
             for (index, &param) in f.blocks[b].params.iter().enumerate() {
                 let ty = match masks[param.0 as usize] {
@@ -581,7 +582,7 @@ impl WfOptimization for BlockRepresentation {
 
         // Optimistic non-NaN fixed point. Only known non-NaN raw producers
         // and already proven raw block parameters can establish the property.
-        let mut non_nan = vec![false; n + plans.len() + extra_consts.len()];
+        let mut non_nan = crate::scratch_vec![false; n + plans.len() + extra_consts.len()];
         for &(_, value, ref inst, _) in &extra_consts {
             if let WfInst::ConstF64(bits) = inst {
                 non_nan[value.0 as usize] = !f64::from_bits(*bits).is_nan();
@@ -693,7 +694,7 @@ impl WfOptimization for BlockRepresentation {
             }
         }
 
-        let mut used = vec![false; f.value_types.len()];
+        let mut used = crate::scratch_vec![false; f.value_types.len()];
         for block in &f.blocks {
             for (_, inst) in &block.insts {
                 uses(inst, |value| used[value.0 as usize] = true);
@@ -704,7 +705,7 @@ impl WfOptimization for BlockRepresentation {
                 for &value in &edge.args { used[value.0 as usize] = true; }
             }
         }
-        let mut deferred = vec![false; f.value_types.len()];
+        let mut deferred = crate::scratch_vec![false; f.value_types.len()];
         let mut deopt_aliases: Vec<_> = (0..f.value_types.len())
             .map(|v| WfValue(v as u32)).collect();
         for plan in &plans {
@@ -737,7 +738,7 @@ struct KnownField {
 #[derive(Clone, Default)]
 struct HeapState {
     fields: Table<(WfValue, u32), KnownField>,
-    map_reads: Table<(WfValue, Vec<(u32, u32)>), WfValue>,
+    map_reads: Table<(WfValue, std::vec::Vec<(u32, u32)>), WfValue>,
     map_shapes: Table<WfValue, u32>,
     map_slots: Table<(WfValue, u32, u32), WfValue>,
     classes: Table<WfValue, u64>,
@@ -774,7 +775,7 @@ struct HeapForward;
 impl WfOptimization for HeapForward {
     fn run(&self, f: &mut WfFunction, analyses: &mut Analyses) -> bool {
         let cfg = analyses.cfg(f);
-        let mut nonnull = vec![false; f.value_types.len()];
+        let mut nonnull = crate::scratch_vec![false; f.value_types.len()];
         for block in &f.blocks {
             for (v, i) in &block.insts {
                 nonnull[v.0 as usize] = is_known_nonnull(Some(i));
@@ -783,7 +784,7 @@ impl WfOptimization for HeapForward {
         let mut aliases: Vec<_> = (0..f.value_types.len())
             .map(|v| WfValue(v as u32)).collect();
         let mut state = HeapState::default();
-        let mut stack = vec![(0, None)];
+        let mut stack = crate::scratch_vec![(0, None)];
         let mut changed = false;
         while let Some((b, saved)) = stack.pop() {
             if let Some(previous) = saved {
@@ -926,17 +927,17 @@ impl WfOptimization for Sccp {
     fn invalidates_cfg(&self) -> bool { true }
     fn run(&self, f: &mut WfFunction, _analyses: &mut Analyses) -> bool {
         let nblocks = f.blocks.len();
-        let mut incoming = vec![Vec::<(usize, usize)>::new(); nblocks];
+        let mut incoming = crate::scratch_vec![Vec::<(usize, usize)>::new(); nblocks];
         for (pred, block) in f.blocks.iter().enumerate() {
             for (slot, edge) in edges(block.terminator.as_ref().unwrap()).enumerate() {
                 incoming[edge.target.0 as usize].push((pred, slot));
             }
         }
-        let mut reachable = vec![false; nblocks];
-        let mut executable = vec![[false; 2]; nblocks];
-        let mut lattice = vec![SccpValue::Unseen; f.value_types.len()];
-        let mut facts = vec![Fact::Unknown; lattice.len()];
-        let mut producers = vec![None; lattice.len()];
+        let mut reachable = crate::scratch_vec![false; nblocks];
+        let mut executable = crate::scratch_vec![[false; 2]; nblocks];
+        let mut lattice = crate::scratch_vec![SccpValue::Unseen; f.value_types.len()];
+        let mut facts = crate::scratch_vec![Fact::Unknown; lattice.len()];
+        let mut producers = crate::scratch_vec![None; lattice.len()];
         for block in &f.blocks {
             for &(v, ref inst) in &block.insts {
                 producers[v.0 as usize] = Some(inst);
@@ -1053,7 +1054,7 @@ impl WfOptimization for ControlFlow {
         if f.blocks.len() < 2 {
             return false;
         }
-        let mut known = vec![None; f.value_types.len()];
+        let mut known = crate::scratch_vec![None; f.value_types.len()];
         for b in &f.blocks {
             for &(v, ref i) in &b.insts {
                 if let WfInst::ConstBool(c) = i {
@@ -1080,7 +1081,7 @@ impl WfOptimization for ControlFlow {
         }
         // Thread one empty, parameterless jump per edge.
         // Bound work per iteration and keep cycles intact.
-        let mut forward = vec![None; f.blocks.len()];
+        let mut forward = crate::scratch_vec![None; f.blocks.len()];
         for (b, data) in f.blocks.iter().enumerate().skip(1) {
             if data.insts.is_empty() {
                 if let Some(WfTerminator::Jump(e)) = &data.terminator {
@@ -1104,9 +1105,9 @@ impl WfOptimization for ControlFlow {
         }
         // Reverse postorder keeps every strict dominator before its uses in
         // the backend's single linear walk, including newly threaded edges.
-        let mut visited = vec![false; f.blocks.len()];
+        let mut visited = crate::scratch_vec![false; f.blocks.len()];
         let mut order = Vec::new();
-        let mut stack = vec![(0, false)];
+        let mut stack = crate::scratch_vec![(0, false)];
         while let Some((b, exit)) = stack.pop() {
             if exit {
                 order.push(b);
@@ -1123,7 +1124,7 @@ impl WfOptimization for ControlFlow {
         }
         order.reverse();
         if !order.iter().copied().eq(0..f.blocks.len()) {
-            let mut remap = vec![0; f.blocks.len()];
+            let mut remap = crate::scratch_vec![0; f.blocks.len()];
             for (idx, &b) in order.iter().enumerate() {
                 remap[b] = idx as u32;
             }
@@ -1165,8 +1166,8 @@ impl WfOptimization for Parameters {
         }
         let n = f.value_types.len();
         let cfg = analyses.cfg(f);
-        let mut def = vec![usize::MAX; n];
-        let mut facts = vec![Fact::Unknown; n];
+        let mut def = crate::scratch_vec![usize::MAX; n];
+        let mut facts = crate::scratch_vec![Fact::Unknown; n];
         for (b, data) in f.blocks.iter().enumerate() {
             for p in &data.params {
                 def[p.0 as usize] = b;
@@ -1177,7 +1178,7 @@ impl WfOptimization for Parameters {
             }
         }
         let mut alias: Vec<_> = (0..n).map(|i| WfValue(i as u32)).collect();
-        let mut keep = vec![true; n];
+        let mut keep = crate::scratch_vec![true; n];
         let mut changed = false;
         for b in 1..f.blocks.len() {
             if f.blocks[b].params.is_empty() {
@@ -1233,8 +1234,8 @@ impl WfOptimization for Parameters {
                 changed = true;
             }
             if !local.is_empty() {
-                local.append(&mut f.blocks[b].insts);
-                f.blocks[b].insts = local;
+                local.extend(f.blocks[b].insts.drain(..));
+                f.blocks[b].insts = local.into_vec();
             }
         }
         if changed {
@@ -1254,7 +1255,7 @@ impl WfOptimization for LoopInvariants {
             return false;
         }
         let cfg = analyses.cfg(f);
-        let mut def = vec![usize::MAX; f.value_types.len()];
+        let mut def = crate::scratch_vec![usize::MAX; f.value_types.len()];
         for (b, data) in f.blocks.iter().enumerate() {
             for v in data.params.iter().chain(data.insts.iter().map(|(v, _)| v)) {
                 def[v.0 as usize] = b;
@@ -1294,7 +1295,7 @@ impl WfOptimization for LoopInvariants {
                     kept.push((v, i));
                 }
             }
-            f.blocks[b].insts = kept;
+            f.blocks[b].insts = kept.into_vec();
         }
         changed
     }
@@ -1310,8 +1311,8 @@ impl WfOptimization for Predicates {
             return false;
         }
         let cfg = analyses.cfg(f);
-        let mut known = vec![None; f.value_types.len()];
-        let mut work = vec![(0, None)];
+        let mut known = crate::scratch_vec![None; f.value_types.len()];
+        let mut work = crate::scratch_vec![(0, None)];
         let mut fold = Vec::new();
         while let Some((b, restore)) = work.pop() {
             if let Some((v, old)) = restore {
@@ -1366,7 +1367,7 @@ impl WfOptimization for MergeBlocks {
         if f.blocks.len() < 2 {
             return false;
         }
-        let mut incoming = vec![0usize; f.blocks.len()];
+        let mut incoming = crate::scratch_vec![0usize; f.blocks.len()];
         for b in &f.blocks {
             for e in edges(b.terminator.as_ref().unwrap()) {
                 incoming[e.target.0 as usize] += 1;
@@ -1411,10 +1412,10 @@ struct DeadCode;
 impl WfOptimization for DeadCode {
     fn run(&self, f: &mut WfFunction, _analyses: &mut Analyses) -> bool {
         let n = f.value_types.len();
-        let mut producer = vec![None; n];
+        let mut producer = crate::scratch_vec![None; n];
         let mut incoming = Table::<WfValue, Vec<WfValue>>::default();
         let mut work = Vec::new();
-        let mut seen_state = vec![false; f.deopts.len()];
+        let mut seen_state = crate::scratch_vec![false; f.deopts.len()];
         let mut add_state = |d: WfDeopt, work: &mut Vec<WfValue>| {
             if !std::mem::replace(&mut seen_state[d.0 as usize], true) {
                 work.extend(state_values(&f.deopts[d.0 as usize]));
@@ -1441,7 +1442,7 @@ impl WfOptimization for DeadCode {
                 }
             }
         }
-        let mut live = vec![false; n];
+        let mut live = crate::scratch_vec![false; n];
         while let Some(v) = work.pop() {
             if std::mem::replace(&mut live[v.0 as usize], true) {
                 continue;
@@ -1469,7 +1470,7 @@ impl WfOptimization for DeadCode {
 struct Snapshots;
 impl WfOptimization for Snapshots {
     fn run(&self, f: &mut WfFunction, _analyses: &mut Analyses) -> bool {
-        let mut used = vec![false; f.deopts.len()];
+        let mut used = crate::scratch_vec![false; f.deopts.len()];
         for b in &f.blocks {
             for (_, i) in &b.insts {
                 if let Some(d) = snapshot(i) {
@@ -1481,7 +1482,7 @@ impl WfOptimization for Snapshots {
             used[d.0 as usize] = true;
         }
         let mut intern = Table::default();
-        let mut remap = vec![WfDeopt(0); used.len()];
+        let mut remap = crate::scratch_vec![WfDeopt(0); used.len()];
         for (n, s) in f.deopts.iter().enumerate() {
             if used[n] {
                 let next = WfDeopt(intern.len() as u32);
@@ -1532,14 +1533,14 @@ impl WfOptimization for AllocationSinking {
     fn run(&self, f: &mut WfFunction, _analyses: &mut Analyses) -> bool {
         use crate::napalm_trace_ir::TraceObjectKind;
         let count = f.value_types.len();
-        let mut pinned = vec![false; count];
+        let mut pinned = crate::scratch_vec![false; count];
         for state in &f.deopts {
             for &(_, value) in state.registers.iter().chain(state.frames.iter().flat_map(|frame| frame.registers.iter())) {
                 pinned[value.0 as usize] = true;
             }
         }
         // Every operand occurrence, to tell handled uses from escapes.
-        let mut uses_count = vec![0usize; count];
+        let mut uses_count = crate::scratch_vec![0usize; count];
         for block in &f.blocks {
             for (_, inst) in &block.insts {
                 uses(inst, |v| uses_count[v.0 as usize] += 1);
@@ -1551,7 +1552,7 @@ impl WfOptimization for AllocationSinking {
             }
         }
         // Values known not to be null (a non-nullable read may forward them).
-        let mut nonnull = vec![false; count];
+        let mut nonnull = crate::scratch_vec![false; count];
         for block in &f.blocks {
             for (result, inst) in &block.insts {
                 nonnull[result.0 as usize] = match inst {
@@ -1652,6 +1653,7 @@ impl WfOptimization for AllocationSinking {
 
 #[cfg(test)]
 mod wf_opt_tests {
+    use std::vec::Vec;
     use super::optimize;
     use super::super::*;
     use WfInst::*;

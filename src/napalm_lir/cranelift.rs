@@ -10,7 +10,8 @@ use super::{
 use cranelift::codegen::ir::{self as clir, BlockArg as ClBlockArg};
 use cranelift::frontend::{FunctionBuilder as ClBuilder, Variable as ClVariable};
 use cranelift::prelude::{AbiParam, InstBuilder, Value as ClValue};
-use crate::napalm_collections::HashMap;
+use crate::napalm_arena::ScratchMap as HashMap;
+use crate::napalm_arena::ScratchVec as Vec;
 
 pub fn cl_type(ty: Type) -> cranelift::prelude::Type {
     match ty {
@@ -284,7 +285,7 @@ impl<R: FnMut(FuncRef, &ExtFuncData, &mut ClBuilder<'_>) -> clir::FuncRef> Repla
                 let func = self.func(*func);
                 let args: Vec<ClValue> = args.iter().map(|&arg| self.v(arg)).collect();
                 let call = self.b.ins().call(func, &args);
-                let returned: Vec<ClValue> = self.b.inst_results(call).to_vec();
+                let returned: Vec<ClValue> = Vec::from(self.b.inst_results(call));
                 for (&result, value) in results.iter().zip(returned) {
                     self.values[result.index()] = Some(value);
                 }
@@ -294,7 +295,7 @@ impl<R: FnMut(FuncRef, &ExtFuncData, &mut ClBuilder<'_>) -> clir::FuncRef> Repla
                 let callee = self.v(*callee);
                 let args: Vec<ClValue> = args.iter().map(|&arg| self.v(arg)).collect();
                 let call = self.b.ins().call_indirect(sig, callee, &args);
-                let returned: Vec<ClValue> = self.b.inst_results(call).to_vec();
+                let returned: Vec<ClValue> = Vec::from(self.b.inst_results(call));
                 for (&result, value) in results.iter().zip(returned) {
                     self.values[result.index()] = Some(value);
                 }
@@ -339,15 +340,16 @@ pub fn emit(
     host: cranelift::codegen::isa::CallConv,
     resolve: impl FnMut(FuncRef, &ExtFuncData, &mut ClBuilder<'_>) -> clir::FuncRef,
 ) {
+    let _scratch = crate::napalm_arena::StageArena::enter("lir-cranelift");
     debug_assert!(lir.verify().is_ok(), "invalid LIR: {:?}", lir.verify());
     let mut replay = Replay {
         lir,
-        values: vec![None; lir.value_types.len()],
+        values: crate::scratch_vec![None; lir.value_types.len()],
         blocks: Vec::with_capacity(lir.blocks.len()),
         variables: Vec::with_capacity(lir.variables.len()),
         slots: Vec::with_capacity(lir.stack_slots.len()),
-        funcs: vec![None; lir.ext_funcs.len()],
-        sigs: vec![None; lir.signatures.len()],
+        funcs: crate::scratch_vec![None; lir.ext_funcs.len()],
+        sigs: crate::scratch_vec![None; lir.signatures.len()],
         regions: HashMap::default(),
         host,
         resolve,
@@ -360,7 +362,7 @@ pub fn emit(
         }
         if lir.entry == Some(Block(index as u32)) {
             replay.b.append_block_params_for_function_params(block);
-            let params: Vec<ClValue> = replay.b.block_params(block).to_vec();
+            let params: Vec<ClValue> = Vec::from(replay.b.block_params(block));
             for (&param, value) in data.params.iter().zip(params) {
                 replay.values[param.index()] = Some(value);
             }

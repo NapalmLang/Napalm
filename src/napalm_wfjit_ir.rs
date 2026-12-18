@@ -21,6 +21,7 @@
 //!   operation does, so one epoch guard at entry covers every speculative
 //!   dispatch decision in the body.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use super::*;
 use smallvec::{SmallVec, smallvec};
 
@@ -191,15 +192,15 @@ pub(super) enum WfInst {
     FloatCmp { cc: WfFloatCmp, lhs: WfValue, rhs: WfValue },
     /// Bool: stock identity `==`/`!=` once `lhs` is proven to be one of
     /// `classes` (receiver classes); deoptimizes otherwise.
-    IdentityCompare { lhs: WfValue, rhs: WfValue, classes: Vec<u64>, negate: bool, deopt: WfDeopt },
+    IdentityCompare { lhs: WfValue, rhs: WfValue, classes: std::vec::Vec<u64>, negate: bool, deopt: WfDeopt },
     /// Tagged: shaped-Map property load through a monomorphic/polymorphic
     /// inline cache of `(shape, slot)`; deoptimizes on any miss.
-    MapPropertyGet { object: WfValue, entries: Vec<(u32, u32)>, deopt: WfDeopt },
+    MapPropertyGet { object: WfValue, entries: std::vec::Vec<(u32, u32)>, deopt: WfDeopt },
     /// Tagged result of a native self-call with Tagged arguments. `deopt` is
     /// the caller's state at the call op (taken on depth limit or when the
     /// callee chain bailed out). With `nested_banks`, the caller first
     /// publishes `deopt`'s registers and root map for the GC.
-    SelfCall { args: Vec<WfValue>, op_index: u32, deopt: WfDeopt },
+    SelfCall { args: std::vec::Vec<WfValue>, op_index: u32, deopt: WfDeopt },
     /// Tagged: allocate the object of op `op_index` (a literal or typed
     /// array) from operands materialized in the current frame's bank, which
     /// may be a nested frame's shadow bank. Inline TLAB path when profiled,
@@ -259,7 +260,7 @@ pub(super) enum WfInst {
     /// without touching the bank.
     /// `scratch` is that destination register (the only root GPR the call
     /// writes).
-    CallExplicit { target: WfCallTarget, receiver: Option<WfValue>, args: Vec<WfValue>, state: WfDeopt, scratch: u8 },
+    CallExplicit { target: WfCallTarget, receiver: Option<WfValue>, args: std::vec::Vec<WfValue>, state: WfDeopt, scratch: u8 },
     /// A builtin method on a receiver whose class was already guarded
     /// (F64 receiver when `kind.numeric_receiver()`, otherwise Tagged;
     /// the argument is F64 when `kind.numeric_arg()`).
@@ -277,13 +278,13 @@ pub(super) enum WfInst {
     /// TLAB-only helper: it never reaches a safepoint, so no GC can happen.
     /// When the TLAB is exhausted it deoptimizes at `deopt`, which replays
     /// the op in the interpreter. Allocation sinking may remove it.
-    NewObject { kind: crate::napalm_trace_ir::TraceObjectKind, fields: Vec<WfValue>, deopt: WfDeopt },
+    NewObject { kind: crate::napalm_trace_ir::TraceObjectKind, fields: std::vec::Vec<WfValue>, deopt: WfDeopt },
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct WfEdge {
     pub(super) target: WfBlock,
-    pub(super) args: Vec<WfValue>,
+    pub(super) args: std::vec::Vec<WfValue>,
 }
 
 #[derive(Clone, Debug)]
@@ -302,14 +303,14 @@ pub(super) struct WfDeoptState {
     /// opposed to depth limits and child bailouts.
     pub(super) speculative: bool,
     /// GPRs live at `op_index` that hold SSA values, with those values.
-    pub(super) registers: Vec<(u8, WfValue)>,
+    pub(super) registers: std::vec::Vec<(u8, WfValue)>,
     /// Inlined frames to rebuild on top of the resumed one (outermost
     /// first). Empty: the interpreter resumes the top frame at `op_index`.
     /// Otherwise `op_index` is the root's call op, and each entry pushes the
     /// callee frame of a call that is resumed at `resume_op` with its own
     /// registers: a guard after an effect in an inlined body continues
     /// exactly where it failed instead of replaying the call.
-    pub(super) frames: Vec<WfInlineDeoptFrame>,
+    pub(super) frames: std::vec::Vec<WfInlineDeoptFrame>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -318,20 +319,20 @@ pub(super) struct WfInlineDeoptFrame {
     /// The call op in the parent frame (the root or the previous entry).
     pub(super) call_op: u32,
     pub(super) resume_op: u32,
-    pub(super) registers: Vec<(u8, WfValue)>,
+    pub(super) registers: std::vec::Vec<(u8, WfValue)>,
     /// The callee's GPR count and its GC root map at `resume_op`, used when
     /// the frame is published as a native shadow frame (`CallExplicit`).
     pub(super) reg_count: u16,
     pub(super) root_map: u32,
     /// The GPRs that GC map marks as references (all the collector scans in
     /// a shadow frame): those without a value in `registers` are nulled.
-    pub(super) gc_refs: Vec<u8>,
+    pub(super) gc_refs: std::vec::Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct WfBlockData {
-    pub(super) params: Vec<WfValue>,
-    pub(super) insts: Vec<(WfValue, WfInst)>,
+    pub(super) params: std::vec::Vec<WfValue>,
+    pub(super) insts: std::vec::Vec<(WfValue, WfInst)>,
     pub(super) terminator: Option<WfTerminator>,
 }
 
@@ -341,9 +342,9 @@ pub(super) struct WfFunction {
     pub(super) arity: usize,
     /// Methods receive `this` as an extra trailing parameter (`Param(arity)`).
     pub(super) has_this: bool,
-    pub(super) blocks: Vec<WfBlockData>,
-    pub(super) value_types: Vec<WfTy>,
-    pub(super) deopts: Vec<WfDeoptState>,
+    pub(super) blocks: std::vec::Vec<WfBlockData>,
+    pub(super) value_types: std::vec::Vec<WfTy>,
+    pub(super) deopts: std::vec::Vec<WfDeoptState>,
     /// Guard the method epoch at entry (deopt state at op 0).
     pub(super) entry_epoch_guard: Option<(u64, WfDeopt)>,
     /// Type of every Return. `F64`: the body returns raw `f64` bits (the host
@@ -360,7 +361,7 @@ pub(super) struct WfFunction {
     /// Type of each declared parameter: `F64` when every native self-call
     /// passes an unboxed Number (the host entry unboxes it with a guard),
     /// otherwise `Tagged`.
-    pub(super) param_types: Vec<WfTy>,
+    pub(super) param_types: std::vec::Vec<WfTy>,
     /// Calls inlined into this body (statistics).
     pub(super) inlined_calls: u32,
     /// Frame layout of the function, so code generation (possibly on a
@@ -368,17 +369,17 @@ pub(super) struct WfFunction {
     pub(super) frame: WfFrameInfo,
     /// Allocation sites of the `AllocObject` ops, captured with the IR.
     /// Allocation sites by (function, op).
-    pub(super) alloc_sites: Vec<((u32, u32), WfAllocSite)>,
+    pub(super) alloc_sites: std::vec::Vec<((u32, u32), WfAllocSite)>,
 }
 
 /// The parts of a prepared function's frame layout the lowering needs.
 #[derive(Clone, Debug, Default)]
 pub(super) struct WfFrameInfo {
     pub(super) reg_count: u16,
-    pub(super) entry_arg_dsts: Vec<u16>,
+    pub(super) entry_arg_dsts: std::vec::Vec<u16>,
     pub(super) entry_this_dst: u16,
     pub(super) entry_gc_map: u32,
-    pub(super) gc_map_by_op: Vec<u32>,
+    pub(super) gc_map_by_op: std::vec::Vec<u32>,
 }
 
 impl WfFrameInfo {
@@ -434,8 +435,8 @@ pub(super) struct WfFunctionData<'a> {
     pub(super) function: &'a PreparedFunction,
     pub(super) bytecode: &'a BytecodeFunction,
     pub(super) constants: &'a [RegisterWord],
-    pub(super) reachable: Vec<bool>,
-    pub(super) identity_sites: Vec<Option<NativeIdentitySite>>,
+    pub(super) reachable: std::vec::Vec<bool>,
+    pub(super) identity_sites: std::vec::Vec<Option<NativeIdentitySite>>,
     /// SetFieldClass sites with a native-safe exact receiver class.
     pub(super) plain_store_classes: crate::napalm_collections::HashMap<usize, u64>,
     /// Object-creating ops the body may allocate itself (`WfInst::NewObject`).
@@ -684,7 +685,7 @@ fn classify_ops(
 ) -> Result<Vec<Option<(OpKind, usize)>>, String> {
     let function = data.function;
     let count = function.ops.len();
-    let mut kinds = vec![None; count];
+    let mut kinds = crate::scratch_vec![None; count];
     let generic = |helper| OpKind::Runtime {
         helper, reads: all_registers(function), write: None, inline: None, guard: None, generic: true,
     };
@@ -958,7 +959,7 @@ fn set_remove(set: &mut RegSet, reg: u8) { set[(reg >> 6) as usize] &= !(1 << (r
 /// Backward liveness over the op graph (iterated to a fixpoint when loops
 /// exist): GPRs live on entry to each op.
 fn liveness(kinds: &[Option<(OpKind, usize)>]) -> Vec<RegSet> {
-    let mut live_in = vec![[0u64; 4]; kinds.len()];
+    let mut live_in = crate::scratch_vec![[0u64; 4]; kinds.len()];
     loop {
         let mut changed = false;
         for index in (0..kinds.len()).rev() {
@@ -984,7 +985,7 @@ fn live_sets(function: &PreparedFunction, kinds: &[Option<(OpKind, usize)>]) -> 
     }
     let mut all = [0u64; 4];
     for reg in all_registers(function) { set_add(&mut all, reg); }
-    vec![all; kinds.len()]
+    crate::scratch_vec![all; kinds.len()]
 }
 
 /// Basic blocks of the op graph in reverse postorder.
@@ -1002,7 +1003,7 @@ struct BlockOrder {
 fn block_order(kinds: &[Option<(OpKind, usize)>]) -> Result<BlockOrder, String> {
     let count = kinds.len();
     let terminates = |kind: &OpKind| matches!(kind, OpKind::Jump { .. } | OpKind::JumpIf { .. } | OpKind::Return { .. });
-    let mut leader = vec![false; count];
+    let mut leader = crate::scratch_vec![false; count];
     if count > 0 { leader[0] = true; }
     for (index, entry) in kinds.iter().enumerate() {
         let Some((kind, next)) = entry else { continue; };
@@ -1011,7 +1012,7 @@ fn block_order(kinds: &[Option<(OpKind, usize)>]) -> Result<BlockOrder, String> 
         }
     }
     // Block extents and successors.
-    let mut end_of = vec![usize::MAX; count];
+    let mut end_of = crate::scratch_vec![usize::MAX; count];
     for start in 0..count {
         if !leader[start] || kinds[start].is_none() { continue; }
         let mut end = start;
@@ -1028,9 +1029,9 @@ fn block_order(kinds: &[Option<(OpKind, usize)>]) -> Result<BlockOrder, String> 
         successors(kind, *next)
     };
     // Iterative DFS postorder from op 0.
-    let mut visited = vec![false; count];
+    let mut visited = crate::scratch_vec![false; count];
     let mut postorder: Vec<usize> = Vec::new();
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    let mut stack: Vec<(usize, usize)> = crate::scratch_vec![(0, 0)];
     if count > 0 { visited[0] = true; }
     while let Some(top) = stack.len().checked_sub(1) {
         let (start, child) = stack[top];
@@ -1047,9 +1048,9 @@ fn block_order(kinds: &[Option<(OpKind, usize)>]) -> Result<BlockOrder, String> 
     }
     postorder.reverse();
     let blocks: Vec<(usize, usize)> = postorder.into_iter().map(|start| (start, end_of[start])).collect();
-    let mut position = vec![usize::MAX; count];
+    let mut position = crate::scratch_vec![usize::MAX; count];
     for (rpo, &(start, _)) in blocks.iter().enumerate() { position[start] = rpo; }
-    let mut header = vec![false; count];
+    let mut header = crate::scratch_vec![false; count];
     for (rpo, &(start, _)) in blocks.iter().enumerate() {
         for target in block_successors(start) {
             if position[target] <= rpo { header[target] = true; }
@@ -1105,7 +1106,7 @@ struct Builder<'a> {
     inline_chain: SmallVec<[(u32, usize, Vec<Option<WfValue>>, RegSet); 3]>,
     /// Loop-header registers forced to Tagged (a back edge disagreed with
     /// the type seen on entry). Input of this build.
-    loop_tagged: &'a crate::napalm_collections::SmallSet16<(usize, u8)>,
+    loop_tagged: &'a crate::napalm_arena::ScratchSmallSet16<(usize, u8)>,
     /// Registers this build found disagreeing: rebuild with them Tagged.
     loop_retry: Vec<(usize, u8)>,
     /// A host helper ran (it may have rebound methods) since the method
@@ -1218,7 +1219,7 @@ impl Builder<'_> {
             return self.chain_state(op_index, speculative, live);
         }
         let registers = registers_of(&self.state, live);
-        self.out.deopts.push(WfDeoptState { op_index: op_index as u32, speculative, registers, frames: Vec::new() });
+        self.out.deopts.push(WfDeoptState { op_index: op_index as u32, speculative, registers: registers.into_vec(), frames: std::vec::Vec::new() });
         Ok(WfDeopt(self.out.deopts.len() as u32 - 1))
     }
 
@@ -1263,12 +1264,12 @@ impl Builder<'_> {
                     .collect()
             });
             frames.push(WfInlineDeoptFrame {
-                callee: *callee, call_op: *call_op as u32, resume_op, registers, reg_count, root_map, gc_refs,
+                callee: *callee, call_op: *call_op as u32, resume_op, registers: registers.into_vec(), reg_count, root_map, gc_refs: gc_refs.into_vec(),
             });
         }
         let (_, root_call, root_state, root_live) = &chain[0];
         let registers = registers_of(root_state, root_live);
-        self.out.deopts.push(WfDeoptState { op_index: *root_call as u32, speculative, registers, frames });
+        self.out.deopts.push(WfDeoptState { op_index: *root_call as u32, speculative, registers: registers.into_vec(), frames: frames.into_vec() });
         Ok(WfDeopt(self.out.deopts.len() as u32 - 1))
     }
 
@@ -1334,7 +1335,7 @@ impl Builder<'_> {
             WfTerminator::Return(_) => unreachable!("return has no edges"),
         };
         edge.target = target;
-        edge.args = args;
+        edge.args = args.into_vec();
     }
 
     fn terminate(&mut self, terminator: WfTerminator) {
@@ -1396,7 +1397,7 @@ impl Builder<'_> {
         for &reg in &target.args { args.push(self.read(reg, index)?); }
 
         // Translate the callee with its own GPR state.
-        let caller_state = std::mem::replace(&mut self.state, vec![None; 256]);
+        let caller_state = std::mem::replace(&mut self.state, crate::scratch_vec![None; 256]);
         for argument in 0..callee.arity as usize {
             let value = match args.get(argument) {
                 Some(&value) => value,
@@ -1437,7 +1438,7 @@ impl Builder<'_> {
         self.out.blocks[continuation.0 as usize].params.push(result);
         for (from, value) in frame.returns {
             let value = self.convert_in(from, value, ty)?;
-            self.set_edge(from, 0, continuation, vec![value]);
+            self.set_edge(from, 0, continuation, crate::scratch_vec![value]);
         }
         self.current = Some(continuation);
         Ok(result)
@@ -1447,6 +1448,7 @@ impl Builder<'_> {
 /// Build and optimize the v2 IR, or explain why the function is not
 /// supported. `NAPALM_WFJIT_OPT=0` skips the optimization passes.
 pub(super) fn build(source: &WfSource<'_>) -> Result<WfFunction, String> {
+    let _scratch = crate::napalm_arena::StageArena::enter("wf-lowering");
     let mut ir = build_unoptimized(source)?;
     static OPTIMIZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OPTIMIZE.get_or_init(|| std::env::var("NAPALM_WFJIT_OPT").ok().as_deref() != Some("0")) {
@@ -1491,13 +1493,14 @@ pub(super) fn build(source: &WfSource<'_>) -> Result<WfFunction, String> {
 }
 
 fn build_unoptimized(source: &WfSource<'_>) -> Result<WfFunction, String> {
+    let _scratch = crate::napalm_arena::StageArena::enter("wf-lowering");
     let function = source.root.function;
     let arity = function.arity as usize;
     if !source.speculate || source.failed_sites.contains(&u32::MAX) {
         // No native self-call specialization: its parameter types are a guess.
         let mut kinds = classify_ops(source.root, source, false)?;
         strip_failed_sites(source, &mut kinds);
-        return build_retyped(source, &kinds, None, None, &vec![WfTy::Tagged; arity]);
+        return build_retyped(source, &kinds, None, None, &crate::scratch_vec![WfTy::Tagged; arity]);
     }
     // Native self-calls run nested frames without a register bank: they need
     // a replay-safe body (no stores, no host helpers, no captures read from
@@ -1521,7 +1524,7 @@ fn build_unoptimized(source: &WfSource<'_>) -> Result<WfFunction, String> {
         strip_failed_sites(source, &mut kinds);
         kinds
     } else { native };
-    build_retyped(source, &kinds, None, None, &vec![WfTy::Tagged; arity])
+    build_retyped(source, &kinds, None, None, &crate::scratch_vec![WfTy::Tagged; arity])
 }
 
 /// Turn the root ops named in `failed_sites` (all of them without
@@ -1572,7 +1575,7 @@ fn strip_speculation(function: &PreparedFunction, kind: &mut OpKind) {
 /// it; iterate to a fixpoint (the arguments depend on the parameter types).
 fn build_specialized(source: &WfSource<'_>, kinds: &[Option<(OpKind, usize)>]) -> Result<WfFunction, String> {
     let arity = source.root.function.arity as usize;
-    let mut param_types = vec![WfTy::Tagged; arity];
+    let mut param_types = crate::scratch_vec![WfTy::Tagged; arity];
     let mut best = None;
     for _ in 0..4 {
         let mut built = None;
@@ -1602,7 +1605,7 @@ fn build_retyped(
     raw_return: Option<WfTy>,
     param_types: &[WfTy],
 ) -> Result<WfFunction, String> {
-    let mut loop_tagged = crate::napalm_collections::SmallSet16::default();
+    let mut loop_tagged = crate::napalm_arena::ScratchSmallSet16::default();
     for _ in 0..64 {
         match build_with(source, kinds, assume_self_call, raw_return, param_types, &loop_tagged) {
             Ok(built) => return Ok(built),
@@ -1621,7 +1624,7 @@ enum BuildError {
 /// Which parameters received an F64 at every native self-call (false when
 /// there is no self-call).
 fn built_self_call_f64(function: &WfFunction) -> Vec<bool> {
-    let mut all_f64 = vec![true; function.arity];
+    let mut all_f64 = crate::scratch_vec![true; function.arity];
     let mut any_call = false;
     for block in &function.blocks {
         for (_, inst) in &block.insts {
@@ -1637,7 +1640,7 @@ fn built_self_call_f64(function: &WfFunction) -> Vec<bool> {
             }
         }
     }
-    if !any_call { return vec![false; function.arity]; }
+    if !any_call { return crate::scratch_vec![false; function.arity]; }
     all_f64
 }
 
@@ -1647,7 +1650,7 @@ fn build_with(
     assume_self_call: Option<WfTy>,
     raw_return: Option<WfTy>,
     param_types: &[WfTy],
-    loop_tagged: &crate::napalm_collections::SmallSet16<(usize, u8)>,
+    loop_tagged: &crate::napalm_arena::ScratchSmallSet16<(usize, u8)>,
 ) -> Result<WfFunction, BuildError> {
     let root = source.root;
     let function = root.function;
@@ -1659,9 +1662,9 @@ fn build_with(
             arity: function.arity as usize,
             // `this` only needs passing when the method keeps it in a GPR.
             has_this: function.uses_this && function.entry_this_dst != u16::MAX,
-            blocks: Vec::new(),
-            value_types: Vec::new(),
-            deopts: Vec::new(),
+            blocks: std::vec::Vec::new(),
+            value_types: std::vec::Vec::new(),
+            deopts: std::vec::Vec::new(),
             entry_epoch_guard: None,
             return_ty: WfTy::Tagged,
             check_resume_pc: !function.exception_handlers.is_empty(),
@@ -1670,9 +1673,9 @@ fn build_with(
             param_types: param_types.to_vec(),
             inlined_calls: 0,
             frame: WfFrameInfo::default(),
-            alloc_sites: Vec::new(),
+            alloc_sites: std::vec::Vec::new(),
         },
-        state: vec![None; 256],
+        state: crate::scratch_vec![None; 256],
         current: None,
         assume_self_call,
         raw_return,
@@ -1736,8 +1739,8 @@ fn build_with(
     // Every terminator must point at a real block now.
     for data in &builder.out.blocks {
         let targets: Vec<WfBlock> = match &data.terminator {
-            Some(WfTerminator::Jump(edge)) => vec![edge.target],
-            Some(WfTerminator::Branch { then, otherwise, .. }) => vec![then.target, otherwise.target],
+            Some(WfTerminator::Jump(edge)) => crate::scratch_vec![edge.target],
+            Some(WfTerminator::Branch { then, otherwise, .. }) => crate::scratch_vec![then.target, otherwise.target],
             Some(WfTerminator::Return(_)) => Vec::new(),
             None => return Err(unsupported("block without terminator")),
         };
@@ -1763,7 +1766,7 @@ struct LoopHeader {
 /// values.
 fn back_edge(
     builder: &mut Builder<'_>,
-    headers: &crate::napalm_collections::SmallMap16<usize, LoopHeader>,
+    headers: &crate::napalm_arena::ScratchSmallMap16<usize, LoopHeader>,
     from: WfBlock,
     slot: u8,
     header: usize,
@@ -1799,7 +1802,7 @@ fn back_edge(
             }
         }
     }
-    builder.terminate(WfTerminator::Jump(WfEdge { target: target.block, args }));
+    builder.terminate(WfTerminator::Jump(WfEdge { target: target.block, args: args.into_vec() }));
     builder.state = saved;
     Ok(())
 }
@@ -1811,7 +1814,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
     let live_in = live_sets(data.function, kinds);
     let order = block_order(kinds)?;
     let is_header = &order.header;
-    let mut headers: crate::napalm_collections::SmallMap16<usize, LoopHeader> = Default::default();
+    let mut headers: crate::napalm_arena::ScratchSmallMap16<usize, LoopHeader> = Default::default();
 
     let mut pending: Vec<Vec<PendingEdge>> = (0..count).map(|_| Vec::new()).collect();
     // Placeholder targets until the real block exists (patched by set_edge).
@@ -1841,7 +1844,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
             if start == 0 {
                 // The entry op heads a loop: the entry block jumps into it.
                 let current = builder.current.expect("entry block");
-                builder.terminate(WfTerminator::Jump(WfEdge { target: placeholder, args: Vec::new() }));
+                builder.terminate(WfTerminator::Jump(WfEdge { target: placeholder, args: std::vec::Vec::new() }));
                 pending[0].push(PendingEdge { from: current, slot: 0, state: builder.state.clone(), epoch_dirty: builder.epoch_dirty });
             }
             let incoming = std::mem::take(&mut pending[index]);
@@ -1859,7 +1862,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
             // them), typed as on entry unless a back edge disagreed.
             let live = live_in[index];
             let loop_header = is_header[index];
-            let mut merged = vec![None; 256];
+            let mut merged = crate::scratch_vec![None; 256];
             let mut params: Vec<(u8, WfTy)> = Vec::new();
             for reg in 0..=255u8 {
                 if !set_has(&live, reg) { continue; }
@@ -1990,7 +1993,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
                 let left = builder.tagged(left)?;
                 let right = builder.read(rhs, index)?;
                 let right = builder.tagged(right)?;
-                let value = builder.emit(WfTy::Bool, WfInst::IdentityCompare { lhs: left, rhs: right, classes, negate, deopt });
+                let value = builder.emit(WfTy::Bool, WfInst::IdentityCompare { lhs: left, rhs: right, classes: classes.into_vec(), negate, deopt });
                 builder.state[dst as usize] = Some(value);
             }
             OpKind::MapGet { dst, object, entries } => {
@@ -1998,7 +2001,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
                 let deopt = builder.deopt(index, true, &live)?;
                 let object = builder.read(object, index)?;
                 let object = builder.tagged(object)?;
-                let value = builder.emit(WfTy::Tagged, WfInst::MapPropertyGet { object, entries, deopt });
+                let value = builder.emit(WfTy::Tagged, WfInst::MapPropertyGet { object, entries: entries.into_vec(), deopt });
                 builder.state[dst as usize] = Some(value);
             }
             OpKind::SelfCall { dst, args, receiver } => {
@@ -2035,7 +2038,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
                 if builder.out.has_this {
                     values.push(receiver_value.ok_or_else(|| format!("op {index}: method self-call without receiver"))?);
                 }
-                let result = builder.emit(WfTy::Tagged, WfInst::SelfCall { args: values, op_index: index as u32, deopt });
+                let result = builder.emit(WfTy::Tagged, WfInst::SelfCall { args: values.into_vec(), op_index: index as u32, deopt });
                 let result = match builder.assume_self_call {
                     Some(WfTy::F64) => builder.emit(WfTy::F64, WfInst::AssumeNumber(result)),
                     Some(WfTy::Bool) => builder.emit(WfTy::Bool, WfInst::AssumeBool(result)),
@@ -2148,12 +2151,12 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
                 // exhausted TLAB replays the whole op in the interpreter.
                 let deopt = builder.deopt(index, false, &live)?;
                 let null = builder.emit(WfTy::Tagged, WfInst::ConstTagged(TAG_NULL));
-                let mut values = vec![null; kind.slots()];
+                let mut values = crate::scratch_vec![null; kind.slots()];
                 for &(slot, reg) in &fields {
                     let value = builder.read(reg, index)?;
                     *values.get_mut(slot as usize).ok_or_else(|| format!("op {index}: object slot out of range"))? = builder.tagged(value)?;
                 }
-                let object = builder.emit(WfTy::Tagged, WfInst::NewObject { kind, fields: values, deopt });
+                let object = builder.emit(WfTy::Tagged, WfInst::NewObject { kind, fields: values.into_vec(), deopt });
                 builder.fresh_objects.push(object);
                 builder.state[dst as usize] = Some(object);
                 if let Some(callee) = constructor {
@@ -2184,7 +2187,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
                                 state, dest: None, clobbers: true,
                             });
                             let live_next = live_in[next];
-                            let mut reloaded = vec![None; 256];
+                            let mut reloaded = crate::scratch_vec![None; 256];
                             for reg in all_registers(data.function) {
                                 if set_has(&live_next, reg) {
                                     reloaded[reg as usize] = Some(builder.emit(WfTy::Tagged, WfInst::FrameLoad(reg)));
@@ -2299,7 +2302,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
                         let scratch = builder.source.root.function.ops.get(root_call)
                             .map(|op| op.a)
                             .ok_or_else(|| format!("op {index}: root call op out of range"))?;
-                        let result = builder.emit(WfTy::Tagged, WfInst::CallExplicit { target: call_target, receiver, args, state, scratch });
+                        let result = builder.emit(WfTy::Tagged, WfInst::CallExplicit { target: call_target, receiver, args: args.into_vec(), state, scratch });
                         if let Some(dst) = write { builder.state[dst as usize] = Some(result); }
                         // A call is an effect: later guards rebuild the frames.
                         if let Some(frame) = builder.inline.as_mut() { frame.effect_done = true; }
@@ -2331,7 +2334,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
                         // Unmodelled operands: every GPR live afterwards comes
                         // from the bank the interpreter just updated.
                         let live_next = live_in[next];
-                        let mut reloaded = vec![None; 256];
+                        let mut reloaded = crate::scratch_vec![None; 256];
                         for reg in all_registers(data.function) {
                             if set_has(&live_next, reg) {
                                 reloaded[reg as usize] = Some(builder.emit(WfTy::Tagged, WfInst::FrameLoad(reg)));
@@ -2350,7 +2353,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
             OpKind::Jump { target } => {
                 let from = builder.current.unwrap();
                 let state = builder.state.clone();
-                builder.terminate(WfTerminator::Jump(WfEdge { target: placeholder, args: Vec::new() }));
+                builder.terminate(WfTerminator::Jump(WfEdge { target: placeholder, args: std::vec::Vec::new() }));
                 edge_to!(from, 0, target, state, index);
                 continue;
             }
@@ -2367,8 +2370,8 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
                 let (then_target, else_target) = if when_true { (target, next) } else { (next, target) };
                 builder.terminate(WfTerminator::Branch {
                     condition,
-                    then: WfEdge { target: placeholder, args: Vec::new() },
-                    otherwise: WfEdge { target: placeholder, args: Vec::new() },
+                    then: WfEdge { target: placeholder, args: std::vec::Vec::new() },
+                    otherwise: WfEdge { target: placeholder, args: std::vec::Vec::new() },
                 });
                 edge_to!(from, 0, then_target, state.clone(), index);
                 edge_to!(from, 1, else_target, state, index);
@@ -2380,7 +2383,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
                     // Leave the inlined body: jump to the call's continuation
                     // (wired by inline_call once every return is known).
                     let from = builder.current.unwrap();
-                    builder.terminate(WfTerminator::Jump(WfEdge { target: placeholder, args: Vec::new() }));
+                    builder.terminate(WfTerminator::Jump(WfEdge { target: placeholder, args: std::vec::Vec::new() }));
                     builder.inline.as_mut().unwrap().returns.push((from, value));
                     continue;
                 }
@@ -2401,7 +2404,7 @@ fn translate(builder: &mut Builder<'_>, data: &WfFunctionData<'_>, kinds: &[Opti
             if builder.current.is_some() {
                 let from = builder.current.unwrap();
                 let state = builder.state.clone();
-                builder.terminate(WfTerminator::Jump(WfEdge { target: placeholder, args: Vec::new() }));
+                builder.terminate(WfTerminator::Jump(WfEdge { target: placeholder, args: std::vec::Vec::new() }));
                 edge_to!(from, 0, next, state, index);
             }
             break;

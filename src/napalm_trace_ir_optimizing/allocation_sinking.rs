@@ -23,6 +23,7 @@
 //! another object, identity tests...) is an escape and leaves the allocation
 //! untouched.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use super::*;
 use crate::napalm_trace_ir::{TraceObjectKind, TraceVirtualObject};
 
@@ -168,7 +169,7 @@ fn analyze(trace: &Trace, alloc: usize, body: &[usize]) -> Option<SinkPlan> {
             // the same object state.
             Some(known) => known.as_slice() == state,
             None => {
-                exit_states.insert(exit.0 as usize, state.to_vec());
+                exit_states.insert(exit.0 as usize, Vec::from(state));
                 true
             }
         }
@@ -518,13 +519,13 @@ fn apply(trace: &mut Trace, alloc: usize, plan: SinkPlan) {
         trace.exits.push(SideExit {
             id: anchor,
             target: ExitTarget::Interpreter(trace.anchor.location),
-            frames: vec![FrameSnapshot { disposition: FrameDisposition::Existing { depth_from_top: 0 }, writes: Vec::new() }],
+            frames: std::vec![FrameSnapshot { disposition: FrameDisposition::Existing { depth_from_top: 0 }, writes: std::vec::Vec::new() }],
             linked_trace: None,
-            virtuals: Vec::new(), absolute_writes: Vec::new(),
+            virtuals: std::vec::Vec::new(), absolute_writes: std::vec::Vec::new(),
         });
         let guarded = push_preheader(
             trace,
-            TraceInst::GuardClass { value: carried.initial, classes: vec![carried.class], exit: anchor },
+            TraceInst::GuardClass { value: carried.initial, classes: std::vec![carried.class], exit: anchor },
             Some((TraceType::Any, TraceRep::Tagged)),
         )
         .expect("GuardClass has a result");

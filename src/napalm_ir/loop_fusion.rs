@@ -17,6 +17,7 @@
 //! reads are supported when both loops scan one statically typed List over
 //! `[0, ListLen(list))` with no intervening mutations.
 
+use crate::napalm_arena::ScratchVec as Vec;
 use crate::napalm_ir::{
     BlockId, CmpKind, Constant, Edge, Function, Inst, InstId, IntBinOp,
     Type, Value, ValueDef, ValueId,
@@ -80,7 +81,7 @@ impl FunctionOptimization for LoopFusion {
 }
 
 fn predecessors(function: &Function) -> Vec<Vec<usize>> {
-    let mut preds = vec![Vec::<usize>::new(); function.blocks.len()];
+    let mut preds = crate::scratch_vec![Vec::<usize>::new(); function.blocks.len()];
     for (block_index, block) in function.blocks.iter().enumerate() {
         let Some(term) = block.insts.last().and_then(|id| function.node(*id)) else { continue };
         for edge in term.kind.edges() {
@@ -154,8 +155,8 @@ fn available_at_preheader(function: &Function, value: ValueId, preheader: usize)
     // instruction in a protected block is not necessarily executed before
     // that block throws into a handler; block parameters, however, are set.
     let preds = predecessors(function);
-    let mut pending = vec![preheader];
-    let mut visited = vec![false; function.blocks.len()];
+    let mut pending = crate::scratch_vec![preheader];
+    let mut visited = crate::scratch_vec![false; function.blocks.len()];
     let mut reaches_owner = false;
     while let Some(block) = pending.pop() {
         if block == owner { reaches_owner = true; continue; }
@@ -362,7 +363,7 @@ fn find_plan(function: &Function, first_header: usize, preds: &[Vec<usize>]) -> 
         }) || !body_inputs_available(function, gap, gap, preheader, &[]) {
             return None;
         }
-        ids[..ids.len() - 1].to_vec()
+        Vec::from(&ids[..ids.len() - 1])
     } else { Vec::new() };
     let gap_values: Vec<_> = gap_preparation.iter()
         .flat_map(|id| function.nodes[id.0 as usize].results.iter().copied()).collect();
@@ -408,9 +409,9 @@ fn find_plan(function: &Function, first_header: usize, preds: &[Vec<usize>]) -> 
     Some(Plan {
         preheader, first_header, first_body, gap, gap_preparation, second_header, second_body,
         first_index, second_index,
-        second_initial: second_start.args.clone(),
-        second_next: second_back.args.clone(),
-        second_exit, moved,
+        second_initial: Vec::from(second_start.args.as_slice()),
+        second_next: Vec::from(second_back.args.as_slice()),
+        second_exit, moved: moved.into(),
     })
 }
 
@@ -472,7 +473,7 @@ fn apply_plan(function: &mut Function, plan: Plan) {
     let first_branch = *function.blocks[plan.first_header].insts.last().expect("first branch");
     if let Inst::Branch { else_edge, .. } = &mut function.nodes[first_branch.0 as usize].kind {
         else_edge.target = second_header_id;
-        else_edge.args = mapped;
+        else_edge.args = mapped.into_vec();
     }
 
     let second_branch = *function.blocks[plan.second_header].insts.last().expect("second branch");
@@ -481,7 +482,7 @@ fn apply_plan(function: &mut Function, plan: Plan) {
     // Transfer the second body without duplicating InstIds. The old backedge
     // remains only as an unreachable terminator of the now-unreachable block.
     let old_second_back = *function.blocks[plan.second_body].insts.last().expect("second backedge");
-    function.blocks[plan.second_body].insts = vec![old_second_back];
+    function.blocks[plan.second_body].insts = std::vec![old_second_back];
     function.nodes[old_second_back.0 as usize].kind = Inst::Unreachable;
     let insert_at = function.blocks[plan.first_body].insts.len() - 1;
     function.blocks[plan.first_body].insts.splice(insert_at..insert_at, plan.moved);
@@ -490,7 +491,7 @@ fn apply_plan(function: &mut Function, plan: Plan) {
     // state through the second header after the fallthrough redirect.
     if let Some(gap) = plan.gap {
         let old_gap_jump = *function.blocks[gap].insts.last().expect("gap jump");
-        function.blocks[gap].insts = vec![old_gap_jump];
+        function.blocks[gap].insts = std::vec![old_gap_jump];
         function.nodes[old_gap_jump.0 as usize].kind = Inst::Unreachable;
         let insert_at = function.blocks[plan.preheader].insts.len() - 1;
         function.blocks[plan.preheader].insts.splice(insert_at..insert_at, plan.gap_preparation);
@@ -505,6 +506,7 @@ fn apply_plan(function: &mut Function, plan: Plan) {
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
     use super::*;
     use crate::napalm_ir::{Builder, F64BinOp, FunctionKind, Program};
 

@@ -252,9 +252,10 @@ struct WfLirUnit {
 /// background compiler thread and feeds either backend. `entry_counter`
 /// (lower tiers only) is the cell counting body entries for the LLVM tier.
 fn wf_lir_unit(ir: &wf_ir::WfFunction, fast_alloc: Option<GcFastAllocationInfo>, entry_counter: Option<(usize, u64)>) -> WfLirUnit {
+    let _scratch = crate::napalm_arena::StageArena::enter("wf-lir");
     use lir::types::{F64, I32, I64};
     let table = wf_helper_table();
-    let mut body_params = vec![I64, I64, I32];
+    let mut body_params = crate::scratch_vec![I64, I64, I32];
     body_params.extend(ir.param_types.iter().map(|ty| if *ty == wf_ir::WfTy::F64 { F64 } else { I64 }));
     if ir.has_this { body_params.push(I64); }
     let body_signature = lir::Signature::new(&body_params, &[I64], lir::CallConv::Tail);
@@ -692,6 +693,7 @@ impl WfCodegen {
     }
 
     fn compile(&mut self, ir: &wf_ir::WfFunction, fast_alloc: Option<GcFastAllocationInfo>, entry_counter: Option<(usize, u64)>) -> Result<WholeFunctionEntry, String> {
+        let _scratch = crate::napalm_arena::StageArena::enter("cranelift-wf");
         let unit = wf_lir_unit(ir, fast_alloc, entry_counter);
         let host = self.module.make_signature().call_conv;
         let body_signature = lir::cranelift::cl_signature(&unit.body.signature, host);

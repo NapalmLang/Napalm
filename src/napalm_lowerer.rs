@@ -20,6 +20,7 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
 
+use crate::napalm_arena::ScratchVec as Vec;
 use crate::napalm_front::{
     self as front, BinaryOp, ClassDecl, Diagnostic, DiagnosticSeverity, Expr, INHERITED_FIELD_INITIALIZER,
     ExprKind, FunctionBody, FunctionBodyKind, Ident, ImportDecl, InvokeSyntax, LogicalOp,
@@ -33,7 +34,7 @@ use crate::napalm_ir::{
 };
 
 use ariadne::{Color, Label, Report, ReportKind, Source};
-use crate::napalm_collections::{HashMap, HashSet, SmallMap, SmallMap16};
+use crate::napalm_arena::{ScratchMap as HashMap, ScratchSet as HashSet, ScratchSmallMap as SmallMap, ScratchSmallMap16 as SmallMap16};
 use smallvec::SmallVec;
 use compact_str::{CompactString, ToCompactString};
 use bumpalo::{Bump, collections::Vec as BumpVec};
@@ -52,7 +53,7 @@ pub struct LowerOptions {
     /// Canonical module-name substitutions prepared by the module resolver.
     /// The parser keeps the spelling written by the user; lowering rewrites only
     /// the ImportModule operand, so source diagnostics retain the original text.
-    pub import_map: HashMap<String, String>,
+    pub import_map: crate::napalm_collections::HashMap<String, String>,
     /// Retained for source/API compatibility.
     ///
     /// Field slots are now class-local in WIR and relocated once at runtime
@@ -66,7 +67,7 @@ pub struct LowerOptions {
 impl Default for LowerOptions {
     fn default() -> Self {
         Self {
-            import_map: HashMap::default(),
+            import_map: Default::default(),
             require_static_super_layout_for_fields: true,
             warn_shadowing: false,
         }
@@ -82,7 +83,7 @@ pub struct LoweredModule {
 #[derive(Debug)]
 pub struct LowerOutput {
     pub lowered: Option<LoweredModule>,
-    pub diagnostics: Vec<Diagnostic>,
+    pub diagnostics: std::vec::Vec<Diagnostic>,
 }
 
 impl LowerOutput {
@@ -102,7 +103,7 @@ impl LowerOutput {
 pub struct OwnedLowerOutput {
     pub program: ir::Program,
     pub lowered: Option<LoweredModule>,
-    pub diagnostics: Vec<Diagnostic>,
+    pub diagnostics: std::vec::Vec<Diagnostic>,
 }
 
 impl OwnedLowerOutput {
@@ -143,6 +144,7 @@ pub fn lower_module_with_options(
     module: &ModuleAst,
     options: LowerOptions,
 ) -> LowerOutput {
+    let _scratch = crate::napalm_arena::StageArena::enter("hir-lowering");
     // Standalone reactivity is Napalm code lowered into the modules using it.
     if let Some((combined, module)) = crate::napalm_front_main::with_reactive_prelude(source, module) {
         let mut lowerer = ModuleLowerer::new(program, source_name, &combined, module_name, &module, options);
@@ -277,7 +279,7 @@ fn infer_surface_type_annotation(expr: &Expr) -> Option<TypeAnnotation> {
             let element = match elements.len() {
                 0 => None,
                 1 => Some(Box::new(elements.remove(0))),
-                _ => Some(Box::new(TypeAnnotation::new(K::Union(elements), expr.span))),
+                _ => Some(Box::new(TypeAnnotation::new(K::Union(elements.into_vec()), expr.span))),
             };
             direct(K::List(element))
         }
@@ -362,7 +364,7 @@ fn infer_surface_type_annotation(expr: &Expr) -> Option<TypeAnnotation> {
             if left.kind == right.kind {
                 Some(TypeAnnotation::new(left.kind, expr.span))
             } else {
-                direct(K::Union(vec![left, right]))
+                direct(K::Union(std::vec![left, right]))
             }
         }
         ExprKind::Assign { value, .. }
@@ -375,7 +377,7 @@ fn infer_surface_type_annotation(expr: &Expr) -> Option<TypeAnnotation> {
             if left.kind == right.kind {
                 Some(TypeAnnotation::new(left.kind, expr.span))
             } else {
-                direct(K::Union(vec![left, right]))
+                direct(K::Union(std::vec![left, right]))
             }
         }
         ExprKind::DestructureCheck { source, .. }
@@ -597,7 +599,7 @@ fn resolve_type_annotation_with(
             match resolved.len() {
                 0 => Type::Bottom,
                 1 => resolved.remove(0),
-                _ => Type::Union(resolved),
+                _ => Type::Union(resolved.into_vec()),
             }
         }
     }
@@ -666,7 +668,7 @@ fn semantic_source_type(ty: &Type) -> Type {
             match normalized.len() {
                 0 => Type::Bottom,
                 1 => normalized.remove(0),
-                _ => Type::Union(normalized),
+                _ => Type::Union(normalized.into_vec()),
             }
         }
         other => other.clone(),
@@ -756,7 +758,7 @@ fn display_source_type(ty: &Type) -> String {
             .iter()
             .map(display_source_type)
             .collect::<Vec<_>>()
-            .join(" | "),
+            .join(" | ").into_string(),
     }
 }
 
@@ -785,7 +787,7 @@ fn display_type_annotation(annotation: &TypeAnnotation) -> String {
             .iter()
             .map(display_type_annotation)
             .collect::<Vec<_>>()
-            .join(" | "),
+            .join(" | ").into_string(),
     }
 }
 
@@ -847,13 +849,13 @@ struct RootAnalysis<'ast> {
     /// (which made lowering quadratic in the number of annotated bindings).
     resolved_binding_types: OnceCell<HashMap<BindingId, StaticBindingType>>,
     /// Direct closure children of each node, in node order.
-    children: OnceCell<Vec<SmallVec<[FunctionNodeId; 4]>>>,
+    children: OnceCell<Vec<Vec<FunctionNodeId>>>,
 }
 
 impl<'ast> RootAnalysis<'ast> {
     fn new(root: FunctionNode<'ast>) -> Self {
         Self {
-            nodes: vec![root],
+            nodes: crate::scratch_vec![root],
             bindings: Vec::new(),
             declaration_map: HashMap::default(),
             use_map: HashMap::default(),
@@ -869,7 +871,7 @@ impl<'ast> RootAnalysis<'ast> {
 
     fn children(&self, parent: FunctionNodeId) -> &[FunctionNodeId] {
         let children = self.children.get_or_init(|| {
-            let mut children = vec![SmallVec::new(); self.nodes.len()];
+            let mut children = crate::scratch_vec![Vec::new(); self.nodes.len()];
             for (index, node) in self.nodes.iter().enumerate() {
                 if let Some(parent) = node.parent {
                     children[parent.0].push(FunctionNodeId(index));
@@ -939,12 +941,12 @@ struct Analyzer<'ast> {
     current_function: FunctionNodeId,
     function_stack: Vec<FunctionNodeId>,
     module_root: bool,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: std::vec::Vec<Diagnostic>,
     warn_shadowing: bool,
 }
 
 impl<'ast> Analyzer<'ast> {
-    fn module(module: &'ast ModuleAst, warn_shadowing: bool) -> (RootAnalysis<'ast>, Vec<Diagnostic>) {
+    fn module(module: &'ast ModuleAst, warn_shadowing: bool) -> (RootAnalysis<'ast>, std::vec::Vec<Diagnostic>) {
         let root = FunctionNode {
             parent: None,
             ast: FunctionAst::Statements(&module.statements),
@@ -960,11 +962,11 @@ impl<'ast> Analyzer<'ast> {
         };
         let mut analyzer = Self {
             analysis: RootAnalysis::new(root),
-            scopes: vec![SmallMap16::default()],
+            scopes: crate::scratch_vec![SmallMap16::default()],
             current_function: FunctionNodeId(0),
-            function_stack: vec![FunctionNodeId(0)],
+            function_stack: crate::scratch_vec![FunctionNodeId(0)],
             module_root: true,
-            diagnostics: Vec::new(),
+            diagnostics: std::vec::Vec::new(),
             warn_shadowing,
         };
         for statement in &module.statements {
@@ -977,7 +979,7 @@ impl<'ast> Analyzer<'ast> {
         method: &'ast MethodDecl,
         formal_params: Vec<Ident>,
         warn_shadowing: bool,
-    ) -> (RootAnalysis<'ast>, Vec<Diagnostic>) {
+    ) -> (RootAnalysis<'ast>, std::vec::Vec<Diagnostic>) {
         // Foreign/bodyless methods are handled before analysis.
         let body = method.body.as_ref().expect("analyzed method has a body");
         let root = FunctionNode {
@@ -995,11 +997,11 @@ impl<'ast> Analyzer<'ast> {
         };
         let mut analyzer = Self {
             analysis: RootAnalysis::new(root),
-            scopes: vec![SmallMap16::default()],
+            scopes: crate::scratch_vec![SmallMap16::default()],
             current_function: FunctionNodeId(0),
-            function_stack: vec![FunctionNodeId(0)],
+            function_stack: crate::scratch_vec![FunctionNodeId(0)],
             module_root: false,
-            diagnostics: Vec::new(),
+            diagnostics: std::vec::Vec::new(),
             warn_shadowing,
         };
 
@@ -1010,7 +1012,7 @@ impl<'ast> Analyzer<'ast> {
             let source_type = body.param_types.get(index).cloned().flatten();
             param_bindings.push(analyzer.declare_typed(param, source_type));
         }
-        analyzer.analysis.nodes[0].param_bindings = param_bindings;
+        analyzer.analysis.nodes[0].param_bindings = param_bindings.into();
         analyzer.visit_function_body_contents(&body);
         (analyzer.analysis, analyzer.diagnostics)
     }
@@ -1421,14 +1423,15 @@ impl<'ast> Analyzer<'ast> {
     fn visit_closure(&mut self, body: &'ast FunctionBody, is_async: bool, is_concurrent: bool) {
         let parent = self.current_function;
         let id = FunctionNodeId(self.analysis.nodes.len());
+        let this_binding = self.analysis.nodes[parent.0].this_binding;
         self.analysis.nodes.push(FunctionNode {
             parent: Some(parent),
             ast: FunctionAst::Body(body),
-            formal_params: body.params.clone(),
+            formal_params: body.params.clone().into(),
             param_bindings: Vec::new(),
             captures: Vec::new(),
             capture_set: HashSet::default(),
-            this_binding: self.analysis.nodes[parent.0].this_binding,
+            this_binding,
             closure_span: Some(body.span),
             is_async,
             is_concurrent,
@@ -1445,7 +1448,7 @@ impl<'ast> Analyzer<'ast> {
             let source_type = body.param_types.get(index).cloned().flatten();
             params.push(self.declare_typed(param, source_type));
         }
-        self.analysis.nodes[id.0].param_bindings = params;
+        self.analysis.nodes[id.0].param_bindings = params.into();
         self.visit_function_body_contents(body);
 
         self.pop_scope();
@@ -1574,7 +1577,7 @@ struct ModuleLowerer<'p, 's, 'a> {
     module_name: &'s str,
     ast: &'a ModuleAst,
     options: LowerOptions,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: std::vec::Vec<Diagnostic>,
     source_file: ir::StringId,
     module_id: Option<ModuleId>,
     module_layout: ModuleLayout,
@@ -1630,7 +1633,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
             module_name,
             ast,
             options,
-            diagnostics: Vec::new(),
+            diagnostics: std::vec::Vec::new(),
             source_file,
             module_id: None,
             module_layout: ModuleLayout {
@@ -1845,7 +1848,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                 }
 
                 self.interface_types
-                    .insert(decl.name.value.clone(), Type::Interface(fields));
+                    .insert(decl.name.value.clone(), Type::Interface(fields.into_vec()));
                 false
             });
 
@@ -1972,7 +1975,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                 .collect();
             self.interface_types.insert(
                 generic_use.name.value.clone(),
-                Type::GenericInstance { class: class_id, args, fields },
+                Type::GenericInstance { class: class_id, args: args.into_vec(), fields },
             );
         }
     }
@@ -1999,7 +2002,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                 .cloned()
                 .collect();
             if let Some(info) = self.program.classes.iter_mut().find(|info| info.id == id) {
-                info.implements = contracts;
+                info.implements = contracts.into_vec();
             }
         }
     }
@@ -2410,7 +2413,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         // `_x` behind `x` accessors, so it is reported as `x`.
         // Interned in slot order: `fields` is a hash map, and string ids are
         // numbered in interning order (reproducible builds).
-        let mut field_names = vec![ir::StringId(0); fields.len()];
+        let mut field_names = crate::scratch_vec![ir::StringId(0); fields.len()];
         let mut by_slot: Vec<_> = fields.iter().collect();
         by_slot.sort_unstable_by_key(|(_, slot)| slot.0);
         for (name, slot) in by_slot {
@@ -2419,7 +2422,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         }
         // Fields typed with a class type parameter (`item: T`) are checked per
         // instance against its generic arguments.
-        let mut generic_fields = vec![false; fields.len()];
+        let mut generic_fields = crate::scratch_vec![false; fields.len()];
         for field in class.fields.iter().filter(|field| !field.is_static) {
             let mentions = field
                 .annotation
@@ -2434,15 +2437,15 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         if let Some(info) = self.program.classes.iter_mut().find(|info| info.id == id) {
             info.superclass = static_super;
             info.own_instance_field_count = fields.len() as u16;
-            info.own_instance_field_types = vec![Type::Top; fields.len()];
+            info.own_instance_field_types = std::vec![Type::Top; fields.len()];
             for (name, slot) in &fields {
                 info.own_instance_field_types[slot.0 as usize] =
                     field_types.get(name.as_str()).cloned().unwrap_or(Type::Top);
             }
-            info.own_instance_field_names = field_names;
-            info.own_generic_fields = generic_fields;
+            info.own_instance_field_names = field_names.into_vec();
+            info.own_generic_fields = generic_fields.into_vec();
             info.static_field_count = static_fields.len() as u16;
-            info.static_field_types = vec![Type::Top; static_fields.len()];
+            info.static_field_types = std::vec![Type::Top; static_fields.len()];
             for (name, slot) in &static_fields {
                 info.static_field_types[slot.0 as usize] =
                     static_field_types.get(name.as_str()).cloned().unwrap_or(Type::Top);
@@ -2533,7 +2536,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
     fn preintern_strings(&mut self) {
         self.string_ids.insert(self.source_name.to_compact_string(), self.program.intern_string(self.source_name));
         self.string_ids.insert(self.module_name.to_compact_string(), self.program.intern_string(self.module_name));
-        let arena = Bump::new();
+        let arena = crate::napalm_arena::bump();
         let mut strings = BumpVec::new_in(&arena);
         collect_strings_in_statements(&self.ast.statements, &mut strings);
         for bytes in strings {
@@ -2765,7 +2768,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                     .and_then(|method| self.method_functions.get(&method.span).copied());
                 // (own arity, superclass initializer arity to forward to)
                 let forwards: Vec<(usize, Option<usize>)> = if class.superclass.is_none() {
-                    vec![(0, None)]
+                    crate::scratch_vec![(0, None)]
                 } else {
                     match self.superclass_constructor_arities(class) {
                         // Statically known: fewer arguments are padded with null,
@@ -2805,7 +2808,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                     }
                 }
             }
-            self.class_plans.get_mut(&class.name.span).unwrap().methods = plans;
+            self.class_plans.get_mut(&class.name.span).unwrap().methods = plans.into();
         }
     }
 
@@ -2817,17 +2820,17 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         arity: usize,
         initializer: Option<FuncId>,
     ) -> FuncId {
-        let mut params = vec![Type::Class(ClassSet::singleton(class.id))];
+        let mut params = crate::scratch_vec![Type::Class(ClassSet::singleton(class.id))];
         params.extend((0..arity).map(|_| Type::Top));
         let mut builder = Builder::new(
             self.program, module, format!("{}.{name}<factory>", class.name),
-            FunctionKind::StaticMethod, params, Type::Instance(ClassSet::singleton(class.id)),
+            FunctionKind::StaticMethod, params.into_vec(), Type::Instance(ClassSet::singleton(class.id)),
         );
         let instance = builder.alloc_instance(class.id);
         if let Some(callee) = initializer {
-            let mut args = vec![instance];
+            let mut args = crate::scratch_vec![instance];
             args.extend((1..=arity).map(|index| builder.param(index)));
-            builder.emit1(Inst::CallDirect { conv: ir::CallConv::Napalm, callee, args }, Type::Top);
+            builder.emit1(Inst::CallDirect { conv: ir::CallConv::Napalm, callee, args: args.into_vec() }, Type::Top);
         }
         builder.ret(instance);
         builder.finish()
@@ -2848,21 +2851,21 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         target_arity: usize,
         target: DefaultArityTarget,
     ) -> FuncId {
-        let mut params = vec![receiver.clone()];
+        let mut params = crate::scratch_vec![receiver.clone()];
         params.extend((0..arity).map(|_| Type::Top));
         let (callee, returns_receiver) = match target {
             DefaultArityTarget::Initializer(callee) => (callee, true),
             DefaultArityTarget::Method(callee) => (callee, false),
         };
         let result = if returns_receiver { receiver } else { Type::Top };
-        let mut builder = Builder::new(self.program, module, label, kind, params, result);
+        let mut builder = Builder::new(self.program, module, label, kind, params.into_vec(), result);
         let this = builder.param(0);
-        let mut args = vec![this];
+        let mut args = crate::scratch_vec![this];
         args.extend((1..=arity).map(|index| builder.param(index)));
         while args.len() <= target_arity {
             args.push(builder.const_null());
         }
-        let value = builder.emit1(Inst::CallDirect { conv: ir::CallConv::Napalm, callee, args }, Type::Top);
+        let value = builder.emit1(Inst::CallDirect { conv: ir::CallConv::Napalm, callee, args: args.into_vec() }, Type::Top);
         builder.ret(if returns_receiver { this } else { value });
         builder.finish()
     }
@@ -2892,7 +2895,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                 return Some(arities);
             }
             if parent.superclass.is_none() {
-                return Some(vec![0]); // Root without constructors: empty new().
+                return Some(crate::scratch_vec![0]); // Root without constructors: empty new().
             }
             current = parent;
         }
@@ -2909,11 +2912,11 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         target: Option<usize>,
         fields: Option<FuncId>,
     ) -> FuncId {
-        let mut params = vec![Type::Instance(ClassSet::singleton(class.id))];
+        let mut params = crate::scratch_vec![Type::Instance(ClassSet::singleton(class.id))];
         params.extend((0..arity).map(|_| Type::Top));
         let mut builder = Builder::new(
             self.program, module, format!("{}.new/{arity}<inherited>", class.name),
-            FunctionKind::Method, params, Type::Instance(ClassSet::singleton(class.id)),
+            FunctionKind::Method, params.into_vec(), Type::Instance(ClassSet::singleton(class.id)),
         );
         let this = builder.param(0);
         if let Some(target) = target {
@@ -2922,10 +2925,10 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                 args.push(builder.const_null());
             }
             let symbol = builder.intern_method("<init>new", MethodKind::Method, target as u8);
-            builder.invoke_super(class.id, this, symbol, args);
+            builder.invoke_super(class.id, this, symbol, args.into_vec());
         }
         if let Some(fields) = fields {
-            builder.emit1(Inst::CallDirect { conv: ir::CallConv::Napalm, callee: fields, args: vec![this] }, Type::Top);
+            builder.emit1(Inst::CallDirect { conv: ir::CallConv::Napalm, callee: fields, args: std::vec![this] }, Type::Top);
         }
         builder.ret(this);
         builder.finish()
@@ -3013,7 +3016,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         }
 
         self.program
-            .set_module_worker_function_bindings(module, bindings);
+            .set_module_worker_function_bindings(module, bindings.into_vec());
     }
 
     fn compile_function_node(
@@ -3098,7 +3101,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
             module,
             &spec.name,
             spec.kind,
-            param_types,
+            param_types.into_vec(),
             result_type,
         );
         if let Some(contract) = &return_contract {
@@ -3358,7 +3361,7 @@ struct FunctionCompilerContext<'a> {
 struct FunctionCompiler<'p, 'a, 'd> {
     builder: Builder<'p>,
     context: FunctionCompilerContext<'a>,
-    diagnostics: &'d mut Vec<Diagnostic>,
+    diagnostics: &'d mut std::vec::Vec<Diagnostic>,
     env: Env,
     binding_types: BindingTypes<'a>,
     loops: Vec<LoopContext>,
@@ -3375,7 +3378,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
     fn new(
         builder: Builder<'p>,
         context: FunctionCompilerContext<'a>,
-        diagnostics: &'d mut Vec<Diagnostic>,
+        diagnostics: &'d mut std::vec::Vec<Diagnostic>,
         env: Env,
         shared_binding_types: &'a HashMap<BindingId, StaticBindingType>,
     ) -> Self {
@@ -3716,7 +3719,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
     fn finish(mut self) -> FuncId {
         for region in self.exception_regions {
             self.builder.add_exception_region(
-                region.protected_blocks,
+                region.protected_blocks.into_vec(),
                 region.handler,
                 region.error,
                 region.depth,
@@ -3952,7 +3955,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
 
                 let catch_entry = self.new_block(&[Type::Top]);
                 let catch_error = self.builder.block_param(catch_entry, 0);
-                self.builder.jump(catch_entry, vec![handler_error]);
+                self.builder.jump(catch_entry, crate::scratch_vec![handler_error]);
                 self.builder.position_at(catch_entry);
                 self.env = incoming_env.clone();
                 if let Some(binding) = &catch.binding {
@@ -4366,7 +4369,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
 
     fn lower_while(&mut self, condition: &Expr, body: &Stmt, increment: Option<&Expr>) {
         let scan_body = increment.map(|e| Stmt {
-            kind: StmtKind::Block(vec![body.clone(), Stmt { kind: StmtKind::Expression(e.clone()), span: e.span }]),
+            kind: StmtKind::Block(std::vec![body.clone(), Stmt { kind: StmtKind::Expression(e.clone()), span: e.span }]),
             span: body.span,
         });
         let carried = self.loop_carried_bindings(condition, scan_body.as_ref().unwrap_or(body));
@@ -4418,7 +4421,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         self.loops.push(LoopContext {
             continue_target: step.unwrap_or(header),
             break_target: exit,
-            carried: carried.clone(),
+            carried: carried.clone().into(),
             continue_prefix: Vec::new(),
             exit_action_depth: self.exit_actions.len(),
         });
@@ -4487,7 +4490,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         self.loops.push(LoopContext {
             continue_target: condition_block,
             break_target: exit,
-            carried: carried.clone(),
+            carried: carried.clone().into(),
             continue_prefix: Vec::new(),
             exit_action_depth: self.exit_actions.len(),
         });
@@ -4560,7 +4563,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             exit_params.insert(*binding, self.builder.add_block_param(exit, ty));
         }
 
-        let mut entry_args = vec![iterator_initial];
+        let mut entry_args = crate::scratch_vec![iterator_initial];
         entry_args.extend(self.values_for_bindings(&carried, &base_env));
         self.builder.jump(header, entry_args);
         self.builder.seal_block(header);
@@ -4571,7 +4574,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         }
 
         let iterate = self.context.symbols.expect("iterate", MethodKind::Method, 1);
-        let iterator = self.builder.invoke(sequence, iterate, vec![iterator_param]);
+        let iterator = self.builder.invoke(sequence, iterate, std::vec![iterator_param]);
         let false_args = self.values_for_bindings(&carried, &self.env);
         self.builder
             .branch(iterator, body_block, Vec::new(), exit, false_args);
@@ -4583,7 +4586,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             .expect("iteratorValue", MethodKind::Method, 1);
         let item = self
             .builder
-            .invoke(sequence, iterator_value_symbol, vec![iterator]);
+            .invoke(sequence, iterator_value_symbol, std::vec![iterator]);
         if let Some(binding) = self
             .context
             .analysis
@@ -4597,14 +4600,14 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         self.loops.push(LoopContext {
             continue_target: header,
             break_target: exit,
-            carried: carried.clone(),
-            continue_prefix: vec![iterator],
+            carried: carried.clone().into(),
+            continue_prefix: crate::scratch_vec![iterator],
             exit_action_depth: self.exit_actions.len(),
         });
         self.lower_scoped_stmt(body);
         self.loops.pop();
         if !self.current_terminated() {
-            let mut back = vec![iterator];
+            let mut back = crate::scratch_vec![iterator];
             back.extend(self.values_for_bindings(&carried, &self.env));
             self.builder.jump(header, back);
         }
@@ -4632,7 +4635,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
     fn close_generator_iterator(&mut self, sequence: ValueId) {
         let builtin = self.builder.intern_method("__close", MethodKind::Method, 1);
         let generator = self.lower_name(&front::Spanned::new("Generator".into(), Span::empty(0)));
-        self.builder.invoke(generator, builtin, vec![sequence]);
+        self.builder.invoke(generator, builtin, std::vec![sequence]);
     }
 
     fn lower_break(&mut self, span: Span) {
@@ -4762,7 +4765,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                     slot: self.context.module_layout.get(BuiltinId::DatabaseQuery.binding_name()).expect("DatabaseQuery builtin is reserved"),
                 }, Type::Top);
                 let method = self.builder.intern_method("__capture", MethodKind::Method, 2);
-                self.builder.invoke_typed(receiver, method, vec![payload, values], Type::Builtin(BuiltinId::DatabaseQuery, None))
+                self.builder.invoke_typed(receiver, method, std::vec![payload, values], Type::Builtin(BuiltinId::DatabaseQuery, None))
             }
             ExprKind::Null => self.builder.const_null(),
             ExprKind::Bool(value) => self.builder.const_bool(*value),
@@ -4870,13 +4873,13 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         let subscript = self.builder.intern_method("[]", MethodKind::SubscriptGetter, 1);
         let zero = self.builder.const_num(0.0);
         let one = self.builder.const_num(1.0);
-        let mode = self.builder.invoke(packet, subscript, vec![zero]);
-        let value = self.builder.invoke(packet, subscript, vec![one]);
+        let mode = self.builder.invoke(packet, subscript, std::vec![zero]);
+        let value = self.builder.invoke(packet, subscript, std::vec![one]);
         let returning = self.new_block(&[]);
         let other = self.new_block(&[]);
         let equal = self.builder.intern_method("==", MethodKind::Method, 1);
-        let is_return = self.builder.invoke(mode, equal, vec![one]);
-        self.builder.branch(is_return, returning, vec![], other, vec![]);
+        let is_return = self.builder.invoke(mode, equal, std::vec![one]);
+        self.builder.branch(is_return, returning, crate::scratch_vec![], other, crate::scratch_vec![]);
         let env = self.env.clone();
         self.builder.position_at(returning);
         let value_return = self.check_return(value, span, true);
@@ -4887,8 +4890,8 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         let throwing = self.new_block(&[]);
         let next = self.new_block(&[]);
         let two = self.builder.const_num(2.0);
-        let is_throw = self.builder.invoke(mode, equal, vec![two]);
-        self.builder.branch(is_throw, throwing, vec![], next, vec![]);
+        let is_throw = self.builder.invoke(mode, equal, std::vec![two]);
+        self.builder.branch(is_throw, throwing, crate::scratch_vec![], next, crate::scratch_vec![]);
         self.builder.position_at(throwing);
         self.builder.emit0(Inst::FiberAbort { error: value });
         self.builder.position_at(next);
@@ -4947,7 +4950,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 site,
                 receiver: value,
                 method: to_string,
-                args: Vec::new(),
+                args: Vec::new().into_vec(),
             },
             Type::String,
         )
@@ -4960,7 +4963,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         if self.context.implicit_this && self.context.method_context.is_some() && is_implicit_receiver_name(&name.value) {
             let receiver = self.lower_this(name.span);
             let method = self.context.symbols.expect(&name.value, MethodKind::Getter, 0);
-            return self.builder.invoke(receiver, method, Vec::new());
+            return self.builder.invoke(receiver, method, Vec::new().into_vec());
         }
         if let Some(slot) = self.context.module_layout.get(&name.value) {
             if self.context.is_concurrent
@@ -5165,7 +5168,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             let element = if element_types.len() == 1 {
                 element_types.remove(0)
             } else {
-                Type::Union(element_types)
+                Type::Union(element_types.into_vec())
             };
             self.builder
                 .refine_value_type(list, Type::List(Some(Box::new(element))));
@@ -5242,7 +5245,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             exit_params.insert(*binding, self.builder.add_block_param(exit, ty));
         }
 
-        let mut entry_args = vec![iterator_initial];
+        let mut entry_args = crate::scratch_vec![iterator_initial];
         entry_args.extend(self.values_for_bindings(&carried, &base_env));
         self.builder.jump(header, entry_args);
         self.builder.seal_block(header);
@@ -5254,7 +5257,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         }
 
         let iterate = self.context.symbols.expect("iterate", MethodKind::Method, 1);
-        let iterator = self.builder.invoke(sequence, iterate, vec![iterator_param]);
+        let iterator = self.builder.invoke(sequence, iterate, std::vec![iterator_param]);
         let false_args = self.values_for_bindings(&carried, &self.env);
         self.builder
             .branch(iterator, body, Vec::new(), exit, false_args);
@@ -5266,7 +5269,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             .expect("iteratorValue", MethodKind::Method, 1);
         let item = self
             .builder
-            .invoke(sequence, iterator_value, vec![iterator]);
+            .invoke(sequence, iterator_value, std::vec![iterator]);
         if let Some(binding) = self
             .context
             .analysis
@@ -5311,7 +5314,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             let filter_env = self.env.clone();
             self.builder.position_at(rejected);
             self.env = filter_env.clone();
-            let mut back = vec![iterator];
+            let mut back = crate::scratch_vec![iterator];
             back.extend(self.values_for_bindings(&carried, &self.env));
             self.builder.jump(header, back);
 
@@ -5334,7 +5337,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         };
 
         if !self.current_terminated() {
-            let mut back = vec![iterator];
+            let mut back = crate::scratch_vec![iterator];
             back.extend(self.values_for_bindings(&carried, &self.env));
             self.builder.jump(header, back);
         }
@@ -5394,13 +5397,13 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         let handled = self.builder.emit1(Inst::ListSpread { list, source: sequence }, Type::Bool);
         self.builder.branch(handled, exit, Vec::new(), fallback, Vec::new());
         self.builder.position_at(fallback);
-        self.builder.jump(header, vec![initial]);
+        self.builder.jump(header, crate::scratch_vec![initial]);
         self.builder.seal_block(header);
         self.builder.position_at(header);
         self.env = saved_env.clone();
 
         let iterate = self.context.symbols.expect("iterate", MethodKind::Method, 1);
-        let iter = self.builder.invoke(sequence, iterate, vec![iter_param]);
+        let iter = self.builder.invoke(sequence, iterate, std::vec![iter_param]);
         self.builder.branch(iter, body, Vec::new(), exit, Vec::new());
 
         self.builder.position_at(body);
@@ -5409,9 +5412,9 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             .context
             .symbols
             .expect("iteratorValue", MethodKind::Method, 1);
-        let value = self.builder.invoke(sequence, value_symbol, vec![iter]);
+        let value = self.builder.invoke(sequence, value_symbol, std::vec![iter]);
         self.builder.emit0(Inst::ListAppend { list, value });
-        self.builder.jump(header, vec![iter]);
+        self.builder.jump(header, crate::scratch_vec![iter]);
 
         self.builder.seal_block(exit);
         self.builder.position_at(exit);
@@ -5560,7 +5563,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 site,
                 receiver: source,
                 method,
-                args: vec![map],
+                args: std::vec![map],
             },
             Type::Map,
         );
@@ -5586,7 +5589,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 site,
                 receiver,
                 method,
-                args: Vec::new(),
+                args: Vec::new().into_vec(),
             },
             result_type,
         )
@@ -5613,7 +5616,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 let value = self.lower_expr(left);
                 let generator = self.lower_expr(right);
                 let method = self.builder.intern_method("__is", MethodKind::Method, 1);
-                return self.builder.invoke(generator, method, vec![value]);
+                return self.builder.invoke(generator, method, std::vec![value]);
             }
             if let Some(layout) = self.contract_layout_operand(right) {
                 let value = self.lower_expr(left);
@@ -5628,7 +5631,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             let method = self.context.symbols.expect("__inherits", MethodKind::Method, 2);
             let site = self.builder.fresh_site();
             return self.builder.emit1(
-                Inst::Invoke { site, receiver: system, method, args: vec![left, right] },
+                Inst::Invoke { site, receiver: system, method, args: std::vec![left, right] },
                 Type::Bool,
             );
         }
@@ -5645,7 +5648,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                     site,
                     receiver: right,
                     method,
-                    args: vec![left],
+                    args: std::vec![left],
                 },
                 Type::Bool,
             );
@@ -5725,7 +5728,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 site,
                 receiver: left,
                 method,
-                args: vec![right],
+                args: std::vec![right],
             },
             result_type,
         )
@@ -5767,7 +5770,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         let method = self.context.symbols.expect("__typeof", MethodKind::Method, 1);
         let site = self.builder.fresh_site();
         self.builder.emit1(
-            Inst::Invoke { site, receiver: system, method, args: vec![value] },
+            Inst::Invoke { site, receiver: system, method, args: std::vec![value] },
             Type::String,
         )
     }
@@ -5788,7 +5791,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         let method = self.context.symbols.expect("__implements", MethodKind::Method, 3);
         let site = self.builder.fresh_site();
         self.builder.emit1(
-            Inst::Invoke { site, receiver: system, method, args: vec![value, layout, class_objects] },
+            Inst::Invoke { site, receiver: system, method, args: std::vec![value, layout, class_objects] },
             Type::Bool,
         )
     }
@@ -5820,7 +5823,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             _ => {
                 let callee = self.lower_expr(target);
                 let method = self.builder.intern_method("call", MethodKind::Method, 1);
-                self.builder.invoke_typed(callee, method, vec![input], Type::Top)
+                self.builder.invoke_typed(callee, method, std::vec![input], Type::Top)
             }
         }
     }
@@ -5890,7 +5893,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             .builder
             .intern_method(&name, MethodKind::Method, args.len() as u8);
         self.builder
-            .invoke_super(method_context.class, receiver, method, args)
+            .invoke_super(method_context.class, receiver, method, args.into_vec())
     }
 
     fn lower_pipeline_invoke(
@@ -5984,7 +5987,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             MethodKind::Method,
             args.len() as u8,
         );
-        self.builder.invoke_typed(receiver, method, args, result_type)
+        self.builder.invoke_typed(receiver, method, args.into_vec(), result_type)
     }
 
     fn lower_pipeline_argument_list(&mut self, input: ValueId, args: &[Expr]) -> ValueId {
@@ -6109,7 +6112,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         }
 
         self.builder.position_at(short_end);
-        let mut short_args = vec![left_value];
+        let mut short_args = crate::scratch_vec![left_value];
         short_args.extend(env_params.iter().map(|binding| match short_env[binding] {
             Storage::Value(value) => value,
             Storage::Cell(_) => unreachable!(),
@@ -6117,7 +6120,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         self.builder.jump(join, short_args);
 
         self.builder.position_at(rhs_end);
-        let mut rhs_args = vec![rhs_value];
+        let mut rhs_args = crate::scratch_vec![rhs_value];
         rhs_args.extend(env_params.iter().map(|binding| match rhs_env[binding] {
             Storage::Value(value) => value,
             Storage::Cell(_) => unreachable!(),
@@ -6173,7 +6176,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         }
 
         self.builder.position_at(then_end);
-        let mut then_args = vec![then_value];
+        let mut then_args = crate::scratch_vec![then_value];
         then_args.extend(env_params.iter().map(|binding| match then_env[binding] {
             Storage::Value(value) => value,
             Storage::Cell(_) => unreachable!(),
@@ -6181,7 +6184,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         self.builder.jump(join, then_args);
 
         self.builder.position_at(else_end);
-        let mut else_args = vec![else_value];
+        let mut else_args = crate::scratch_vec![else_value];
         else_args.extend(env_params.iter().map(|binding| match else_env[binding] {
             Storage::Value(value) => value,
             Storage::Cell(_) => unreachable!(),
@@ -6379,7 +6382,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         };
         let (field, layout, slot) = self.structural_field(*receiver, name)?;
         let ty = if field.optional && !field.ty.accepts(&Type::Null) {
-            Type::Union(vec![field.ty.clone(), Type::Null])
+            Type::Union(std::vec![field.ty.clone(), Type::Null])
         } else {
             field.ty.clone()
         };
@@ -6444,14 +6447,14 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                         .context
                         .symbols
                         .expect(&invoke.name.value, MethodKind::Getter, 0);
-                    self.builder.invoke(*receiver, getter, Vec::new())
+                    self.builder.invoke(*receiver, getter, Vec::new().into_vec())
                 }
                 (ExprKind::Subscript { .. }, Some((receiver, args))) => {
                     let getter = self
                         .context
                         .symbols
                         .expect("[]", MethodKind::SubscriptGetter, args.len());
-                    self.builder.invoke(*receiver, getter, args.clone())
+                    self.builder.invoke(*receiver, getter, args.to_vec())
                 }
                 _ => self.lower_expr(target),
             }
@@ -6520,7 +6523,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         }
 
         self.builder.position_at(short_end);
-        let mut short_args = vec![old];
+        let mut short_args = crate::scratch_vec![old];
         short_args.extend(env_params.iter().map(|binding| match short_env[binding] {
             Storage::Value(value) => value,
             Storage::Cell(_) => unreachable!(),
@@ -6528,7 +6531,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         self.builder.jump(join, short_args);
 
         self.builder.position_at(rhs_end);
-        let mut rhs_args = vec![rhs_result];
+        let mut rhs_args = crate::scratch_vec![rhs_result];
         rhs_args.extend(env_params.iter().map(|binding| match rhs_env[binding] {
             Storage::Value(value) => value,
             Storage::Cell(_) => unreachable!(),
@@ -6549,18 +6552,18 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             match (&target.kind, &location) {
                 (ExprKind::Invoke(i), Some((receiver, _))) => {
                     let symbol = self.context.symbols.expect(&i.name.value, MethodKind::Getter, 0);
-                    self.builder.invoke(*receiver, symbol, Vec::new())
+                    self.builder.invoke(*receiver, symbol, Vec::new().into_vec())
                 }
                 (ExprKind::Subscript { .. }, Some((receiver, args))) => {
                     let symbol = self.context.symbols.expect("[]", MethodKind::SubscriptGetter, args.len());
-                    self.builder.invoke(*receiver, symbol, args.clone())
+                    self.builder.invoke(*receiver, symbol, args.to_vec())
                 }
                 _ => self.lower_expr(target),
             }
         };
         let rhs = self.lower_expr(rhs);
         let symbol = self.context.symbols.expect(binary_operator_name(operator), MethodKind::Method, 1);
-        let value = self.builder.invoke(old, symbol, vec![rhs]);
+        let value = self.builder.invoke(old, symbol, std::vec![rhs]);
         self.store_assignment(target, value, location);
         if postfix { old } else { value }
     }
@@ -6573,7 +6576,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 } else if self.context.implicit_this && self.context.method_context.is_some() && is_implicit_receiver_name(&name.value) {
                     let receiver = self.lower_this(name.span);
                     let setter = self.context.symbols.expect(&name.value, MethodKind::Setter, 1);
-                    let _ = self.builder.invoke(receiver, setter, vec![value]);
+                    let _ = self.builder.invoke(receiver, setter, std::vec![value]);
                 } else if let Some(slot) = self.context.module_layout.get(&name.value) {
                     if BuiltinId::ALL.iter().any(|builtin| builtin.binding_name() == name.value) {
                         self.error(
@@ -6719,7 +6722,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                         .context
                         .symbols
                         .expect(&invoke.name.value, MethodKind::Setter, 1);
-                    let _ = self.builder.invoke(receiver, setter, vec![value]);
+                    let _ = self.builder.invoke(receiver, setter, std::vec![value]);
                 }
             }
             ExprKind::Subscript { receiver: _, args } => {
@@ -6764,7 +6767,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                     MethodKind::SubscriptSetter,
                     lowered.len(),
                 );
-                let _ = self.builder.invoke(receiver, method, lowered);
+                let _ = self.builder.invoke(receiver, method, lowered.into_vec());
             }
             _ => {
                 self.error("NAPALM-L034", "invalid assignment target", target.span);
@@ -6812,7 +6815,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         }
         let closure = self.lower_expr(callee);
         let args = self.lower_call_args(&invoke.args, call.span);
-        self.builder.emit1(Inst::Launch { closure, args }, Type::Top)
+        self.builder.emit1(Inst::Launch { closure, args: args.into_vec() }, Type::Top)
     }
 
     fn lower_call(&mut self, receiver: ValueId, name: &str, kind: MethodKind,
@@ -6826,8 +6829,8 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         } else {
             let args = self.lower_call_args(args, span);
             let symbol = self.builder.intern_method(name, kind, args.len() as u8);
-            if let Some(home) = home_class { self.builder.invoke_super(home, receiver, symbol, args) }
-            else { self.builder.invoke(receiver, symbol, args) }
+            if let Some(home) = home_class { self.builder.invoke_super(home, receiver, symbol, args.into_vec()) }
+            else { self.builder.invoke(receiver, symbol, args.into_vec()) }
         }
     }
 
@@ -6863,7 +6866,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 ("Fs", "readDir") => Some(Type::List(None)),
                 ("Process", "cwd") => Some(Type::String),
                 ("Process", "args") => Some(Type::List(None)),
-                ("Process", "getenv") => Some(Type::Union(vec![Type::String, Type::Null])),
+                ("Process", "getenv") => Some(Type::Union(std::vec![Type::String, Type::Null])),
                 ("Package", "package") => Some(Type::Builtin(BuiltinId::Package, None)),
                 ("Package", "unpackage") => Some(Type::List(None)),
                 ("Regex", "new") => Some(Type::Builtin(BuiltinId::Regex, None)),
@@ -6954,14 +6957,14 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             }
             let args = self.lower_call_args(&invoke.args, span);
             let symbol = self.builder.intern_method(&invoke.name.value, kind, args.len() as u8);
-            return self.builder.invoke_typed(receiver, symbol, args, result_type);
+            return self.builder.invoke_typed(receiver, symbol, args.into_vec(), result_type);
         }
         if invoke.name.value == "toString"
             && invoke.args.is_empty()
             && matches!(kind, MethodKind::Getter | MethodKind::Method)
         {
             let symbol = self.builder.intern_method("toString", kind, 0);
-            return self.builder.invoke_typed(receiver, symbol, Vec::new(), Type::String);
+            return self.builder.invoke_typed(receiver, symbol, Vec::new().into_vec(), Type::String);
         }
         self.lower_call(receiver, &invoke.name.value, kind, &invoke.args, None, span)
     }
@@ -7107,7 +7110,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         }
 
         let symbol = self.builder.intern_method(name, kind, args.len() as u8);
-        Some(self.builder.invoke_typed(receiver, symbol, args, result_type))
+        Some(self.builder.invoke_typed(receiver, symbol, args.into_vec(), result_type))
     }
 
     fn structural_property_info(
@@ -7117,7 +7120,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
     ) -> Option<(Type, ir::StructuralLayoutId, ir::PropertySlotId)> {
         let (field, layout, slot) = self.structural_field(receiver, name)?;
         let ty = if field.optional && !field.ty.accepts(&Type::Null) {
-            Type::Union(vec![field.ty.clone(), Type::Null])
+            Type::Union(std::vec![field.ty.clone(), Type::Null])
         } else {
             field.ty.clone()
         };
@@ -7141,7 +7144,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             .context
             .symbols
             .expect("[]", MethodKind::SubscriptGetter, args.len());
-        self.builder.invoke(receiver, symbol, args)
+        self.builder.invoke(receiver, symbol, args.into_vec())
     }
 
     fn emit_is_null(&mut self, value: ValueId) -> ValueId {
@@ -7216,7 +7219,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
 
         for (block, value, env) in exits {
             self.builder.position_at(block);
-            let mut args = vec![value];
+            let mut args = crate::scratch_vec![value];
             args.extend(env_params.iter().map(|binding| match env[binding] {
                 Storage::Value(value) => value,
                 Storage::Cell(_) => unreachable!("cell identity must not require a merge parameter"),
@@ -7280,7 +7283,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                         .context
                         .symbols
                         .expect(&name.value, MethodKind::Getter, 0);
-                    self.builder.invoke(current, getter, Vec::new())
+                    self.builder.invoke(current, getter, Vec::new().into_vec())
                 }
             }
             front::OptionalChainSegment::Subscript { key, .. } => {
@@ -7289,7 +7292,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                     .context
                     .symbols
                     .expect("[]", MethodKind::SubscriptGetter, 1);
-                self.builder.invoke(current, getter, vec![key])
+                self.builder.invoke(current, getter, std::vec![key])
             }
             front::OptionalChainSegment::Call { args, .. } => {
                 self.lower_call(current, "call", MethodKind::Method, args, None, span)
@@ -7447,13 +7450,13 @@ fn method_formal_params(signature: &MethodSignatureAst) -> Vec<Ident> {
     match signature {
         MethodSignatureAst::Getter { .. } | MethodSignatureAst::PrefixOperator { .. } => Vec::new(),
         MethodSignatureAst::Method { params, .. }
-        | MethodSignatureAst::SubscriptGetter { params } => params.clone(),
+        | MethodSignatureAst::SubscriptGetter { params } => params.clone().into(),
         MethodSignatureAst::Setter { param, .. }
-        | MethodSignatureAst::InfixOperator { param, .. } => vec![param.clone()],
+        | MethodSignatureAst::InfixOperator { param, .. } => crate::scratch_vec![param.clone()],
         MethodSignatureAst::SubscriptSetter { params, value } => {
             let mut result = params.clone();
             result.push(value.clone());
-            result
+            result.into()
         }
     }
 }

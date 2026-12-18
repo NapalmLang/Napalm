@@ -51,6 +51,13 @@ impl StageArena {
         }
     }
 
+    /// Leaf analyses can share their caller's scratch lifetime. A standalone
+    /// call still gets an arena, but a verifier need not create one per function
+    /// when a lowering or optimization stage already owns its temporary data.
+    pub fn enter_if_absent(stage: &'static str) -> Option<Self> {
+        CURRENT.with(|current| current.borrow().is_none()).then(|| Self::enter(stage))
+    }
+
     pub fn bump(&self) -> &Bump {
         &self.arena
     }
@@ -694,7 +701,14 @@ mod tests {
     fn nested_stages_restore_the_parent_on_error_and_unwind() {
         capture();
         {
-            let parent = StageArena::enter("parent");
+            let parent = StageArena::enter_if_absent("parent").unwrap();
+            {
+                let reused = StageArena::enter_if_absent("leaf-analysis");
+                assert!(reused.is_none());
+                let words = crate::scratch_vec![42u64; 4096];
+                assert!(Rc::ptr_eq(&parent.arena, words.0.allocator().0.as_ref().unwrap()));
+            }
+            assert!(Rc::ptr_eq(&parent.arena, &bump()));
             let result: Result<(), ()> = (|| {
                 let _inner = StageArena::enter("error");
                 let _words = crate::scratch_vec![42u64; 4096];
@@ -710,6 +724,7 @@ mod tests {
             assert!(panic.is_err());
             assert!(Rc::ptr_eq(&parent.arena, &bump()));
         }
+        assert!(CURRENT.with(|current| current.borrow().is_none()));
         assert_eq!(reclaimed(), ["error", "panic", "parent"]);
     }
 

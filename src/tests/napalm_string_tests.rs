@@ -236,9 +236,16 @@ fn napalm_invalid_utf8_strings_never_take_valid_text_fast_paths() {
     // text is not valid: the valid-text views (and the code-point index) never
     // serve it. ASCII bytes keep their byte-wise answers; the stray byte
     // defers to the general path, which reports the UTF-8 error.
+    // Rust locals are not GC roots. Retain both handles across allocations and
+    // force collection here instead of depending on another test to trigger it.
     let invalid = vm.heap.alloc(HeapObject::String(NapalmString::new(&b"ab\xFFc"[..])));
+    let _invalid_root = HostContext { heap: &mut vm.heap }.root(invalid);
+    vm.collect_garbage();
     let valid = vm.heap.alloc(HeapObject::String(NapalmString::new("añb")));
+    let _valid_root = HostContext { heap: &mut vm.heap }.root(valid);
+    vm.collect_garbage();
     let context = HostContext { heap: &mut vm.heap };
+    assert_eq!(context.string_bytes(invalid), Some(&b"ab\xFFc"[..]));
     assert!(context.string_text(invalid).is_none());
     assert!(context.string_utf8(invalid).is_none());
     assert!(context.string_buffer(invalid).is_none());

@@ -2856,7 +2856,7 @@ impl<'p> Builder<'p> {
             field_owner: None,
             signature: Signature {
                 name,
-                params: params.clone(),
+                params,
                 result,
             },
             entry,
@@ -2874,12 +2874,14 @@ impl<'p> Builder<'p> {
             specialization: None,
         };
 
-        let mut block_params = Vec::with_capacity(params.len());
-        for (index, ty) in params.into_iter().enumerate() {
+        // Keep the caller's owned buffer as the signature. Only the types
+        // themselves need cloning for the entry block's separate SSA values.
+        let mut block_params = Vec::with_capacity(function.signature.params.len());
+        for (index, ty) in function.signature.params.iter().enumerate() {
             let value = ValueId(function.values.len() as u32);
             function.values.push(Value {
                 id: value,
-                ty,
+                ty: ty.clone(),
                 def: ValueDef::BlockParam(entry, index as u16),
             });
             block_params.push(value);
@@ -3511,7 +3513,7 @@ impl fmt::Display for VerifyError {
 impl std::error::Error for VerifyError {}
 
 pub fn verify_function(function: &Function) -> Result<(), Vec<VerifyError>> {
-    let _scratch = crate::napalm_arena::StageArena::enter("hir-verification");
+    let _scratch = crate::napalm_arena::StageArena::enter_if_absent("hir-verification");
     let mut errors = Vec::new();
 
     if function.block(function.entry).is_none() {

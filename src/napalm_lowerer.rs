@@ -40,9 +40,11 @@ use compact_str::{CompactString, ToCompactString};
 use bumpalo::{Bump, collections::Vec as BumpVec};
 use std::cell::OnceCell;
 use std::io;
+use std::vec::Vec as OwnedVec;
 
 const MAX_NAPALM_ARITY: usize = 16;
 const MAX_NAPALM_FIELDS: usize = u16::MAX as usize;
+const HASHED_CAPTURE_THRESHOLD: usize = 16;
 
 // =============================================================================
 // Public API
@@ -825,10 +827,12 @@ enum FunctionAst<'ast> {
 struct FunctionNode<'ast> {
     parent: Option<FunctionNodeId>,
     ast: FunctionAst<'ast>,
-    formal_params: Vec<Ident>,
+    parameter_count: usize,
     param_bindings: Vec<BindingId>,
     captures: Vec<BindingId>,
-    capture_set: HashSet<BindingId>,
+    /// Small closures deduplicate against `captures` directly. Only large
+    /// capture lists need a separate arena-backed membership table.
+    capture_set: Option<HashSet<BindingId>>,
     this_binding: Option<BindingId>,
     closure_span: Option<Span>,
     is_async: bool,
@@ -950,10 +954,10 @@ impl<'ast> Analyzer<'ast> {
         let root = FunctionNode {
             parent: None,
             ast: FunctionAst::Statements(&module.statements),
-            formal_params: Vec::new(),
+            parameter_count: 0,
             param_bindings: Vec::new(),
             captures: Vec::new(),
-            capture_set: HashSet::default(),
+            capture_set: None,
             this_binding: None,
             closure_span: None,
             is_async: false,
@@ -977,18 +981,19 @@ impl<'ast> Analyzer<'ast> {
 
     fn method(
         method: &'ast MethodDecl,
-        formal_params: Vec<Ident>,
         warn_shadowing: bool,
     ) -> (RootAnalysis<'ast>, std::vec::Vec<Diagnostic>) {
         // Foreign/bodyless methods are handled before analysis.
         let body = method.body.as_ref().expect("analyzed method has a body");
+        let formal_params = method_formal_params(&method.signature);
+        let parameter_count = formal_params.clone().count();
         let root = FunctionNode {
             parent: None,
             ast: FunctionAst::Body(body),
-            formal_params: formal_params.clone(),
+            parameter_count,
             param_bindings: Vec::new(),
             captures: Vec::new(),
-            capture_set: HashSet::default(),
+            capture_set: None,
             this_binding: None,
             closure_span: None,
             is_async: method.is_async,
@@ -1007,8 +1012,8 @@ impl<'ast> Analyzer<'ast> {
 
         let this_binding = analyzer.declare_synthetic_this(method.span);
         analyzer.analysis.nodes[0].this_binding = Some(this_binding);
-        let mut param_bindings = Vec::new();
-        for (index, param) in formal_params.iter().enumerate() {
+        let mut param_bindings = Vec::with_capacity(parameter_count);
+        for (index, param) in formal_params.enumerate() {
             let source_type = body.param_types.get(index).cloned().flatten();
             param_bindings.push(analyzer.declare_typed(param, source_type));
         }
@@ -1135,8 +1140,15 @@ impl<'ast> Analyzer<'ast> {
             .expect("binding owner must be an active lexical function");
         for function in self.function_stack.iter().skip(owner_pos + 1).copied() {
             let node = &mut self.analysis.nodes[function.0];
-            if node.capture_set.insert(binding) {
+            let is_new = match &mut node.capture_set {
+                Some(captures) => captures.insert(binding),
+                None => !node.captures.contains(&binding),
+            };
+            if is_new {
                 node.captures.push(binding);
+                if node.capture_set.is_none() && node.captures.len() == HASHED_CAPTURE_THRESHOLD {
+                    node.capture_set = Some(node.captures.iter().copied().collect());
+                }
             }
         }
     }
@@ -1427,10 +1439,10 @@ impl<'ast> Analyzer<'ast> {
         self.analysis.nodes.push(FunctionNode {
             parent: Some(parent),
             ast: FunctionAst::Body(body),
-            formal_params: body.params.clone().into(),
+            parameter_count: body.params.len(),
             param_bindings: Vec::new(),
             captures: Vec::new(),
-            capture_set: HashSet::default(),
+            capture_set: None,
             this_binding,
             closure_span: Some(body.span),
             is_async,
@@ -1443,7 +1455,7 @@ impl<'ast> Analyzer<'ast> {
         self.function_stack.push(id);
         self.push_scope();
 
-        let mut params = Vec::new();
+        let mut params = Vec::with_capacity(body.params.len());
         for (index, param) in body.params.iter().enumerate() {
             let source_type = body.param_types.get(index).cloned().flatten();
             params.push(self.declare_typed(param, source_type));
@@ -1533,12 +1545,11 @@ struct MethodPlan {
     bind_static: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct ClassPlan {
     id: ClassId,
     /// Hidden module root for this lexical class, independent of user rebinding.
     class_slot: ModuleSlot,
-    name: String,
     declaration_span: Span,
     superclass: Option<ClassId>,
     /// Instance fields declared directly by this class. Slots always start at
@@ -1692,6 +1703,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
             name: format!("<module {}>", self.module_name),
             kind: FunctionKind::ModuleBody,
             class: None,
+            class_span: None,
             method_symbol: None,
             constructor: false,
             static_method: false,
@@ -2143,7 +2155,6 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                 ClassPlan {
                     id,
                     class_slot: self.module_layout.get(&format!("<class:{}>", class.name.span.start)).unwrap(),
-                    name: class.name.value.to_string(),
                     declaration_span: class.name.span,
                     superclass: None,
                     fields: HashMap::default(),
@@ -2577,7 +2588,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         let mut class_refs = Vec::new();
         collect_class_declarations(&self.ast.statements, &mut class_refs);
         for (class, _) in class_refs {
-            let class_plan = self.class_plans[&class.name.span].clone();
+            let class_id = self.class_plans[&class.name.span].id;
             let mut plans = Vec::new();
             for method in &class.methods {
                 let Some((name, kind, arity)) = method_signature_key(&method.signature) else {
@@ -2610,7 +2621,6 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                     continue;
                 }
 
-                let params = method_formal_params(&method.signature);
                 // Constructor bodies are private instance initializers. Their
                 // public static factories allocate once before calling them.
                 let body_symbol = if method.is_constructor {
@@ -2624,7 +2634,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                     symbol
                 };
                 let (analysis, diagnostics) =
-                    Analyzer::method(method, params.clone(), self.options.warn_shadowing);
+                    Analyzer::method(method, self.options.warn_shadowing);
                 self.diagnostics.extend(diagnostics);
 
                 self.compile_closure_descendants(
@@ -2632,7 +2642,8 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                     &analysis,
                     FunctionNodeId(0),
                     Some(MethodContextSpec {
-                        class: class_plan.id,
+                        class: class_id,
+                        class_span: class.name.span,
                         method_symbol: body_symbol,
                         static_method: method.is_static,
                     }),
@@ -2648,7 +2659,8 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                 let spec = FunctionSpec {
                     name: format!("{}.{}", class.name.value, display_method_signature(&method.signature)),
                     kind: function_kind,
-                    class: Some(class_plan.id),
+                    class: Some(class_id),
+                    class_span: Some(class.name.span),
                     method_symbol: Some(body_symbol),
                     constructor: method.is_constructor,
                     static_method: method.is_static,
@@ -2662,7 +2674,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                     if let (MethodSignatureAst::Getter { name }, false) = (&method.signature, method.is_static) {
                         use crate::napalm_front_main::{computed_hidden_field_name, COMPUTED_HIDDEN_FIELDS};
                         let slots = COMPUTED_HIDDEN_FIELDS.map(|kind| {
-                            class_plan.fields.get(computed_hidden_field_name(kind, &name.value).as_str()).map(|slot| slot.0)
+                            self.class_plans[&class.name.span].fields.get(computed_hidden_field_name(kind, &name.value).as_str()).map(|slot| slot.0)
                         });
                         if let [Some(cache), epoch, state] = slots {
                             // The VM addresses all three from the cache slot.
@@ -2684,7 +2696,9 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                     // that pads with null (selecting the defaults) and forwards,
                     // unless the class declares that arity explicitly.
                     let required = if kind == MethodKind::Method {
-                        front::required_parameter_count(&params)
+                        arity - method_formal_params(&method.signature).rev()
+                            .take_while(|param| param.value.starts_with(front::DEFAULT_PARAMETER_PREFIX))
+                            .count()
                     } else {
                         arity
                     };
@@ -2699,13 +2713,13 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                             foreign: None,
                             bind_static: false,
                         });
-                        let factory = self.compile_constructor_factory(module, &class_plan, &name, arity, Some(function));
+                        let factory = self.compile_constructor_factory(module, class, class_id, &name, arity, Some(function));
                         plans.push(MethodPlan {
                             symbol, function: Some(factory), foreign: None, bind_static: true,
                         });
                         for shorter in (required..arity).filter(|&shorter| !declared(shorter)) {
-                            let receiver = Type::Instance(ClassSet::singleton(class_plan.id));
-                            let label = format!("{}.<init>{name}/{shorter}<defaults>", class_plan.name);
+                            let receiver = Type::Instance(ClassSet::singleton(class_id));
+                            let label = format!("{}.<init>{name}/{shorter}<defaults>", class.name.value);
                             let initializer = self.compile_default_arity_adapter(
                                 module, label, FunctionKind::Method, receiver, shorter, arity,
                                 DefaultArityTarget::Initializer(function),
@@ -2717,7 +2731,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                                 symbol: init_symbol, function: Some(initializer), foreign: None, bind_static: false,
                             });
                             let factory =
-                                self.compile_constructor_factory(module, &class_plan, &name, shorter, Some(initializer));
+                                self.compile_constructor_factory(module, class, class_id, &name, shorter, Some(initializer));
                             let symbol = self.program.intern_method(&name, MethodKind::Method, shorter as u8);
                             plans.push(MethodPlan {
                                 symbol, function: Some(factory), foreign: None, bind_static: true,
@@ -2727,11 +2741,11 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                     }
                     for shorter in (required..arity).filter(|&shorter| !declared(shorter)) {
                         let (function_kind, receiver) = if method.is_static {
-                            (FunctionKind::StaticMethod, Type::Class(ClassSet::singleton(class_plan.id)))
+                            (FunctionKind::StaticMethod, Type::Class(ClassSet::singleton(class_id)))
                         } else {
-                            (FunctionKind::Method, Type::Instance(ClassSet::singleton(class_plan.id)))
+                            (FunctionKind::Method, Type::Instance(ClassSet::singleton(class_id)))
                         };
-                        let label = format!("{}.{name}/{shorter}<defaults>", class_plan.name);
+                        let label = format!("{}.{name}/{shorter}<defaults>", class.name.value);
                         let adapter = self.compile_default_arity_adapter(
                             module, label, function_kind, receiver, shorter, arity,
                             DefaultArityTarget::Method(function),
@@ -2789,7 +2803,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                 };
                 for (arity, target) in forwards {
                     let initializer =
-                        self.compile_inherited_initializer(module, &class_plan, arity, target, fields);
+                        self.compile_inherited_initializer(module, class, class_id, arity, target, fields);
                     let key = MethodKey {
                         name: "<init>new".into(), kind: MethodKind::Method, arity: arity as u8,
                     };
@@ -2801,7 +2815,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                     if !explicit_static(arity) {
                         let symbol = self.program.intern_method("new", MethodKind::Method, arity as u8);
                         let factory =
-                            self.compile_constructor_factory(module, &class_plan, "new", arity, Some(initializer));
+                            self.compile_constructor_factory(module, class, class_id, "new", arity, Some(initializer));
                         plans.push(MethodPlan {
                             symbol, function: Some(factory), foreign: None, bind_static: true,
                         });
@@ -2815,22 +2829,25 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
     fn compile_constructor_factory(
         &mut self,
         module: ModuleId,
-        class: &ClassPlan,
+        class: &ClassDecl,
+        class_id: ClassId,
         name: &str,
         arity: usize,
         initializer: Option<FuncId>,
     ) -> FuncId {
-        let mut params = crate::scratch_vec![Type::Class(ClassSet::singleton(class.id))];
+        let mut params = OwnedVec::with_capacity(arity + 1);
+        params.push(Type::Class(ClassSet::singleton(class_id)));
         params.extend((0..arity).map(|_| Type::Top));
         let mut builder = Builder::new(
-            self.program, module, format!("{}.{name}<factory>", class.name),
-            FunctionKind::StaticMethod, params.into_vec(), Type::Instance(ClassSet::singleton(class.id)),
+            self.program, module, format!("{}.{name}<factory>", class.name.value),
+            FunctionKind::StaticMethod, params, Type::Instance(ClassSet::singleton(class_id)),
         );
-        let instance = builder.alloc_instance(class.id);
+        let instance = builder.alloc_instance(class_id);
         if let Some(callee) = initializer {
-            let mut args = crate::scratch_vec![instance];
+            let mut args = OwnedVec::with_capacity(arity + 1);
+            args.push(instance);
             args.extend((1..=arity).map(|index| builder.param(index)));
-            builder.emit1(Inst::CallDirect { conv: ir::CallConv::Napalm, callee, args: args.into_vec() }, Type::Top);
+            builder.emit1(Inst::CallDirect { conv: ir::CallConv::Napalm, callee, args }, Type::Top);
         }
         builder.ret(instance);
         builder.finish()
@@ -2851,21 +2868,23 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         target_arity: usize,
         target: DefaultArityTarget,
     ) -> FuncId {
-        let mut params = crate::scratch_vec![receiver.clone()];
+        let mut params = OwnedVec::with_capacity(arity + 1);
+        params.push(receiver.clone());
         params.extend((0..arity).map(|_| Type::Top));
         let (callee, returns_receiver) = match target {
             DefaultArityTarget::Initializer(callee) => (callee, true),
             DefaultArityTarget::Method(callee) => (callee, false),
         };
         let result = if returns_receiver { receiver } else { Type::Top };
-        let mut builder = Builder::new(self.program, module, label, kind, params.into_vec(), result);
+        let mut builder = Builder::new(self.program, module, label, kind, params, result);
         let this = builder.param(0);
-        let mut args = crate::scratch_vec![this];
+        let mut args = OwnedVec::with_capacity(target_arity + 1);
+        args.push(this);
         args.extend((1..=arity).map(|index| builder.param(index)));
         while args.len() <= target_arity {
             args.push(builder.const_null());
         }
-        let value = builder.emit1(Inst::CallDirect { conv: ir::CallConv::Napalm, callee, args: args.into_vec() }, Type::Top);
+        let value = builder.emit1(Inst::CallDirect { conv: ir::CallConv::Napalm, callee, args }, Type::Top);
         builder.ret(if returns_receiver { this } else { value });
         builder.finish()
     }
@@ -2907,25 +2926,28 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
     fn compile_inherited_initializer(
         &mut self,
         module: ModuleId,
-        class: &ClassPlan,
+        class: &ClassDecl,
+        class_id: ClassId,
         arity: usize,
         target: Option<usize>,
         fields: Option<FuncId>,
     ) -> FuncId {
-        let mut params = crate::scratch_vec![Type::Instance(ClassSet::singleton(class.id))];
+        let mut params = OwnedVec::with_capacity(arity + 1);
+        params.push(Type::Instance(ClassSet::singleton(class_id)));
         params.extend((0..arity).map(|_| Type::Top));
         let mut builder = Builder::new(
-            self.program, module, format!("{}.new/{arity}<inherited>", class.name),
-            FunctionKind::Method, params.into_vec(), Type::Instance(ClassSet::singleton(class.id)),
+            self.program, module, format!("{}.new/{arity}<inherited>", class.name.value),
+            FunctionKind::Method, params, Type::Instance(ClassSet::singleton(class_id)),
         );
         let this = builder.param(0);
         if let Some(target) = target {
-            let mut args: Vec<ValueId> = (1..=arity).map(|index| builder.param(index)).collect();
+            let mut args = OwnedVec::with_capacity(target);
+            args.extend((1..=arity).map(|index| builder.param(index)));
             while args.len() < target {
                 args.push(builder.const_null());
             }
             let symbol = builder.intern_method("<init>new", MethodKind::Method, target as u8);
-            builder.invoke_super(class.id, this, symbol, args.into_vec());
+            builder.invoke_super(class_id, this, symbol, args);
         }
         if let Some(fields) = fields {
             builder.emit1(Inst::CallDirect { conv: ir::CallConv::Napalm, callee: fields, args: std::vec![this] }, Type::Top);
@@ -2950,6 +2972,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
                 name: format!("<closure@{}>", span.start),
                 kind: FunctionKind::Closure,
                 class: method_context.as_ref().map(|context| context.class),
+                class_span: method_context.as_ref().map(|context| context.class_span),
                 method_symbol: method_context.as_ref().map(|context| context.method_symbol),
                 constructor: false,
                 static_method: method_context
@@ -3039,11 +3062,13 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         } else {
             None
         };
-        let mut param_types = Vec::new();
+        // These types become the function signature; build its owned buffer
+        // directly rather than copying it out of the scratch arena afterwards.
+        let mut param_types = OwnedVec::with_capacity(node.parameter_count + usize::from(has_receiver));
         if let Some(receiver_type) = receiver_type {
             param_types.push(receiver_type);
         }
-        param_types.extend((0..node.formal_params.len()).map(|_| Type::Top));
+        param_types.extend((0..node.parameter_count).map(|_| Type::Top));
 
         // A declared result type becomes the function's signature result. The
         // lowering below validates every return path against it, so the
@@ -3101,7 +3126,7 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
             module,
             &spec.name,
             spec.kind,
-            param_types.into_vec(),
+            param_types,
             result_type,
         );
         if let Some(contract) = &return_contract {
@@ -3155,11 +3180,11 @@ impl<'p, 's, 'a> ModuleLowerer<'p, 's, 'a> {
         let method_context = spec.class.map(|class| {
             let plan = self
                 .class_plans
-                .values()
-                .find(|plan| plan.id == class)
+                .get(&spec.class_span.expect("method class has a source declaration"))
                 .expect("class plan must exist for method function");
             MethodContext {
                 class,
+                class_slot: plan.class_slot,
                 method_symbol: spec.method_symbol,
                 constructor: spec.constructor,
                 static_method: spec.static_method,
@@ -3232,6 +3257,7 @@ struct FunctionSpec {
     name: String,
     kind: FunctionKind,
     class: Option<ClassId>,
+    class_span: Option<Span>,
     method_symbol: Option<MethodSymbol>,
     constructor: bool,
     static_method: bool,
@@ -3244,6 +3270,7 @@ struct FunctionSpec {
 #[derive(Clone, Copy, Debug)]
 struct MethodContextSpec {
     class: ClassId,
+    class_span: Span,
     method_symbol: MethodSymbol,
     static_method: bool,
 }
@@ -3254,6 +3281,7 @@ struct MethodContextSpec {
 #[derive(Clone, Copy, Debug)]
 struct MethodContext<'a> {
     class: ClassId,
+    class_slot: ModuleSlot,
     method_symbol: Option<MethodSymbol>,
     constructor: bool,
     static_method: bool,
@@ -4147,7 +4175,8 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
     }
 
     fn lower_class_stmt(&mut self, class: &ClassDecl, module_level: bool) {
-        let Some(plan) = self.context.class_plans.get(&class.name.span).cloned() else {
+        let class_plans = self.context.class_plans;
+        let Some(plan) = class_plans.get(&class.name.span) else {
             self.error("NAPALM-L011", "class was not planned", class.name.span);
             return;
         };
@@ -4368,11 +4397,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
     }
 
     fn lower_while(&mut self, condition: &Expr, body: &Stmt, increment: Option<&Expr>) {
-        let scan_body = increment.map(|e| Stmt {
-            kind: StmtKind::Block(std::vec![body.clone(), Stmt { kind: StmtKind::Expression(e.clone()), span: e.span }]),
-            span: body.span,
-        });
-        let carried = self.loop_carried_bindings(condition, scan_body.as_ref().unwrap_or(body));
+        let carried = self.loop_carried_bindings(condition, body, increment);
         let preheader_env = self.env.clone();
 
         let header = self.new_block(&[]);
@@ -4450,7 +4475,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
     }
 
     fn lower_do_while(&mut self, body: &Stmt, condition: &Expr) {
-        let carried = self.loop_carried_bindings(condition, body);
+        let carried = self.loop_carried_bindings(condition, body, None);
         let preheader_env = self.env.clone();
 
         let body_block = self.new_block(&[]);
@@ -4544,7 +4569,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             self.exit_actions.push(ExitAction::IteratorClose { sequence, region });
             (handler, error)
         });
-        let carried = self.loop_carried_bindings(iterable, body);
+        let carried = self.loop_carried_bindings(iterable, body, None);
         let base_env = self.env.clone();
         let iterator_initial = self.builder.const_null();
 
@@ -4713,10 +4738,15 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         }
     }
 
-    fn loop_carried_bindings(&self, condition: &Expr, body: &Stmt) -> Vec<BindingId> {
+    fn loop_carried_bindings(&self, condition: &Expr, body: &Stmt, increment: Option<&Expr>) -> Vec<BindingId> {
         let mut writes = HashSet::default();
         collect_written_bindings_expr(condition, self.context.analysis, &mut writes);
         collect_written_bindings_stmt(body, self.context.analysis, &mut writes);
+        // A C-style for's increment is a separate AST node. Scan it directly:
+        // wrapping it in a synthetic block used to clone the entire loop body.
+        if let Some(increment) = increment {
+            collect_written_bindings_expr(increment, self.context.analysis, &mut writes);
+        }
         let mut result: Vec<_> = writes
             .into_iter()
             .filter(|binding| matches!(self.env.get(binding), Some(Storage::Value(_))))
@@ -4950,7 +4980,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 site,
                 receiver: value,
                 method: to_string,
-                args: Vec::new().into_vec(),
+                args: OwnedVec::new(),
             },
             Type::String,
         )
@@ -4963,7 +4993,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         if self.context.implicit_this && self.context.method_context.is_some() && is_implicit_receiver_name(&name.value) {
             let receiver = self.lower_this(name.span);
             let method = self.context.symbols.expect(&name.value, MethodKind::Getter, 0);
-            return self.builder.invoke(receiver, method, Vec::new().into_vec());
+            return self.builder.invoke(receiver, method, OwnedVec::new());
         }
         if let Some(slot) = self.context.module_layout.get(&name.value) {
             if self.context.is_concurrent
@@ -5071,16 +5101,15 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             return self.builder.const_null();
         };
         let ty = method.static_field_types.get(&name.value).cloned().unwrap_or(Type::Top);
-        let class = self.lower_lexical_class(method.class);
+        let class = self.lower_lexical_class(method);
         self.builder
             .emit1(Inst::LoadStaticField { class, slot }, ty)
     }
 
-    fn lower_lexical_class(&mut self, class: ClassId) -> ValueId {
-        let plan = self.context.class_plans.values().find(|plan| plan.id == class).unwrap();
+    fn lower_lexical_class(&mut self, method: MethodContext<'_>) -> ValueId {
         self.builder.emit1(
-            Inst::LoadModuleVar { module: self.context.module, slot: plan.class_slot },
-            Type::Class(ClassSet::singleton(class)),
+            Inst::LoadModuleVar { module: self.context.module, slot: method.class_slot },
+            Type::Class(ClassSet::singleton(method.class)),
         )
     }
 
@@ -5589,7 +5618,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 site,
                 receiver,
                 method,
-                args: Vec::new().into_vec(),
+                args: OwnedVec::new(),
             },
             result_type,
         )
@@ -5875,9 +5904,9 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             );
         }
 
-        let mut args = Vec::with_capacity(super_expr.args.len() + 1);
+        let mut args = OwnedVec::with_capacity(super_expr.args.len() + 1);
         args.push(input);
-        args.extend(self.lower_call_args(&super_expr.args, span));
+        self.append_call_args(&mut args, &super_expr.args, span);
         if args.len() > MAX_NAPALM_ARITY {
             self.error(
                 "NAPALM-L104",
@@ -5893,7 +5922,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             .builder
             .intern_method(&name, MethodKind::Method, args.len() as u8);
         self.builder
-            .invoke_super(method_context.class, receiver, method, args.into_vec())
+            .invoke_super(method_context.class, receiver, method, args)
     }
 
     fn lower_pipeline_invoke(
@@ -5967,9 +5996,9 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             );
         }
 
-        let mut args = Vec::with_capacity(invoke.args.len() + 1);
+        let mut args = OwnedVec::with_capacity(invoke.args.len() + 1);
         args.push(input);
-        args.extend(self.lower_call_args(&invoke.args, span));
+        self.append_call_args(&mut args, &invoke.args, span);
 
         if args.len() > MAX_NAPALM_ARITY {
             self.error(
@@ -5987,7 +6016,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             MethodKind::Method,
             args.len() as u8,
         );
-        self.builder.invoke_typed(receiver, method, args.into_vec(), result_type)
+        self.builder.invoke_typed(receiver, method, args, result_type)
     }
 
     fn lower_pipeline_argument_list(&mut self, input: ValueId, args: &[Expr]) -> ValueId {
@@ -6447,7 +6476,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                         .context
                         .symbols
                         .expect(&invoke.name.value, MethodKind::Getter, 0);
-                    self.builder.invoke(*receiver, getter, Vec::new().into_vec())
+                    self.builder.invoke(*receiver, getter, OwnedVec::new())
                 }
                 (ExprKind::Subscript { .. }, Some((receiver, args))) => {
                     let getter = self
@@ -6552,7 +6581,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             match (&target.kind, &location) {
                 (ExprKind::Invoke(i), Some((receiver, _))) => {
                     let symbol = self.context.symbols.expect(&i.name.value, MethodKind::Getter, 0);
-                    self.builder.invoke(*receiver, symbol, Vec::new().into_vec())
+                    self.builder.invoke(*receiver, symbol, OwnedVec::new())
                 }
                 (ExprKind::Subscript { .. }, Some((receiver, args))) => {
                     let symbol = self.context.symbols.expect("[]", MethodKind::SubscriptGetter, args.len());
@@ -6666,7 +6695,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                         ));
                     }
                     let value = self.bind_interface(value, &expected);
-                    let class = self.lower_lexical_class(method.class);
+                    let class = self.lower_lexical_class(method);
                     self.builder.emit0(Inst::StoreStaticField { class, slot, value });
                 } else {
                     self.error("NAPALM-L033", "unknown static field", name.span);
@@ -6815,7 +6844,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         }
         let closure = self.lower_expr(callee);
         let args = self.lower_call_args(&invoke.args, call.span);
-        self.builder.emit1(Inst::Launch { closure, args: args.into_vec() }, Type::Top)
+        self.builder.emit1(Inst::Launch { closure, args }, Type::Top)
     }
 
     fn lower_call(&mut self, receiver: ValueId, name: &str, kind: MethodKind,
@@ -6829,8 +6858,8 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         } else {
             let args = self.lower_call_args(args, span);
             let symbol = self.builder.intern_method(name, kind, args.len() as u8);
-            if let Some(home) = home_class { self.builder.invoke_super(home, receiver, symbol, args.into_vec()) }
-            else { self.builder.invoke(receiver, symbol, args.into_vec()) }
+            if let Some(home) = home_class { self.builder.invoke_super(home, receiver, symbol, args) }
+            else { self.builder.invoke(receiver, symbol, args) }
         }
     }
 
@@ -6937,9 +6966,10 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 self.error("NAPALM-L106", "invalid set_if_not_exists arguments", span);
                 return self.builder.const_null();
             }
-            let args = self.lower_call_args(&invoke.args, span);
+            let key = self.lower_expr(&invoke.args[0]);
+            let value = if is_set { key } else { self.lower_expr(&invoke.args[1]) };
             return self.builder.emit1(Inst::MapLookupOrInsert {
-                map: receiver, key: args[0], value: if is_set { args[0] } else { args[1] },
+                map: receiver, key, value,
             }, Type::Top);
         }
         if let Some(value) = self.lower_native_endpoint_invoke(
@@ -6957,14 +6987,14 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
             }
             let args = self.lower_call_args(&invoke.args, span);
             let symbol = self.builder.intern_method(&invoke.name.value, kind, args.len() as u8);
-            return self.builder.invoke_typed(receiver, symbol, args.into_vec(), result_type);
+            return self.builder.invoke_typed(receiver, symbol, args, result_type);
         }
         if invoke.name.value == "toString"
             && invoke.args.is_empty()
             && matches!(kind, MethodKind::Getter | MethodKind::Method)
         {
             let symbol = self.builder.intern_method("toString", kind, 0);
-            return self.builder.invoke_typed(receiver, symbol, Vec::new().into_vec(), Type::String);
+            return self.builder.invoke_typed(receiver, symbol, OwnedVec::new(), Type::String);
         }
         self.lower_call(receiver, &invoke.name.value, kind, &invoke.args, None, span)
     }
@@ -7084,7 +7114,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         typed_payload: Option<&Type>,
         invoke: &front::InvokeExpr,
         kind: MethodKind,
-        mut args: Vec<ValueId>,
+        mut args: OwnedVec<ValueId>,
         result_type: Type,
     ) -> Option<ValueId> {
         let name = invoke.name.value.as_str();
@@ -7110,7 +7140,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         }
 
         let symbol = self.builder.intern_method(name, kind, args.len() as u8);
-        Some(self.builder.invoke_typed(receiver, symbol, args.into_vec(), result_type))
+        Some(self.builder.invoke_typed(receiver, symbol, args, result_type))
     }
 
     fn structural_property_info(
@@ -7139,12 +7169,12 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 );
             }
         }
-        let args: Vec<_> = args.iter().map(|arg| self.lower_expr(arg)).collect();
+        let args: OwnedVec<_> = args.iter().map(|arg| self.lower_expr(arg)).collect();
         let symbol = self
             .context
             .symbols
             .expect("[]", MethodKind::SubscriptGetter, args.len());
-        self.builder.invoke(receiver, symbol, args.into_vec())
+        self.builder.invoke(receiver, symbol, args)
     }
 
     fn emit_is_null(&mut self, value: ValueId) -> ValueId {
@@ -7283,7 +7313,7 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                         .context
                         .symbols
                         .expect(&name.value, MethodKind::Getter, 0);
-                    self.builder.invoke(current, getter, Vec::new().into_vec())
+                    self.builder.invoke(current, getter, OwnedVec::new())
                 }
             }
             front::OptionalChainSegment::Subscript { key, .. } => {
@@ -7302,8 +7332,14 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
         self.lower_optional_chain_path(next, segments, index + 1, span, exits);
     }
 
-    fn lower_call_args(&mut self, args: &[Expr], span: Span) -> Vec<ValueId> {
-        let mut lowered = Vec::with_capacity(args.len());
+    fn lower_call_args(&mut self, args: &[Expr], span: Span) -> OwnedVec<ValueId> {
+        // Call operands are published in the HIR, unlike temporary analysis data.
+        let mut lowered = OwnedVec::with_capacity(args.len());
+        self.append_call_args(&mut lowered, args, span);
+        lowered
+    }
+
+    fn append_call_args(&mut self, lowered: &mut OwnedVec<ValueId>, args: &[Expr], span: Span) {
         for arg in args {
             match &arg.kind {
                 ExprKind::DestructureCheck { source: value, .. } | ExprKind::Spread(value) => {
@@ -7322,14 +7358,13 @@ impl<'p, 'a, 'd> FunctionCompiler<'p, 'a, 'd> {
                 _ => lowered.push(self.lower_expr(arg)),
             }
         }
-        if lowered.len() > MAX_NAPALM_ARITY {
+        if args.len() > MAX_NAPALM_ARITY {
             self.error(
                 "NAPALM-L104",
                 format!("calls currently support at most {MAX_NAPALM_ARITY} arguments"),
                 span,
             );
         }
-        lowered
     }
 
     fn lower_closure(&mut self, body: &FunctionBody) -> ValueId {
@@ -7446,19 +7481,16 @@ fn source_span(source: &str, line_starts: &[usize], file: ir::StringId, span: Sp
     }
 }
 
-fn method_formal_params(signature: &MethodSignatureAst) -> Vec<Ident> {
-    match signature {
-        MethodSignatureAst::Getter { .. } | MethodSignatureAst::PrefixOperator { .. } => Vec::new(),
+fn method_formal_params(signature: &MethodSignatureAst) -> impl DoubleEndedIterator<Item = &Ident> + Clone {
+    let (params, value): (&[Ident], Option<&Ident>) = match signature {
+        MethodSignatureAst::Getter { .. } | MethodSignatureAst::PrefixOperator { .. } => (&[], None),
         MethodSignatureAst::Method { params, .. }
-        | MethodSignatureAst::SubscriptGetter { params } => params.clone().into(),
+        | MethodSignatureAst::SubscriptGetter { params } => (params, None),
         MethodSignatureAst::Setter { param, .. }
-        | MethodSignatureAst::InfixOperator { param, .. } => crate::scratch_vec![param.clone()],
-        MethodSignatureAst::SubscriptSetter { params, value } => {
-            let mut result = params.clone();
-            result.push(value.clone());
-            result.into()
-        }
-    }
+        | MethodSignatureAst::InfixOperator { param, .. } => (std::slice::from_ref(param), None),
+        MethodSignatureAst::SubscriptSetter { params, value } => (params, Some(value)),
+    };
+    params.iter().chain(value)
 }
 
 fn method_signature_key(signature: &MethodSignatureAst) -> Option<(CompactString, MethodKind, usize)> {
@@ -8659,6 +8691,44 @@ var f = null
         assert!(analysis.bindings.iter().any(|binding| {
             binding.name == "x" && binding.captured && !binding.mutated
         }));
+    }
+
+    #[test]
+    fn nested_closures_deduplicate_small_and_large_capture_lists() {
+        for count in [1, 15, 16, 17, 33] {
+            let mut source = String::from("function outer(delta) {\n");
+            for index in 0..count {
+                source.push_str(&format!("let v{index} = {index};\n"));
+            }
+            let sum = (0..count).map(|index| format!("v{index}")).collect::<std::vec::Vec<_>>().join(" + ");
+            let expected = count * (count - 1) / 2 + count / 2 + count - 1 + 14;
+            source.push_str(&format!(r#"
+                const first = () => {{
+                    const second = () => {sum} + v0 + v{} + v{} + delta + delta;
+                    return second();
+                }};
+                return first();
+            }}
+            if (outer(7) != {expected}) {{ throw "wrong closure result"; }}
+            "#, count / 2, count - 1));
+            let module = parse_typescript(&source);
+            let mut program = ir::Program::new();
+            let manifest = crate::napalm_builtin::install_hir_builtins(&mut program);
+            let lowered = lower_module(&mut program, "captures.napalm", &source, "captures", &module);
+            assert!(!lowered.has_errors(), "{count}: {:?}", lowered.diagnostics);
+            let lowered_module = lowered.lowered.unwrap();
+            let captures: std::vec::Vec<_> = program.functions.iter()
+                .filter(|f| f.module == lowered_module.module && f.kind == FunctionKind::Closure && !f.captures.is_empty())
+                .map(|f| f.captures.len()).collect();
+            assert_eq!(captures, vec![count + 1, count + 1], "{count}");
+            let entry = lowered_module.entry;
+            let bytecode = crate::napalm_pipeline::compile_program(&mut program).unwrap();
+            let host = crate::napalm_builtin::BuiltinHost::new(manifest.clone());
+            let mut vm = crate::napalm_interpreter::Interpreter::with_host(&bytecode, Box::new(host)).unwrap();
+            crate::napalm_builtin::install_vm_builtins(&mut vm, &manifest);
+            vm.set_jit_options(None);
+            assert!(matches!(vm.run_module(entry).unwrap(), crate::napalm_interpreter::ExecutionResult::Returned(_)));
+        }
     }
 
     #[test]

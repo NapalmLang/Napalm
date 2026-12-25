@@ -1,0 +1,54 @@
+let start = System.clock
+
+function main() {
+    // In the original benchmark, maxDepth is taken from command line arguments.
+    // var maxDepth = Math.max(6, +process.argv[2] || 0);
+    // We'll hardcode it here. A value of 10 is a reasonable default.
+    var N = 10;
+    var maxDepth = (6 > N) ? 6 : N;
+
+    var stretchDepth = maxDepth + 1;
+    var stretchTree = createTree(stretchDepth);
+    System.print("stretch tree of depth " + stretchDepth + " check: " + checksum(stretchTree));
+
+    var longLivedTree = createTree(maxDepth);
+
+    var depth = 4;
+    while (depth <= maxDepth) {
+        var iterations = 1 << (maxDepth - depth + 4);
+        var sum = 0;
+        var i = 0;
+        while (i < iterations) {
+            var tree = createTree(depth);
+            sum = sum + checksum(tree);
+            i += 1;
+        }
+
+        System.print(iterations + " trees of depth " + depth + " check: " + sum);
+        depth += 2;
+    }
+
+    System.print("long lived tree of depth " + maxDepth + " check: " + checksum(longLivedTree));
+}
+
+function checksum(node) {
+    if (node.left == null) {
+        return 1;
+    }
+    return 1 + checksum(node.left) + checksum(node.right);
+}
+
+// @memoize
+function createTree(depth) {
+    if (depth > 0) {
+        var d = depth - 1;
+        return { left: createTree(d), right: createTree(d) };
+    } else {
+        return { left: null, right: null };
+    }
+}
+
+main();
+
+let elapsed = System.clock - start
+System.print(`elapsed: ${elapsed}`)

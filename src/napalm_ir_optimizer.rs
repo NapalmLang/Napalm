@@ -969,7 +969,10 @@ impl Optimize {
 
     pub fn optimize_function(&mut self, function: &mut Function) {
         let _scratch = crate::napalm_arena::StageArena::enter("hir-optimization");
+        // Each stage allocates in this arena, reclaimed when the stage ends.
+        let mut steps = crate::napalm_arena::StepArena::new();
         for stage in &mut self.stages {
+            let _step = steps.enter();
             match stage {
                 OptimizationStage::Nodes(pass) => {
                     pass.pass_optimizations(function, 1);

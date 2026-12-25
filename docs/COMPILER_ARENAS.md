@@ -64,6 +64,54 @@ containers still execute their own destructors; they are not recursively changed
 into arena allocations. Cranelift contexts, regalloc2 and LLVM retain their own
 internal allocation policies, as do the runtime heap and persistent caches.
 
+## Steps inside a stage
+
+A stage arena is reclaimed once, when the stage ends. A pipeline that runs
+many passes over one function therefore holds the sum of what every pass
+allocated: the LIR optimizer reached about 200 MB for a whole-function unit of
+1,500 blocks and 16,000 values, and that transient memory was a fifth of the
+peak footprint of the LSP parser benchmark with the JITs on.
+
+`StepArena` bounds a stage by its largest step. The driver creates one next to
+its stage guard and enters it around each pass; leaving the scope restores the
+previous arena and resets the step arena, which keeps its last chunk for the
+next pass:
+
+```rust,ignore
+let _scratch = StageArena::enter("lir-optimization");
+let mut steps = StepArena::new();
+for pass in passes {
+    let _step = steps.enter();
+    pass.run(function, &mut analyses);
+}
+```
+
+Data that outlives the pass that creates it belongs to the stage arena. The
+cached CFG of the LIR and WF optimizers is built under
+`napalm_arena::with_arena(home, ...)`, where `home` is the stage arena recorded
+by `Analyses::in_stage()`. A step that does leave a scratch collection behind
+is still safe: the arena is not reset until that collection is dropped.
+
+The LIR, WF IR, Trace IR and bytecode optimizers and the HIR function pipeline
+enter a step per pass. `InterpreterOptimizationBundle::optimize_function`
+additionally opens its own stage: program finalizers re-run it on many
+functions inside the program's arena, which used to keep all of those runs.
+
+Measured on the development machine (peak footprint, median of three):
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Loading the LSP parser (no execution) | 50.4 MB | 32.4 MB |
+| LSP parser benchmark, JITs on | about 805 MB | about 650 MB |
+
+Loading the parser is also 3.5% faster (116.7 ms to 112.6 ms); the benchmark's
+run time is unchanged.
+
+Not done: the bytecode compiler still allocates the per-function analyses of a
+whole program in one arena (`compile_program_impl`); its results
+(`FunctionCompileInfo`) are scratch collections that live until
+`finalize_deopts`, so a step per function would not be reclaimed.
+
 ## Verification
 
 `cargo test --bin napalm napalm_arena::tests` checks nested destructors, aligned

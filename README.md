@@ -300,6 +300,25 @@ benchmark includes cold JIT compilation; the entry benchmark warms up with 1,000
 calls before timing 1,000,000 iterations. The JavaScript xorshift uses `>>>`
 because Napalm's `>>` is an unsigned 32-bit shift.
 
+To build Napalm with profile-guided optimization (Node >= 22.18 and the Rust
+toolchain's `llvm-tools` component are required):
+
+```sh
+rustup component add llvm-tools
+npm run cargo::build::pgo::benchmarks
+```
+
+This command builds an instrumented release executable, runs all Napalm
+benchmarks in `scripts/`, `bench/` and `lsp/scripts/` with JIT enabled and disabled,
+merges their profiles with `llvm-profdata`, and builds the optimized executable
+at `target/pgo/<host>/release/napalm` (`napalm.exe` on Windows). JavaScript and
+Python benchmarks are comparison programs and do not train Napalm.
+
+Use `npm run cargo::build::pgo` to also train on the functional scripts, LSP test
+suite and Rust integration tests. Both commands accept options after `--`, such
+as `--jobs 2 --timeout 600`; add `--compare` to compare the optimized executable
+against `target/release` on the same benchmarks.
+
 Primitive type bindings remain eligible for replay-safe numeric inlining.
 Structural/collection bindings still use the runtime to install persistent
 contracts, and failed inlined primitive checks replay the original call to

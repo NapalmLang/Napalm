@@ -1,6 +1,3 @@
-import sys
-import time
-
 def make_tree(d):
     if d > 0:
         d -= 1
@@ -38,11 +35,4 @@ def main(n, min_depth=4):
 
     print('long lived tree of depth {0}\t check: {1}'.format(max_depth, check_tree(long_lived_tree)))
 
-
-if __name__ == '__main__':
-    t0 = time.perf_counter()     # 1) start
-    main(10)
-    t1 = time.perf_counter()     # 2) end
-    dt = t1 - t0                 # 3) difference
-    secs = dt                    # 4) already seconds
-    print(f"Time = {secs:.6f} s")  # 5) print
+main(10)

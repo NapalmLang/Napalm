@@ -148,7 +148,27 @@ fn load_llvm_library() -> Result<(), String> {
     Err(format!("LLVM-C.dll not found (tried {candidates:?}); the LLVM tier is disabled"))
 }
 
-#[cfg(not(windows))]
+/// macOS links libLLVM with `-lazy_library` when build.rs can (it then records
+/// the library's install name): nothing is loaded until the first LLVM call.
+/// Open it here first, so a missing library disables the LLVM tier instead of
+/// failing inside that call. dyld reuses the loaded image afterwards.
+#[cfg(target_os = "macos")]
+fn load_llvm_library() -> Result<(), String> {
+    let Some(name) = option_env!("NAPALM_LLVM_DYLIB") else {
+        // Linked the ordinary way: dyld loaded it before `main`.
+        return Ok(());
+    };
+    let path = std::ffi::CString::new(name).map_err(|_| format!("invalid LLVM library name {name:?}"))?;
+    if unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) }.is_null() {
+        return Err(format!("{name} cannot be loaded; the LLVM tier is disabled"));
+    }
+    if jit_events_enabled() {
+        eprintln!("[napalm-llvm] loaded {name}");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn load_llvm_library() -> Result<(), String> {
     Ok(())
 }
@@ -503,8 +523,13 @@ fn llvm_worker_main(
     pending: Arc<AtomicUsize>,
 ) {
     // LLVM is loaded here, never on the interpreter thread.
-    let setup = host_info().and_then(|host| Ok((host, create_host_target_machine(host)?)));
-    let context: &'static Context = Box::leak(Box::new(Context::create()));
+    // Nothing may call into LLVM when the library could not be loaded, so the
+    // context exists only after a successful set-up.
+    let setup = host_info().and_then(|host| {
+        let machine = create_host_target_machine(host)?;
+        let context: &'static Context = Box::leak(Box::new(Context::create()));
+        Ok((host, machine, context))
+    });
     {
         let mut engines: Vec<(Module<'static>, ExecutionEngine<'static>)> = Vec::new();
         loop {
@@ -519,7 +544,9 @@ fn llvm_worker_main(
                 LlvmWork::Unit(unit) => {
                     let LirUnitJob { symbol, build, dump, reply, tag } = unit;
                     let result = match &setup {
-                        Ok((host, machine)) => compile_lir_unit(context, host, machine, &symbol, build(), dump, &mut engines),
+                        Ok((host, machine, context)) => {
+                            compile_lir_unit(context, host, machine, &symbol, build(), dump, &mut engines)
+                        }
                         Err(error) => Err(error.clone()),
                     };
                     pending.fetch_sub(1, Ordering::AcqRel);
@@ -529,7 +556,7 @@ fn llvm_worker_main(
                 }
             };
             let (result, unavailable) = match &setup {
-                Ok((host, machine)) => (compile_job(context, host, machine, &job, &mut engines), false),
+                Ok((host, machine, context)) => (compile_job(context, host, machine, &job, &mut engines), false),
                 Err(error) => (Err(error.clone()), true),
             };
             pending.fetch_sub(1, Ordering::AcqRel);
@@ -550,7 +577,9 @@ fn llvm_worker_main(
         drop(engines);
     }
     // Every module/engine borrowing the context is gone.
-    unsafe { drop(Box::from_raw(context as *const Context as *mut Context)) };
+    if let Ok((_, _, context)) = setup {
+        unsafe { drop(Box::from_raw(context as *const Context as *mut Context)) };
+    }
 }
 
 /// Final cleanup after O3 is useful for a trace: a large number of predicted-cold

@@ -198,6 +198,35 @@ The chain continues only while one 16-bit `DispatchGate` (the run state plus a `
 
 With the JITs on, these loops run most interpreted code: about 55M handler executions in the parser benchmark against 0.2M in `dispatch_loop`. Single-stepping them made the parser 4% slower with the JITs on; bounded chains bring that back to within run-to-run noise. With the JITs off, the LSP parser benchmark runs about 7% faster and numeric code about 3% faster.
 
+### Execution state in registers
+
+A handler receives five arguments: the VM, its prepared op, the current frame's GPR window (`regs`), the handler table to continue in (`handlers`) and the current function's prepared ops (`ops`). Handlers use the `rust-preserve-none` calling convention, which passes all five in registers that survive calls and makes a handler save nothing for its caller.
+
+There are two dispatch tails:
+
+- **`dispatch_next!`** is the checked tail described above. It tests the gate and reloads `hot_pc`, the tables and the GPR window from the VM. Any handler that may have pushed or popped a frame, switched fibers, failed or changed the run state ends in it.
+- **`dispatch_fast!`** is for a handler that, on the path taken, only read and wrote registers and heap objects. The state it was entered with is still exact, so it stores the next index in `hot_pc`, loads the next handler from `handlers` and jumps: six instructions on AArch64, with no gate test and no load from the VM. Moves, constant loads, unboxed arithmetic, quickened numeric Invokes, compare-and-branch, field and cell loads, list reads and writes, guards on their success path and scalar `BindInterface` end this way.
+
+`dispatch_fast!` does not test the gate, so single-stepping needs another stop. Callers that want exactly one operation (`run_handler_once`, the shared-mode quantum, trace recording) enter the handler through `Interpreter::call_handler`, which passes the **stop table** as `handlers` whenever the gate does not allow chaining. The stop table is as long as the longest function and every entry is `h_step_stop`, which returns; `hot_pc` already names the next op. A handler that delegates with `become` passes its own three arguments on, so a single step stays a single step.
+
+A taken branch is a plain `dispatch_fast!` when it goes forward, and also when it is an interpreter-only backedge between two collection polls (`branch_dispatch!`). Tiering, cooldown counters and the poll itself continue in `h_branch_slow`.
+
+Rule for hot handlers: a slow path that makes a call lives in its own `#[inline(never)]` handler reached with `become` (`h_branch_slow`, `h_get_field_class_general`, `h_load_field_general`). A call left inside the hot handler makes it build a stack frame on every execution, fast path included. `llvm-objdump --disassemble-symbols` shows it as a `stp x29, x30` at the handler's entry.
+
+### Plain calls and returns
+
+Most calls need nothing but a frame. `PreparedFunction::plain_call` is set at preparation for a function that is synchronous, not concurrent, has no memo table and is not a `computed` getter. `try_enter_plain_call` handles such a callee when the fiber already owns the register, frame and bank storage the frame needs, which is every call once a depth has been reached before. In one pass it publishes the caller's GC map and resume PC, writes the arguments, captures and special registers, appends the `Frame` and installs the hot pointers it already holds (`install_hot_frame`). It skips the async/concurrent/memo dispatch, the growth accounting and the re-derivation of the frame through the fiber. Any other case returns false before changing anything, and the general `enter_bytecode_call` path runs as before, errors included.
+
+`return_from_frame` has the matching fast path: a `plain_return` function (plain, and not a module body) returning to a caller pops its frame, delivers the value and installs the caller. Memo results, module bodies and the end of a fiber take `return_from_frame_general`.
+
+Smaller baseline fast paths added with them:
+
+- **Scalar `BindInterface`.** The handler borrows the contract from the program instead of cloning it on every binding (a deep copy for structural types). A `Top`, `Num`, `Bool`, `Null` or `String` contract installs nothing, so it is only a test of the value followed by `dispatch_fast!`.
+- **Integral `%`.** A quickened `Num.%` whose operands are non-negative integers below 2^32 uses the machine remainder, which is the exact result, instead of calling `fmod`. A negative or `-0.0` dividend keeps `fmod`'s sign rules.
+- **Memo keys.** `MemoKey` hashes its words with `write_u64` and skips the unused ones. The derived hash fed 32 bytes and a length prefix through the hasher's byte path on every memoized call.
+
+Measured on an M3 Max against the state before this work (CPU cycles, median of 5 runs). JITs off: plain calls 0.73, method calls with allocation 0.53, closures 0.69, typed method calls 0.69, numeric loops 0.87, list loops 0.86, the reactive benchmark 0.86, the LSP parser 0.82; geometric mean over 13 programs 0.79. With the JITs on the same programs average 0.92.
+
 ### Superinstructions
 
 During preparation, common safe instruction pairs are fused when the second instruction is not a control-flow/deopt/resume target. Existing combinations include:
@@ -295,6 +324,7 @@ Important design choices:
 - per-PC reference maps identify exactly which VM registers contain managed references;
 - VM roots, Fiber state, globals, async state and event-loop payloads participate in root discovery;
 - a stable handle table lets a compact NaN-boxed `Value` survive object movement without rewriting every Napalm value;
+- the table's chunk directory is a static (`HANDLE_CHUNKS`), so resolving a handle starts from a link-time address: chunk pointer, entry, object. It used to load the table and then its directory first;
 - moving object addresses are reloaded after safepoints;
 - object descriptors precisely trace Lists, Maps, Cells, closures, instances, Fibers/async state and other managed object layouts;
 - object-remembering write barriers support generational collection;
@@ -320,9 +350,83 @@ Every managed object owns a stable handle and needs cleanup when it dies: the ha
 
 Current collector tuning is configurable through environment variables such as heap size, worker count and external-memory threshold in the GC integration.
 
+### Memory footprint
+
+Three things kept memory committed that no program used. All figures are peak footprint on macOS (Apple Silicon), JITs off.
+
+- **No second zeroing of fresh mappings (macOS).** MMTk's macOS backend zeroed every range right after `mmap`. Anonymous mappings are already zero-filled, and writing zeros commits every page of the range: about 33 MB of side metadata and heap at start-up. `dzmmap` and `dzmmap_preferred` now only map. A trivial script went from 47.7 MB to 14.2 MB.
+- **Uniform slabs in the chunk-state table.** MMTk quarantines the side-metadata address range of the whole address space (about 20 TiB) and recorded it chunk by chunk: 641 slabs of 8 KiB, allocated and filled at start-up and never read again. `TwoLevelStateStorage` now keeps one default state per slab that has not been created (`slab_defaults`). A bulk transition that covers such a slab entirely changes that byte, and the slab is created, filled with its default, when a narrower write needs it. That is another 4.6 MB and about 20% of the instructions of a trivial run.
+- **Compiler data freed before execution.** `main` kept the HIR and the parsed module graph alive for the whole run, and the allocator keeps freed pages committed until later allocations make it purge. The compile stage now lives in its own block, and `release_startup_memory` (`mi_collect(true)`) runs once before the entry module. The LSP parser, loaded and idle, went from 47 MB to 21 MB.
+
+- **Compiler scratch reclaimed per pass.** Optimizer pipelines held the scratch data of every pass until the end of their stage (see `docs/COMPILER_ARENAS.md`, "Steps inside a stage"). Loading the LSP parser went from 50 MB to 32 MB, and its benchmark with the JITs on from about 805 MB to about 650 MB.
+
+A trivial script now peaks at about 7 MB (9 MB before libLLVM was loaded on demand, see "Process start").
+
+### Heap sizing
+
+The heap used to be a fixed 256 MB whose nursery could fill it. A program that allocates a lot of short-lived data reached several hundred MB before its first collection, and one with more than about three million live small objects ran out of heap.
+
+Collecting earlier is only free when the nursery is mostly dead. A collection that finds it mostly alive costs time the fixed heap never spent: tracing an object costs about a fifth of creating it, copying it four times that, and every object that survives becomes mature, so later stores into it take the barrier's slow path. A first version that grew the heap from 32 MB took 45% longer to build two million live objects. `GrowingHeap` (`napalm_gc.rs`, MMTk's `Delegated` trigger) therefore collects early only while that costs nothing, and otherwise behaves like the fixed heap:
+
+- **Probe.** The first collection comes after 4 MB and marks in place instead of copying. What it finds decides the mode.
+- **Small.** While less than 1/16 of the young objects survive, the nursery stays small: it doubles from the probe size up to `NAPALM_GC_MIN_HEAP_MB` (32), and the heap limit is what survived plus that nursery. A full collection is due when the surviving heap reaches a threshold, which each full collection resets to about twice what it left alive.
+- **Settled.** As soon as more survives, the limit becomes 256 MB and nothing is collected until it is full, as before. The limit grows, to twice the live size, only when a full collection leaves the heap more than three quarters live: where the fixed heap ran out. A collection that finds less than 1/64 alive returns to the small mode, twice at most.
+- **Maximum.** `NAPALM_GC_HEAP_MB` (2048). The heap only holds fixed-size object cells and the handle table addresses 16M of them, so 2 GiB covers every program that has handles left.
+
+Survival is counted on the handle log: the objects allocated since the previous collection and how many of them it found alive.
+
+Three changes support it:
+
+- **MMTk fork.** `GCTriggerPolicy::next_gc_full_heap` lets the policy decide whether the next collection is a full one, and `nursery_copy` whether a nursery collection copies its survivors. StickyImmix calls `on_gc_end` before taking the first decision: decided against the old limit, a heap that had just been grown still asked for another full collection.
+- **Remembered values are roots of nursery collections only.** `RememberedHandles` used to offer them to every collection. A full collection, the VM's final one included, then kept alive and copied every value ever stored into a mature object, whatever had happened to its owner. With one earlier collection, that was 40 ms at exit for two million objects.
+- **Owner logging.** A store of a young value into a mature object used to always remember the value: no rescan of the owner, but a cost on every store, and the value survives the next nursery collection even if it is overwritten. The owner is now logged instead when rescanning it is cheap (`Heap::logs_owner`): it has at most 1024 slots, or the heap is settled and collections are a full heap apart. Later stores into a logged owner cost nothing, and an overwritten value dies. `scripts/gc.napalm` keeps 256 lists alive out of 500,000: remembered values made 38% of each nursery survive, and with logging it runs in the small mode.
+
+Measured against the fixed heap with the JITs on (peak footprint; time is the wall-clock median of 10 or more runs):
+
+| Program | Time | Peak before | Peak after |
+| --- | --- | --- | --- |
+| Method calls, garbage only | 0.91 | 378 MB | 132 MB |
+| `scripts/gc.napalm` | 0.95 | 134 MB | 79 MB |
+| Strings and maps | 0.99 | 198 MB | 202 MB |
+| LSP parser | 1.005 | 758 MB | 760 MB |
+| Building 2M live objects | 1.005 | 462 MB | 456 MB |
+| Building 6M live objects | ran out of heap | | 1.36 GB in 0.5 s |
+
+Programs whose first megabytes survive (the parser, the string benchmark) settle at once and behave as before; the ones that produce garbage from the start run in a third of the memory, slightly faster because the nursery stays in cache.
+
+`NAPALM_GC_MIN_HEAP_MB=0` restores a fixed heap of `NAPALM_GC_HEAP_MB`; with `NAPALM_GC_HEAP_MB=256` that is the previous behavior. `NAPALM_GC_NURSERY_MB=n` additionally starts a collection after `n` MB of allocation whatever the mode.
+
+Measured and rejected:
+
+- **Growing from a small heap in every case** (limit twice the live size, nursery doubling with survival): parser 759 MB to 610 MB, but 3.5% slower; `scripts/gc.napalm` 10 to 18% slower; building two million live objects 45% slower.
+- **A non-moving nursery** (MMTk's `sticky_immix_non_moving_nursery`): pauses drop by a third, but survivors pin their blocks and peak memory rises (strings and maps 109 MB to 189 MB with the JITs off).
+
 ### Virtual memory layout
 
 MMTk's 64-bit default puts space `i` at the fixed range `[i << 41, (i + 1) << 41)`, starting at 2 TiB, which is where mimalloc (the global allocator) begins its randomized hints for aligned OS reservations. A mimalloc segment placed there before the collector starts made the Immix reservation fail at startup. Napalm therefore passes its own layout: the smallest space extent `2^E` that is at least four times the heap (and 8 GiB) and keeps the whole heap range `[2^E, 17 * 2^E)` below 2 TiB, after checking that the range is free (it tries the next extent otherwise, and keeps MMTk's default if none is).
+
+### Process start
+
+A script that prints one line used to take 55 ms on macOS (Apple Silicon); it takes 9 ms. The program itself was never more than 7 ms of that.
+
+- **The side-metadata reservation costs nothing (macOS).** MMTk reserves the side-metadata range of the whole address space, about 20 TiB, with `mmap(PROT_NONE)`. The macOS kernel walks such a range when the mapping is created and again when the process exits: 30 to 35 ms per process, in kernel time. The macOS backend now reserves quarantines with `mach_vm_map` and a *maximum* protection of none. Such an entry can never be accessed, so the kernel has nothing to walk, and both steps take microseconds. The parts MMTk uses are mapped later with `MAP_FIXED`, which replaces the reservation piece by piece as before. The kernel also aligns the range itself, so there is no padding to trim.
+- **libLLVM is loaded when the LLVM tier first compiles (macOS).** macOS loads every linked library before `main`, and libLLVM is 170 MB with thousands of static constructors: 12 to 14 ms and 2.2 MB of every start. Windows already delay-loads `LLVM-C.dll`; `build.rs` now links libLLVM with `-lazy_library` on macOS, and the first LLVM worker opens it explicitly (`load_llvm_library`), so a library that cannot be found disables the LLVM tier instead of preventing the start. A worker creates its LLVM context only after that succeeded.
+
+The linker honours `-lazy_library` only for a deployment target of macOS 27 or later. `build.rs` reads the minimum system version of the libLLVM it links and raises the target only that far, which does not narrow where the executable runs: it cannot run on a system older than its libraries. With an older libLLVM and an older target, or with `NAPALM_EAGER_LLVM=1` at build time, libLLVM is loaded at start as before.
+
+Wall-clock medians, macOS, before and after both changes (measured through `/usr/bin/time`, which adds about 1.5 ms to each):
+
+| Program | JITs off | JITs on | Peak, JITs on |
+| --- | --- | --- | --- |
+| One `print` | 57 to 11 ms | 58 to 11 ms | 9.0 to 6.7 MB |
+| `scripts/trees.napalm` | 69 to 19 ms | 63 to 15 ms | 15.2 to 11.4 MB |
+| `scripts/jit_entries.napalm` | 137 to 88 ms | 65 to 16 ms | 19.2 to 10.2 MB |
+| `scripts/gc.napalm` | 116 to 67 ms | 96 to 45 ms | 77 to 78 MB |
+| `scripts/jit.napalm` | 1992 to 1882 ms | 340 to 286 ms | 34.8 to 36.3 MB |
+| `scripts/reactive_bench.napalm` | 1373 to 1309 ms | 545 to 492 ms | 80 to 87 MB |
+| LSP parser | 1424 to 1376 ms | 1398 to 1337 ms | 653 to 658 MB |
+
+Loading on demand has a memory cost for the programs that do reach the LLVM tier. dyld fixes up a library loaded at start page by page as it is touched, but one loaded later all at once: 1 to 2 MB more than before. And the load now takes the first 13 ms of the first LLVM worker instead of 13 ms before `main`: optimized code is ready no later than before, but the requests that arrive meanwhile find the worker busy and start more workers, up to `NAPALM_LLVM_THREADS` (half the cores, at most 4). `reactive_bench` runs four workers where it ran two, which is most of its 7 MB. `NAPALM_LLVM_THREADS=2` brings it back to 81 MB at the same speed.
 
 ## 7. Tracing JIT with Cranelift
 

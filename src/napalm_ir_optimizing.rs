@@ -646,6 +646,10 @@ impl FunctionOptimization for InterpreterOptimizationBundle {
     /// - up to four global fixed-point rounds including dominator CSE;
     /// - extra cleanup whenever any optimization changes the function.
     fn optimize_function(&mut self, function: &mut Function) -> bool {
+        // The bundle's scratch data dies with this call. Program finalizers
+        // re-run it on many functions inside the program's arena, which would
+        // otherwise keep every one of those runs until the whole program is done.
+        let _scratch = crate::napalm_arena::StageArena::enter("hir-optimization");
         let mut changed_any = false;
 
         let mut cse = DominatorCSE::default();

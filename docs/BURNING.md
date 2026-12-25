@@ -145,10 +145,13 @@ killed processes are removed by the next extraction. If the DLL cannot be found 
 executable falls back to the normal runtime lookup (Cranelift only if absent).
 
 Builds without the `llvm-jit` feature embed nothing. On Linux and macOS libLLVM
-is an ordinary dynamic dependency resolved before `main`, so it is not embedded:
-it must be installed or placed next to the executable (`rpath` `$ORIGIN` /
-`@executable_path`). On macOS the appended payload invalidates the code
-signature; that platform is untested.
+is an ordinary dynamic dependency, so it is not embedded: it must be installed
+or placed next to the executable (`rpath` `$ORIGIN` / `@executable_path`). On
+Linux it is resolved before `main`. On macOS it is loaded when the LLVM trace
+tier first starts, if the libLLVM used for the build allows it (see `build.rs`
+and "Process start" in `docs/ENGINE.md`); a missing library then only disables
+that tier. On macOS the appended payload invalidates the code signature; that
+platform is untested.
 
 ### Payload layout
 

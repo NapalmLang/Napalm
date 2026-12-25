@@ -165,7 +165,7 @@ pub(super) fn map_remove_value(
     Ok(value)
 }
 
-pub(super) unsafe fn h_list_spread(vm: &mut Interpreter, ptr: *const PreparedOp) {
+pub(super) unsafe extern "rust-preserve-none" fn h_list_spread(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = &*ptr;
     vm.mark_gc_point(op);
     vm.maybe_collect();
@@ -231,7 +231,7 @@ pub(super) fn map_spread_map(
     copy_entries(&mut vm.heap, destination, entries)
 }
 
-pub(super) unsafe fn h_map_spread(vm: &mut Interpreter, ptr: *const PreparedOp) {
+pub(super) unsafe extern "rust-preserve-none" fn h_map_spread(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = &*ptr;
     vm.mark_gc_point(op);
     vm.maybe_collect();
@@ -244,7 +244,7 @@ pub(super) unsafe fn h_map_spread(vm: &mut Interpreter, ptr: *const PreparedOp) 
     dispatch_next!(vm)
 }
 
-pub(super) unsafe fn h_destructure_check(vm: &mut Interpreter, ptr: *const PreparedOp) {
+pub(super) unsafe extern "rust-preserve-none" fn h_destructure_check(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = &*ptr;
     let source = Value::from_word(vm.reg(op.b));
     let valid = match vm.heap.get(source) {
@@ -269,7 +269,7 @@ fn array_index(key: Value) -> Result<usize, RuntimeError> {
     }
 }
 
-pub(super) unsafe fn h_destructure_get(vm: &mut Interpreter, ptr: *const PreparedOp) {
+pub(super) unsafe extern "rust-preserve-none" fn h_destructure_get(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = &*ptr;
     let source = Value::from_word(vm.reg(op.b));
     let key = Value::from_word(vm.reg(op.c));
@@ -320,7 +320,7 @@ pub(super) fn destructure_rest_map(
     Ok(destination)
 }
 
-pub(super) unsafe fn h_destructure_rest(vm: &mut Interpreter, ptr: *const PreparedOp) {
+pub(super) unsafe extern "rust-preserve-none" fn h_destructure_rest(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = &*ptr;
     vm.mark_gc_point(op);
     vm.maybe_collect();
@@ -340,7 +340,7 @@ pub(super) unsafe fn h_destructure_rest(vm: &mut Interpreter, ptr: *const Prepar
     dispatch_next!(vm)
 }
 
-pub(super) unsafe fn h_invoke_spread(vm: &mut Interpreter, ptr: *const PreparedOp) {
+pub(super) unsafe extern "rust-preserve-none" fn h_invoke_spread(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let mut op = *ptr;
     let receiver = vm.reg(op.b);
     let arguments = Value::from_word(vm.reg(op.c));

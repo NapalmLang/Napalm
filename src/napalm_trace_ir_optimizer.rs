@@ -47,7 +47,10 @@ impl Optimize {
     pub fn optimize_trace(&mut self, trace: &mut Trace) -> Result<(), Vec<String>> {
         let _scratch = crate::napalm_arena::StageArena::enter("trace-optimization");
         verify_trace(trace)?;
+        // Each pass allocates in this arena, reclaimed when the pass ends.
+        let mut steps = crate::napalm_arena::StepArena::new();
         for pass in &mut self.passes {
+            let _step = steps.enter();
             pass.optimize_trace(trace);
             let aliases: crate::napalm_arena::ScratchVec<_> = (0..trace.values.len())
                 .map(|index| trace.canonical_value(TraceValueId(index as u32)))

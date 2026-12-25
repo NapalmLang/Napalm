@@ -345,15 +345,28 @@ pub struct Config {
     pub external_gc_threshold: usize,
     /// Threads sweeping large id lists (handle logs) in parallel.
     pub sweep_threads: usize,
+    /// Upper bound of the nursery: a collection starts once this many bytes
+    /// were allocated since the previous one. Zero keeps MMTk's default (the
+    /// nursery may then grow to the whole heap before the first collection).
+    pub nursery_bytes: usize,
+    /// Nursery of a program that mostly produces garbage (see `GrowingHeap`,
+    /// which sizes the heap up to `heap_bytes`). Zero: the heap is `heap_bytes`
+    /// from the start, and nothing is collected until it is full.
+    pub min_heap_bytes: usize,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
-            heap_bytes: 256 << 20,
+            // The heap only holds fixed-size object cells, and the handle
+            // table addresses 16M of them: 2 GiB covers every program that
+            // has handles left. On 32-bit targets keep the address space.
+            heap_bytes: if cfg!(target_pointer_width = "64") { 2 << 30 } else { 256 << 20 },
             workers: 2,
             external_gc_threshold: 64 << 20,
             // The sweep is memory-bound: a few threads take most of the gain.
             sweep_threads: std::thread::available_parallelism().map_or(1, |n| n.get()).min(4),
+            nursery_bytes: 0,
+            min_heap_bytes: 32 << 20,
         }
     }
 }
@@ -391,6 +404,10 @@ struct Counters {
     allocated_bytes: AtomicU64,
     barrier_slow_calls: AtomicU64,
     copied_bytes: AtomicU64,
+    /// Handle-swept objects allocated since the previous collection, and how
+    /// many of them the last collection found alive (see `GrowingHeap`).
+    last_young: AtomicUsize,
+    last_survivors: AtomicUsize,
 }
 
 pub struct Collector {
@@ -590,10 +607,23 @@ impl Collector {
         // third of allocation-heavy loops (it also took the first-touch faults).
         assert!(builder.set_option("immix_zero_memory", "false"));
         assert!(builder.set_option("threads", &config.workers.to_string()));
-        assert!(builder.set_option(
-            "gc_trigger",
-            &format!("FixedHeapSize:{}", config.heap_bytes)
-        ));
+        let trigger = if config.min_heap_bytes != 0 {
+            // `Collection::create_gc_trigger` builds the policy from these.
+            let page = mmtk::util::constants::BYTES_IN_PAGE;
+            let max_pages = config.heap_bytes / page;
+            let min_pages = (config.min_heap_bytes / page).clamp(1, max_pages);
+            assert!(GROWING_HEAP_BOUNDS.set((min_pages, max_pages)).is_ok());
+            "Delegated".to_owned()
+        } else {
+            format!("FixedHeapSize:{}", config.heap_bytes)
+        };
+        assert!(builder.set_option("gc_trigger", &trigger));
+        if config.nursery_bytes != 0 {
+            assert!(builder.set_option(
+                "nursery",
+                &format!("Bounded:{},{}", (2usize << 20).min(config.nursery_bytes), config.nursery_bytes)
+            ));
+        }
         let layout = heap_layout(config.heap_bytes);
         if std::env::var_os("NAPALM_GC_LAYOUT_TRACE").is_some() {
             match &layout {
@@ -918,6 +948,22 @@ fn sweep_ids(ids: &mut Vec<u32>, survivors: Option<&mut Vec<u32>>, sweeper: &IdS
 /// it exists). Root providers use it to scope per-epoch state.
 pub fn collection_epoch() -> u64 {
     GC.get().map_or(0, |collector| collector.collection_count())
+}
+
+/// Whether the collection in progress is a nursery collection. Only valid
+/// while one is running (root providers, weak processing).
+pub fn current_collection_is_nursery() -> bool {
+    gc().mmtk.get_plan().generational().is_some_and(|plan| plan.is_current_gc_nursery())
+}
+
+/// Set while `GrowingHeap` is settled: collections are then a full heap
+/// apart, so a store into a mature object logs the object itself (see
+/// `Heap::logs_owner`).
+static SETTLED_HEAP: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub fn settled_heap() -> bool {
+    SETTLED_HEAP.load(Ordering::Relaxed)
 }
 
 fn gc() -> &'static Collector {
@@ -2014,7 +2060,12 @@ impl vm::Scanning<Binding> for Scanning {
             if !gc().mmtk.get_plan().generational().unwrap().is_current_gc_nursery() {
                 sweep_ids(&mut mature, None, sweeper);
             }
-            sweep_ids(&mut gc().swept_ids.lock(), Some(&mut mature), sweeper);
+            let mut young = gc().swept_ids.lock();
+            let (allocated, mature_before) = (young.len(), mature.len());
+            sweep_ids(&mut young, Some(&mut mature), sweeper);
+            // Ids left in the young list were reserved but not published yet.
+            gc().counters.last_young.store(allocated - young.len(), Ordering::Relaxed);
+            gc().counters.last_survivors.store(mature.len() - mature_before, Ordering::Relaxed);
         }
         gc().weak.lock().retain(|weak| {
             if let Some(cell) = weak.upgrade() {
@@ -2046,7 +2097,199 @@ unsafe fn record_from_token(token: VMMutatorThread) -> &'static ThreadRecord {
     unsafe { &*token.0.0.to_address().to_ptr::<ThreadRecord>() }
 }
 
+/// `(min, max)` pages of the growing heap, set before MMTk starts.
+static GROWING_HEAP_BOUNDS: OnceLock<(usize, usize)> = OnceLock::new();
+
+/// Heap sizing for `Config::min_heap_bytes != 0`.
+///
+/// A collection that finds its nursery mostly alive costs time the program
+/// would not have spent with a heap large enough never to collect: tracing an
+/// object costs about a fifth of creating it, and copying it four times that.
+/// A collection that finds it mostly dead costs almost nothing, and lets the
+/// same memory be reused. So the policy collects early and often only while
+/// that is free, and otherwise behaves like the fixed heap it replaces:
+///
+/// - **Probe.** The first collection comes after `PROBE_BYTES` and marks in
+///   place. What it finds decides the mode.
+/// - **Small.** While less than 1/16 of the nursery survives, the nursery
+///   stays small: it doubles from the probe size up to `min_pages`, and the
+///   heap limit is what survived plus that nursery. A program that mostly
+///   produces garbage then runs in a few tens of megabytes.
+/// - **Settled.** As soon as more survives, the limit becomes `settled_pages`
+///   (the former fixed heap) and nothing is collected until it is full, as
+///   before. The limit grows only when a full collection leaves the heap
+///   more than three quarters live, to twice the live size: where the fixed
+///   heap ran out. A collection there that finds less than 1/64 alive returns
+///   to the small mode, twice at most.
+struct GrowingHeap {
+    /// Nursery of the small mode once it has grown.
+    min_pages: usize,
+    /// Heap of the settled mode until the live heap outgrows it.
+    settled_pages: usize,
+    max_pages: usize,
+    /// Heap limit MMTk sees.
+    current_pages: AtomicUsize,
+    mode: std::sync::atomic::AtomicU8,
+    /// Nursery of the small mode.
+    nursery_pages: AtomicUsize,
+    /// Small mode: reserved pages at which the next collection is a full one.
+    full_threshold: AtomicUsize,
+    /// Settled mode: the limit set by the last full collection.
+    settled_limit: AtomicUsize,
+    /// Returns from the settled to the small mode so far.
+    returns: std::sync::atomic::AtomicU8,
+    /// Reserved pages when the last collection ended.
+    end_reserved: AtomicUsize,
+    /// Pages of allocation requests that failed and started the collection.
+    pending_pages: AtomicUsize,
+}
+
+const HEAP_PROBE: u8 = 0;
+const HEAP_SMALL: u8 = 1;
+const HEAP_SETTLED: u8 = 2;
+
+/// Allocation before the first collection (the probe).
+const PROBE_BYTES: usize = 4 << 20;
+/// Heap of the settled mode: the fixed heap this policy replaces.
+const SETTLED_HEAP_BYTES: usize = 256 << 20;
+/// A collection of fewer young objects says nothing about the program
+/// (explicit `System.gc()` calls, external-memory collections).
+const MIN_SURVIVAL_SAMPLE: usize = 8 << 10;
+/// The settled mode returns to the small one at most this many times: a
+/// program that keeps alternating would pay a costly small collection each time.
+const MAX_MODE_RETURNS: u8 = 2;
+
+impl GrowingHeap {
+    fn new(min_pages: usize, max_pages: usize) -> Self {
+        let page = mmtk::util::constants::BYTES_IN_PAGE;
+        let probe_pages = (PROBE_BYTES / page).min(min_pages);
+        let settled_pages = (SETTLED_HEAP_BYTES / page).clamp(min_pages, max_pages);
+        Self {
+            min_pages,
+            settled_pages,
+            max_pages,
+            current_pages: AtomicUsize::new(probe_pages),
+            mode: std::sync::atomic::AtomicU8::new(HEAP_PROBE),
+            nursery_pages: AtomicUsize::new(probe_pages),
+            full_threshold: AtomicUsize::new(min_pages.saturating_mul(4).min(max_pages)),
+            settled_limit: AtomicUsize::new(settled_pages),
+            returns: std::sync::atomic::AtomicU8::new(0),
+            end_reserved: AtomicUsize::new(0),
+            pending_pages: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl mmtk::util::heap::GCTriggerPolicy<Binding> for GrowingHeap {
+    fn on_pending_allocation(&self, pages: usize) {
+        self.pending_pages.fetch_add(pages, Ordering::Relaxed);
+    }
+
+    fn on_gc_end(&self, mmtk: &'static MMTK<Binding>) {
+        let pending = self.pending_pages.swap(0, Ordering::Relaxed);
+        let plan = mmtk.get_plan();
+        let reserved = plan.get_reserved_pages();
+        self.end_reserved.store(reserved, Ordering::Relaxed);
+        let full = !plan.generational().is_some_and(|plan| plan.is_current_gc_nursery());
+
+        // What this collection found: objects allocated since the previous
+        // one, and how many of them are still alive.
+        let counters = &gc().counters;
+        let young = counters.last_young.load(Ordering::Relaxed);
+        let survived = counters.last_survivors.load(Ordering::Relaxed);
+        let mut mode = self.mode.load(Ordering::Relaxed);
+        if young >= MIN_SURVIVAL_SAMPLE {
+            if mode != HEAP_SETTLED {
+                if survived > young / 16 {
+                    mode = HEAP_SETTLED;
+                } else {
+                    mode = HEAP_SMALL;
+                    let nursery = self.nursery_pages.load(Ordering::Relaxed).saturating_mul(2).min(self.min_pages);
+                    self.nursery_pages.store(nursery, Ordering::Relaxed);
+                }
+            } else if survived < young / 64 && self.returns.load(Ordering::Relaxed) < MAX_MODE_RETURNS {
+                self.returns.fetch_add(1, Ordering::Relaxed);
+                mode = HEAP_SMALL;
+                self.nursery_pages.store(self.min_pages, Ordering::Relaxed);
+            }
+            self.mode.store(mode, Ordering::Relaxed);
+            SETTLED_HEAP.store(mode == HEAP_SETTLED, Ordering::Relaxed);
+        }
+
+        if full {
+            // Small mode: the program may promote as much as survived (and
+            // some more while the heap is small) before the heap is traced
+            // again. Settled mode: the fixed heap, until the live heap fills
+            // three quarters of it.
+            let threshold = reserved
+                .saturating_mul(2)
+                .saturating_add(reserved.min(self.min_pages.saturating_mul(2)))
+                .max(self.min_pages.saturating_mul(4));
+            self.full_threshold.store(threshold.min(self.max_pages), Ordering::Relaxed);
+            let settled = if reserved > self.settled_pages / 4 * 3 {
+                reserved.saturating_mul(2)
+            } else {
+                self.settled_pages
+            };
+            self.settled_limit.store(settled.min(self.max_pages), Ordering::Relaxed);
+        }
+
+        let limit = if mode == HEAP_SETTLED {
+            self.settled_limit.load(Ordering::Relaxed).max(reserved.saturating_add(pending))
+        } else {
+            reserved.saturating_add(self.nursery_pages.load(Ordering::Relaxed).max(pending))
+        };
+        self.current_pages.store(limit.min(self.max_pages), Ordering::Relaxed);
+    }
+
+    fn next_gc_full_heap(&self, _mmtk: &'static MMTK<Binding>) -> Option<bool> {
+        // Settled: the plan's own rule, as with the fixed heap (a full
+        // collection when less than a minimum nursery is left).
+        if self.mode.load(Ordering::Relaxed) == HEAP_SETTLED {
+            return None;
+        }
+        Some(self.end_reserved.load(Ordering::Relaxed) >= self.full_threshold.load(Ordering::Relaxed))
+    }
+
+    fn nursery_copy(&self) -> bool {
+        // The probe may find everything alive: mark in place. Small
+        // nurseries have few survivors, which copying compacts for free;
+        // settled ones copy as they always did.
+        self.mode.load(Ordering::Relaxed) != HEAP_PROBE
+    }
+
+    fn is_gc_required(
+        &self,
+        space_full: bool,
+        space: Option<mmtk::util::heap::SpaceStats<Binding>>,
+        plan: &dyn mmtk::Plan<VM = Binding>,
+    ) -> bool {
+        plan.collection_required(space_full, space)
+    }
+
+    fn is_heap_full(&self, plan: &dyn mmtk::Plan<VM = Binding>) -> bool {
+        plan.get_reserved_pages() > self.current_pages.load(Ordering::Relaxed)
+    }
+
+    fn get_current_heap_size_in_pages(&self) -> usize {
+        self.current_pages.load(Ordering::Relaxed)
+    }
+
+    fn get_max_heap_size_in_pages(&self) -> usize {
+        self.max_pages
+    }
+
+    fn can_heap_size_grow(&self) -> bool {
+        self.current_pages.load(Ordering::Relaxed) < self.max_pages
+    }
+}
+
 impl vm::Collection<Binding> for Collection {
+    fn create_gc_trigger() -> Box<dyn mmtk::util::heap::GCTriggerPolicy<Binding>> {
+        let &(min_pages, max_pages) = GROWING_HEAP_BOUNDS.get().expect("growing heap bounds are set before MMTk starts");
+        Box::new(GrowingHeap::new(min_pages, max_pages))
+    }
+
     fn stop_all_mutators<F>(_tls: VMWorkerThread, mut visitor: F)
     where
         F: FnMut(&'static mut mmtk::Mutator<Binding>),

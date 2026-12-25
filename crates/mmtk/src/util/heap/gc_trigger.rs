@@ -395,6 +395,20 @@ pub trait GCTriggerPolicy<VM: VMBinding>: Sync + Send {
     /// Inform the triggering policy that a GC cycle ends. See [`Self::on_gc_start`] for what
     /// a GC cycle is. This is only called once per GC cycle, for the last pause in the cycle.
     fn on_gc_end(&self, _mmtk: &'static MMTK<VM>) {}
+    /// Asked by generational plans at the end of a GC, after [`Self::on_gc_end`]: must the next
+    /// collection be a full-heap one?  `None` leaves the decision to the plan, which asks for a
+    /// full-heap collection when the room left in the heap is smaller than the minimum nursery.
+    /// A policy that sizes the nursery itself decides here instead.
+    fn next_gc_full_heap(&self, _mmtk: &'static MMTK<VM>) -> Option<bool> {
+        None
+    }
+    /// Asked by StickyImmix when a nursery collection starts: may it copy the survivors?
+    /// Copying compacts them, which is what a nursery with few survivors wants.  Marking them in
+    /// place costs about a quarter per object, which is what a policy that expects most of the
+    /// nursery to survive wants.
+    fn nursery_copy(&self) -> bool {
+        true
+    }
     /// Inform the triggering policy that a pause starts. For a concurrent GC, this is called once
     /// for every STW pause in a GC cycle, not just once per cycle. See
     /// [`Self::on_gc_start`] for the hook that is only called once per GC cycle.

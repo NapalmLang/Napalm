@@ -41,10 +41,14 @@ impl Optimize<'_> {
         f.verify()?;
         // Passes only see reachable blocks; drop the others up front.
         compact(f);
-        let mut analyses = Analyses::default();
+        let mut analyses = Analyses::in_stage();
+        // Each pass allocates in this arena, which is reclaimed when the pass
+        // ends; cached analyses live in the stage arena (see `Analyses::cfg`).
+        let mut steps = crate::napalm_arena::StepArena::new();
         let profile = std::env::var_os("NAPALM_JIT_PASS_EVENTS").is_some();
         let verify = self.verify_each || verify_env();
         let mut run_pass = |pass: &dyn LirOptimization, f: &mut Function, analyses: &mut Analyses| -> Result<bool, String> {
+            let _step = steps.enter();
             let started = std::time::Instant::now();
             let changed = pass.run(f, analyses);
             if changed && pass.invalidates_cfg() {
@@ -91,11 +95,25 @@ fn verify_env() -> bool {
 #[derive(Default)]
 pub struct Analyses {
     cfg: Option<Cfg>,
+    /// Arena the cached analyses are built in: they outlive the pass that
+    /// first asks for them, whose own scratch arena is reclaimed when it ends.
+    home: Option<std::rc::Rc<bumpalo::Bump>>,
 }
 
 impl Analyses {
+    /// Analyses cached in the scratch arena that is current now.
+    pub fn in_stage() -> Self {
+        Self { cfg: None, home: Some(crate::napalm_arena::bump()) }
+    }
+
     pub fn cfg(&mut self, f: &Function) -> &Cfg {
-        self.cfg.get_or_insert_with(|| Cfg::new(f))
+        if self.cfg.is_none() {
+            self.cfg = Some(match &self.home {
+                Some(home) => crate::napalm_arena::with_arena(home, || Cfg::new(f)),
+                None => Cfg::new(f),
+            });
+        }
+        self.cfg.as_ref().unwrap()
     }
     pub fn invalidate(&mut self) { self.cfg = None; }
 }

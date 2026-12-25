@@ -410,7 +410,7 @@ impl Interpreter<'_> {
             if mask == 0 {
                 #[cfg(feature = "opcode-profile")]
                 self.record_opcode_profile(pc);
-                unsafe { handler(self, op) };
+                unsafe { self.call_handler(handler, op) };
                 continue;
             }
             if !unsafe { self.shared_enter_op(op, mask) } {
@@ -418,7 +418,7 @@ impl Interpreter<'_> {
             }
             #[cfg(feature = "opcode-profile")]
             self.record_opcode_profile(pc);
-            unsafe { handler(self, op) };
+            unsafe { self.call_handler(handler, op) };
             if self.shared_op_active {
                 unsafe { self.shared_exit_op() };
             }

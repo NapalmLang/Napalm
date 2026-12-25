@@ -19,16 +19,15 @@ impl OSMemory for MacOS {
         strategy: MmapStrategy,
         annotation: &MmapAnnotation<'_>,
     ) -> MmapResult<Address> {
-        let addr = unix_common::mmap(start, size, strategy, annotation)?;
-
         // Annotation is ignored on macOS
         // Huge page is ignored on macOS
 
-        // Zero memory if we actually reserve the memory
-        if strategy.reserve {
-            crate::util::memory::zero(start, size);
-        }
-        Ok(addr)
+        // Every call creates a fresh anonymous mapping (MAP_FIXED replaces
+        // whatever was there), and the kernel hands those pages out zero-filled
+        // on first touch. Zeroing them here as well would touch, and therefore
+        // commit, the whole range up front: tens of megabytes of side metadata
+        // and heap that a small program never uses.
+        unix_common::mmap(start, size, strategy, annotation)
     }
 
     fn dzmmap_anywhere(
@@ -37,6 +36,11 @@ impl OSMemory for MacOS {
         strategy: MmapStrategy,
         annotation: &MmapAnnotation<'_>,
     ) -> MmapResult<Address> {
+        if matches!(strategy.prot, MmapProtection::NoAccess) && !strategy.reserve {
+            if let Some(start) = reserve_address_range(size, align) {
+                return Ok(start);
+            }
+        }
         unix_common::mmap_anywhere(size, align, strategy, annotation)
     }
 
@@ -47,11 +51,8 @@ impl OSMemory for MacOS {
         strategy: MmapStrategy,
         annotation: &MmapAnnotation<'_>,
     ) -> MmapResult<Address> {
-        let addr = unix_common::mmap_preferred(start, size, align, strategy, annotation)?;
-        if strategy.reserve {
-            crate::util::memory::zero(addr, size);
-        }
-        Ok(addr)
+        // Fresh anonymous memory is already zero-filled (see `dzmmap`).
+        unix_common::mmap_preferred(start, size, align, strategy, annotation)
     }
 
     fn munmap(start: Address, size: usize) -> Result<()> {
@@ -69,6 +70,40 @@ impl OSMemory for MacOS {
     fn panic_if_unmapped(_start: Address, _size: usize) {
         // Unimplemented for now
     }
+}
+
+/// Reserve `size` bytes of address space, aligned to `align`, without access.
+///
+/// A quarantine only keeps other mappings out of a range; MMTk maps the parts
+/// it uses later with `MAP_FIXED`, which replaces the reservation piece by
+/// piece.  The side metadata quarantine is about 20 TiB, and `mmap` makes the
+/// kernel walk that whole range, when the mapping is created and again when
+/// the process exits: around 30 ms per process, more than the rest of a small
+/// program.  An entry whose *maximum* protection is "none" can never be
+/// accessed, so the kernel has nothing to walk and both steps are free.  The
+/// kernel also aligns the range itself, so there is no padding to trim.
+fn reserve_address_range(size: usize, align: usize) -> Option<Address> {
+    debug_assert!(align.is_power_of_two());
+    let mut address: libc::mach_vm_address_t = 0;
+    let result = unsafe {
+        libc::mach_vm_map(
+            libc::mach_task_self(),
+            &mut address,
+            size as libc::mach_vm_size_t,
+            (align - 1) as libc::mach_vm_offset_t,
+            libc::VM_FLAGS_ANYWHERE,
+            0, // MEMORY_OBJECT_NULL: anonymous memory
+            0,
+            0, // do not copy
+            libc::VM_PROT_NONE,
+            libc::VM_PROT_NONE,
+            libc::VM_INHERIT_COPY as libc::vm_inherit_t,
+        )
+    };
+    if result != libc::KERN_SUCCESS || address == 0 {
+        return None;
+    }
+    Some(unsafe { Address::from_usize(address as usize) })
 }
 
 impl MmapStrategy {

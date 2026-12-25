@@ -38,6 +38,9 @@ pub struct StickyImmix<VM: VMBinding> {
     immix: immix::Immix<VM>,
     gc_full_heap: AtomicBool,
     next_gc_full_heap: AtomicBool,
+    /// Whether the current nursery collection copies survivors: the space allows it and the
+    /// trigger policy asked for it (`GCTriggerPolicy::nursery_copy`). Fixed for a whole GC.
+    nursery_copy: AtomicBool,
     full_heap_gc_count: Arc<Mutex<EventCounter>>,
 }
 
@@ -94,6 +97,9 @@ impl<VM: VMBinding> Plan for StickyImmix<VM> {
         probe!(mmtk, gen_full_heap, is_full_heap);
 
         if !is_full_heap {
+            let copy = self.immix.immix_space.prefer_copy_on_nursery_gc()
+                && self.base().gc_trigger.policy.nursery_copy();
+            self.nursery_copy.store(copy, Ordering::Relaxed);
             info!("Nursery GC");
             // nursery GC -- we schedule it
             scheduler.schedule_common_work::<StickyImmixNurseryGCWorkContext<VM>>(self);
@@ -160,8 +166,15 @@ impl<VM: VMBinding> Plan for StickyImmix<VM> {
         mmtk: &'static MMTK<VM>,
         tls: crate::util::opaque_pointer::VMWorkerThread,
     ) {
-        let next_gc_full_heap =
-            crate::plan::generational::global::CommonGenPlan::should_next_gc_be_full_heap(self);
+        // Let the trigger resize the heap first: whether the next collection
+        // must be a full one depends on the room left in the heap it will run
+        // in. Decided against the old limit, a heap that has just been grown
+        // after a full collection still asked for another full collection.
+        mmtk.gc_trigger.policy.on_gc_end(mmtk);
+
+        let next_gc_full_heap = mmtk.gc_trigger.policy.next_gc_full_heap(mmtk).unwrap_or_else(|| {
+            crate::plan::generational::global::CommonGenPlan::should_next_gc_be_full_heap(self)
+        });
         self.next_gc_full_heap
             .store(next_gc_full_heap, Ordering::Relaxed);
 
@@ -170,8 +183,6 @@ impl<VM: VMBinding> Plan for StickyImmix<VM> {
             .set_last_gc_was_defrag(was_defrag, Ordering::Relaxed);
 
         self.immix.common.on_pause_end(tls);
-
-        mmtk.gc_trigger.policy.on_gc_end(mmtk);
     }
 
     fn collection_required(&self, space_full: bool, space: Option<SpaceStats<Self::VM>>) -> bool {
@@ -192,7 +203,7 @@ impl<VM: VMBinding> Plan for StickyImmix<VM> {
 
     fn current_gc_may_move_object(&self) -> bool {
         if self.is_current_gc_nursery() {
-            self.get_immix_space().prefer_copy_on_nursery_gc()
+            self.nursery_copy.load(Ordering::Relaxed)
         } else {
             self.get_immix_space().in_defrag()
         }
@@ -291,7 +302,7 @@ impl<VM: VMBinding> crate::plan::generational::global::GenerationalPlanExt<VM> f
                     self.immix
                         .immix_space
                         .trace_object_without_moving(queue, object)
-                } else if self.immix.immix_space.prefer_copy_on_nursery_gc() {
+                } else if self.nursery_copy.load(Ordering::Relaxed) {
                     let ret = self.immix.immix_space.trace_object_with_opportunistic_copy(
                         queue,
                         object,
@@ -360,6 +371,7 @@ impl<VM: VMBinding> StickyImmix<VM> {
             immix,
             gc_full_heap: AtomicBool::new(false),
             next_gc_full_heap: AtomicBool::new(false),
+            nursery_copy: AtomicBool::new(true),
             full_heap_gc_count,
         }
     }

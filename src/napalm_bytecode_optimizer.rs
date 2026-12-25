@@ -102,7 +102,10 @@ impl Optimize {
         }
         let input_words = work.functions.iter().map(|f| f.chunk.code.len()).sum::<usize>();
         let mut passes_changed = 0;
+        // Each pass allocates in this arena, reclaimed when the pass ends.
+        let mut steps = crate::napalm_arena::StepArena::new();
         for pass in &mut self.passes {
+            let _step = steps.enter();
             let changed = pass.optimize(&mut work)?;
             if changed { passes_changed += 1; }
             if self.verify_after_each_pass {

@@ -615,15 +615,28 @@ impl Heap {
     }
 }
 
-pub(super) unsafe fn h_bind_interface(vm: &mut Interpreter, ptr: *const PreparedOp) {
+pub(super) unsafe extern "rust-preserve-none" fn h_bind_interface(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
-    let expected = vm.program.functions[vm.current_function_index()]
-        .chunk
-        .type_guards[op.x as usize]
-        .expected
-        .clone();
-    let value = Value::from_word(unsafe { vm.reg(op.b) });
-    match vm.heap.bind_contract(value, &expected) {
+    // The program outlives the VM: borrow the contract instead of cloning it
+    // (a deep copy for structural types) on every binding.
+    let program = vm.program;
+    let expected = &program.functions[vm.current_function_index()].chunk.type_guards[op.x as usize].expected;
+    let value = Value::from_word(unsafe { rget(regs, op.b) });
+    // A scalar contract installs nothing: it only tests the value. A mismatch
+    // reports its error through the general path below.
+    let scalar = match expected {
+        Type::Top => true,
+        Type::Num => value.is_num(),
+        Type::Bool => value.is_bool(),
+        Type::Null => value.is_null(),
+        Type::String => matches!(vm.heap.get(value), Some(HeapObject::String(_))),
+        _ => false,
+    };
+    if likely(scalar) {
+        unsafe { rset(regs, op.a, value.word()) };
+        dispatch_fast!(vm, op.next, regs, handlers, ops)
+    }
+    match vm.heap.bind_contract(value, expected) {
         Ok(()) => unsafe {
             vm.set_reg(op.a, value.word());
             vm.advance(op)

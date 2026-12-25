@@ -20,7 +20,7 @@ class EntryBench {
 
 EntryBench.run(1000)
 var t0 = performance.now();     // 1) start
-let checksum = EntryBench.run(1000000)
+let checksum = EntryBench.run(100000000)
 var t1 = performance.now();     // 2) end
 var elapsed = t1 - t0
 var secs = elapsed / 1000;           // 3) milliseconds to seconds

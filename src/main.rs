@@ -46,6 +46,7 @@
 #![feature(btreemap_alloc)]
 
 #![feature(explicit_tail_calls)]
+#![feature(rust_preserve_none_cc)]
 
 pub mod napalm_arena;
 pub mod napalm_builtin;
@@ -208,6 +209,10 @@ fn run() -> u8 {
     // Module graph: resolve -> parse -> lower every statically named module.
     // -------------------------------------------------------------------------
 
+    // The VM runs from the bytecode alone. The HIR and the parsed module graph
+    // live in this block, so they are freed before execution starts instead of
+    // staying allocated for the whole run.
+    let (bytecode, entry, module_name, builtin_manifest) = {
     let mut hir = Program::new();
     let builtin_manifest = napalm_builtin::install_hir_builtins(&mut hir);
     let modules = match napalm_modules::compile_module_graph(&mut hir, &source_path) {
@@ -248,6 +253,8 @@ fn run() -> u8 {
             return EXIT_COMPILE_ERROR;
         }
     };
+    (bytecode, lowered_module.entry, module_name, builtin_manifest)
+    };
 
     // -------------------------------------------------------------------------
     // Build pipeline output: serialize instead of initializing the VM.
@@ -255,7 +262,7 @@ fn run() -> u8 {
         let artifact = match napalm_burning::write_build(
             &source_path,
             &bytecode,
-            lowered_module.entry,
+            entry,
             &module_name,
             &builtin_manifest,
         ) {
@@ -278,7 +285,7 @@ fn run() -> u8 {
         return write_standalone(&source_path, &bytes);
     }
 
-    execute_program(&bytecode, lowered_module.entry, &module_name, &builtin_manifest)
+    execute_program(&bytecode, entry, &module_name, &builtin_manifest)
 }
 
 /// Run the artifact embedded in this executable by `--compile`.
@@ -354,6 +361,7 @@ fn execute_program(
         interpreter.set_jit_options(None);
     }
 
+    release_startup_memory();
     let execution = interpreter.run_module(entry);
 
     if env::var_os("NAPALM_JIT_STATS").is_some() || env::var_os("NAPALM_JIT_STATS").is_some() {
@@ -380,6 +388,17 @@ fn execute_program(
             EXIT_RUNTIME_ERROR
         }
     }
+}
+
+/// Return the memory freed by compilation and VM preparation to the system.
+/// The allocator keeps freed pages committed until later allocations give it
+/// a reason to purge them, which a program that allocates little never does:
+/// the compiler's peak would otherwise stay in the footprint of the whole run.
+fn release_startup_memory() {
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    unsafe { mi_collect(true) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

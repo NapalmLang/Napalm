@@ -3839,8 +3839,14 @@ fn encode_inline_heap_data(object_address: usize, data_address: usize) -> usize 
     offset | crate::napalm_tracing_jit::TRACE_HEAP_DATA_RELATIVE_BIT
 }
 
+/// Chunk directory of the process-wide handle table (`handles()`). A static,
+/// so resolving a handle starts from a link-time address instead of loading
+/// the table and then its directory; untouched parts stay unmapped zero pages.
+static HANDLE_CHUNKS: [AtomicPtr<HandleEntry>; MAX_HANDLE_CHUNKS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_HANDLE_CHUNKS];
+
 struct HandleTable {
-    chunks: Box<[AtomicPtr<HandleEntry>]>,
+    chunks: &'static [AtomicPtr<HandleEntry>; MAX_HANDLE_CHUNKS],
     /// Monotonic generation sidecar for each stable handle. A handle can be
     /// recycled after GC; dependency graphs use (handle, generation) so stale
     /// reactive edges can never alias a newly allocated object.
@@ -3857,12 +3863,40 @@ struct HandleTable {
 }
 
 impl HandleTable {
+    /// The process-wide table, over the static directory.
+    fn global() -> Self {
+        Self::over(&HANDLE_CHUNKS)
+    }
+
+    /// A private table with its own directory (unit tests).
+    #[cfg(test)]
     fn new() -> Self {
+        let chunks: Box<[AtomicPtr<HandleEntry>; MAX_HANDLE_CHUNKS]> = (0..MAX_HANDLE_CHUNKS)
+            .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self::over(Box::leak(chunks))
+    }
+
+    /// Directory every lookup indexes. Outside unit tests there is exactly one
+    /// table, so its directory is named statically.
+    #[inline(always)]
+    fn directory(&self) -> &'static [AtomicPtr<HandleEntry>; MAX_HANDLE_CHUNKS] {
+        #[cfg(not(test))]
+        {
+            &HANDLE_CHUNKS
+        }
+        #[cfg(test)]
+        {
+            self.chunks
+        }
+    }
+
+    fn over(chunks: &'static [AtomicPtr<HandleEntry>; MAX_HANDLE_CHUNKS]) -> Self {
         Self {
-            chunks: (0..MAX_HANDLE_CHUNKS)
-                .map(|_| AtomicPtr::new(std::ptr::null_mut()))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+            chunks,
             generation_chunks: (0..MAX_HANDLE_CHUNKS)
                 .map(|_| AtomicPtr::new(std::ptr::null_mut()))
                 .collect::<Vec<_>>()
@@ -3907,7 +3941,7 @@ impl HandleTable {
     #[cold]
     fn install_chunk(&self, chunk_index: usize) -> *mut HandleEntry {
         let _guard = self.install_lock.lock();
-        let mut current = self.chunks[chunk_index].load(Ordering::Acquire);
+        let mut current = self.directory()[chunk_index].load(Ordering::Acquire);
         if current.is_null() {
             // A fresh entry (`HandleEntry::new(FREE_HANDLE_NONE)`) is all zero
             // bits, so a zeroed allocation is a fully initialized chunk. The
@@ -3915,7 +3949,7 @@ impl HandleTable {
             // memsetting ~56 KiB per 1024 handles (13% of allocation loops).
             debug_assert!(handle_entry_is_zero(&HandleEntry::new(FREE_HANDLE_NONE)));
             current = Self::zeroed_chunk::<HandleEntry>();
-            self.chunks[chunk_index].store(current, Ordering::Release);
+            self.directory()[chunk_index].store(current, Ordering::Release);
         }
         let generation = self.generation_chunks[chunk_index].load(Ordering::Acquire);
         if generation.is_null() {
@@ -3941,7 +3975,7 @@ impl HandleTable {
     fn entry(&self, handle: u32) -> &'static HandleEntry {
         let chunk_index = (handle >> HANDLE_CHUNK_BITS) as usize;
         assert!(chunk_index < MAX_HANDLE_CHUNKS, "Napalm heap handle space exhausted");
-        let mut chunk = self.chunks[chunk_index].load(Ordering::Acquire);
+        let mut chunk = self.directory()[chunk_index].load(Ordering::Acquire);
         if unlikely(chunk.is_null()) {
             chunk = self.install_chunk(chunk_index);
         }
@@ -3982,7 +4016,7 @@ impl HandleTable {
         if unlikely(chunk_index >= MAX_HANDLE_CHUNKS) {
             return None;
         }
-        let chunk = self.chunks[chunk_index].load(Ordering::Acquire);
+        let chunk = self.directory()[chunk_index].load(Ordering::Acquire);
         if unlikely(chunk.is_null()) {
             return None;
         }
@@ -3998,7 +4032,7 @@ impl HandleTable {
         if chunk_index >= MAX_HANDLE_CHUNKS {
             return;
         }
-        let chunk = self.chunks[chunk_index].load(Ordering::Relaxed);
+        let chunk = self.directory()[chunk_index].load(Ordering::Relaxed);
         if chunk.is_null() {
             return;
         }
@@ -4389,7 +4423,7 @@ fn resolve_handle_address(handle: u32) -> usize {
 
 #[inline(always)]
 fn handles() -> &'static HandleTable {
-    HANDLE_TABLE.get_or_init(HandleTable::new)
+    HANDLE_TABLE.get_or_init(HandleTable::global)
 }
 
 #[repr(C)]
@@ -4951,6 +4985,14 @@ unsafe impl GcRootProvider for RememberedHandles {
         if remembered.is_empty() || self.epoch.load(Ordering::Relaxed) != crate::napalm_gc::collection_epoch() {
             return;
         }
+        // The set stands in for the mature objects a nursery collection does
+        // not trace. A full collection traces them, and finds these values
+        // through their owners if the owners are alive: as roots they would
+        // keep every remembered value alive (and copied) whatever happened to
+        // its owner, the VM's final collection included.
+        if !crate::napalm_gc::current_collection_is_nursery() {
+            return;
+        }
         for &handle in remembered {
             if let Some(slot) = handles().gc_slot(handle) {
                 visitor.slot(slot);
@@ -5218,6 +5260,8 @@ fn napalm_gc_config() -> GcConfig {
     config.workers = setting("NAPALM_GC_WORKERS", config.workers);
     config.external_gc_threshold = megabytes("NAPALM_GC_EXTERNAL_MB", config.external_gc_threshold);
     config.sweep_threads = setting("NAPALM_GC_SWEEP_THREADS", config.sweep_threads);
+    config.nursery_bytes = megabytes("NAPALM_GC_NURSERY_MB", config.nursery_bytes);
+    config.min_heap_bytes = megabytes("NAPALM_GC_MIN_HEAP_MB", config.min_heap_bytes);
     assert!(config.heap_bytes >= 8 << 20, "NAPALM_GC_HEAP_MB must be at least 8");
     assert!(config.workers > 0, "NAPALM_GC_WORKERS must be at least 1");
     assert!(config.sweep_threads > 0, "NAPALM_GC_SWEEP_THREADS must be at least 1");
@@ -6315,8 +6359,8 @@ impl Heap {
     /// Barrier for storing `value` into `owner`. A young (or already logged)
     /// owner needs nothing; a mature `value` cannot be reclaimed by a nursery
     /// collection, so it needs nothing either. Only a young value stored into a
-    /// mature owner must be found by the next nursery GC: record the value's
-    /// handle instead of logging (and later rescanning) the whole owner.
+    /// mature owner must be found by the next nursery GC: either the owner is
+    /// logged, or the value's handle is recorded (see `logs_owner`).
     #[inline(always)]
     fn remember_if_reference(&mut self, owner: Value, value: Value) {
         if !value.is_heap() { return; }
@@ -6333,6 +6377,10 @@ impl Heap {
         if !unsafe { self.mutator.is_unlogged(owner_object) } {
             return;
         }
+        if self.logs_owner(owner_object) {
+            unsafe { self.mutator.probable_write(owner_object) };
+            return;
+        }
         let Some(value_object) = self.handle_table.resolve(value_handle) else {
             // Unpublished/unknown target: keep the conservative owner barrier.
             unsafe { self.mutator.probable_write(owner_object) };
@@ -6342,6 +6390,26 @@ impl Heap {
             return;
         }
         self.remember_handle(value_handle);
+    }
+
+    /// How a store into the mature `owner` is recorded for the next nursery
+    /// collection. Logging the owner is exact and costs nothing on its later
+    /// stores, but the collection rescans the whole owner. Remembering the
+    /// stored value costs something on every store and keeps the value alive
+    /// through that collection even if it is overwritten, but nothing is
+    /// rescanned. So the owner is logged when rescanning it is cheap: it is
+    /// small, or the heap is settled and collections are a full heap apart.
+    #[inline(always)]
+    fn logs_owner(&self, owner: GcObject) -> bool {
+        const SMALL_OWNER_SLOTS: usize = 1024;
+        if crate::napalm_gc::settled_heap() {
+            return true;
+        }
+        match &unsafe { managed_object(owner) }.object {
+            HeapObject::List(values) => values.len() <= SMALL_OWNER_SLOTS,
+            HeapObject::Map(map) => map.len() <= SMALL_OWNER_SLOTS,
+            _ => true,
+        }
     }
 
     #[cold]
@@ -7505,7 +7573,36 @@ pub enum ExecutionResult {
 // Prepared / threaded bytecode
 // =============================================================================
 
-type Handler = unsafe fn(&mut Interpreter, *const PreparedOp);
+/// A prepared-op handler. Besides the VM and its op, every handler receives
+/// the execution state the dispatch tail needs, so a chain of simple handlers
+/// keeps it in machine registers instead of reloading it from the VM:
+///
+/// - `regs`: the current frame's GPR window (`Interpreter::hot_registers`);
+/// - `handlers`: the handler table to continue in. It is the current
+///   function's table (`hot_handlers`), or the stop table when the caller
+///   wants exactly one operation executed (see `dispatch_fast!`);
+/// - `ops`: the current function's prepared ops (`hot_ops`).
+///
+/// The three are valid on entry and stay valid until the handler changes the
+/// frame stack, switches fibers or stops running; a handler that may have done
+/// any of that ends in `dispatch_next!`, which reloads them from the VM.
+///
+/// `rust-preserve-none` passes the arguments in registers that survive calls
+/// and makes the handler save nothing for its caller, so a handler that calls
+/// a slow path only spills its frame record.
+type Handler = unsafe extern "rust-preserve-none" fn(
+    &mut Interpreter,
+    *const PreparedOp,
+    *mut RegisterWord,
+    *const HandlerSlot,
+    *const PreparedOp,
+);
+
+/// One entry of a handler table. A `Handler` cannot name itself in its own
+/// signature, so the table parameter is a pointer to this transparent wrapper.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct HandlerSlot(Handler);
 
 /// Threaded dispatch: the tail of a hot handler. While `dispatch_loop` owns
 /// the quantum (`DispatchGate::chain`) and the VM is still running, tail-call the
@@ -7527,14 +7624,140 @@ macro_rules! dispatch_next {
             let pc = $vm.hot_pc as usize;
             #[cfg(feature = "opcode-profile")]
             $vm.record_opcode_profile(pc);
-            let handler = unsafe { *$vm.hot_handlers.add(pc) };
-            let op = unsafe { $vm.hot_ops.add(pc) };
-            unsafe { become handler($vm, op) }
+            let handlers = $vm.hot_handlers;
+            let ops = $vm.hot_ops;
+            let handler = unsafe { *handlers.add(pc) };
+            unsafe { become handler($vm, ops.add(pc), $vm.hot_registers, handlers.cast(), ops) }
         }
     };
 }
 // Handler submodules (collection ops, interfaces) see it through `use super::*`.
 pub(crate) use dispatch_next;
+
+/// Dispatch tail of a handler that only read and wrote registers (and heap
+/// objects) on the path taken: it pushed or popped no frame, switched no
+/// fiber, changed neither the run state nor any handler table base, and ran
+/// nothing that could. The state it was entered with is then still exact, so
+/// the next handler is reached from the registers alone: no run-state test and
+/// no reload from the VM. `pc` is the next prepared-op index; it is stored
+/// because handlers read `hot_pc` (GC points, call sites, errors).
+///
+/// Single-stepping callers pass the stop table as `handlers`: every entry is
+/// `h_step_stop`, which returns to them with `hot_pc` naming the next op.
+#[cfg(not(feature = "opcode-profile"))]
+macro_rules! dispatch_fast {
+    ($vm:ident, $pc:expr, $regs:ident, $handlers:ident, $ops:ident) => {{
+        let pc: u32 = $pc;
+        $vm.hot_pc = pc;
+        #[cfg(test)]
+        if !std::ptr::eq($handlers, $vm.stop_handlers) {
+            chain_stack_check($vm);
+        }
+        let handler = unsafe { (*$handlers.add(pc as usize)).0 };
+        unsafe { become handler($vm, $ops.add(pc as usize), $regs, $handlers, $ops) }
+    }};
+}
+/// Opcode profiling records every dispatch: take the checked tail.
+#[cfg(feature = "opcode-profile")]
+macro_rules! dispatch_fast {
+    ($vm:ident, $pc:expr, $regs:ident, $handlers:ident, $ops:ident) => {{
+        $vm.hot_pc = $pc;
+        dispatch_next!($vm);
+        return;
+    }};
+}
+pub(crate) use dispatch_fast;
+
+/// GPR access through the window a handler received (see `Handler`).
+#[inline(always)]
+unsafe fn rget(regs: *mut RegisterWord, reg: u8) -> RegisterWord {
+    unsafe { *regs.add(reg as usize) }
+}
+
+#[inline(always)]
+unsafe fn rset(regs: *mut RegisterWord, reg: u8, value: RegisterWord) {
+    unsafe { *regs.add(reg as usize) = value }
+}
+
+/// Dispatch tail of a taken branch. `from` is the prepared-op index of the
+/// branch instruction `branch`, `target` where it goes. A forward branch is a
+/// plain `dispatch_fast!`. So is an interpreter-only backedge between its
+/// periodic collection polls. Everything else (tiering, cooldown, the poll
+/// itself) takes `Interpreter::branch_to` and the checked tail.
+macro_rules! branch_dispatch {
+    ($vm:ident, $branch:expr, $from:expr, $target:expr, $regs:ident, $handlers:ident, $ops:ident) => {{
+        let target: u32 = $target;
+        let from: u32 = $from;
+        if likely(target >= from) {
+            dispatch_fast!($vm, target, $regs, $handlers, $ops)
+        }
+        if $vm.jit.is_none() {
+            let poll = $vm.gc_backedge_poll.wrapping_add(1);
+            if likely((poll & GC_BACKEDGE_POLL_MASK) != 0) {
+                $vm.gc_backedge_poll = poll;
+                dispatch_fast!($vm, target, $regs, $handlers, $ops)
+            }
+        }
+        // Out of line, so the handler itself needs no stack frame. `branch_to`
+        // reads the branch's own index from the cached PC.
+        $vm.set_pc(from);
+        become h_branch_slow($vm, $branch as *const PreparedOp, $regs, $handlers, $ops)
+    }};
+}
+pub(crate) use branch_dispatch;
+
+/// Continuation of `branch_dispatch!`: the branch at `ptr` (prepared-op index
+/// `hot_pc`) goes to `ptr.x` through the tiering and collection-poll path.
+#[inline(never)]
+unsafe extern "rust-preserve-none" fn h_branch_slow(
+    vm: &mut Interpreter,
+    ptr: *const PreparedOp,
+    _regs: *mut RegisterWord,
+    _handlers: *const HandlerSlot,
+    _ops: *const PreparedOp,
+) {
+    let op = unsafe { &*ptr };
+    unsafe { vm.branch_to(op, op.x) };
+    dispatch_next!(vm)
+}
+
+/// Tail of a fused `<op> + Jump` handler at `ptr`: the Jump is the next op.
+macro_rules! fused_jump_dispatch {
+    ($vm:ident, $ptr:ident, $regs:ident, $handlers:ident, $ops:ident) => {{
+        let op = &*$ptr;
+        let branch = &*$ptr.add(1);
+        debug_assert_eq!(op.next, $vm.hot_pc + 1);
+        branch_dispatch!($vm, branch, op.next, branch.x, $regs, $handlers, $ops)
+    }};
+}
+
+/// Tail of a fused `<compare> + JumpIf` handler at `ptr` (`flags != 0`: branch
+/// when the condition holds).
+macro_rules! fused_branch_dispatch {
+    ($vm:ident, $ptr:ident, $condition:expr, $regs:ident, $handlers:ident, $ops:ident) => {{
+        let op = &*$ptr;
+        let branch = &*$ptr.add(1);
+        let condition: bool = $condition;
+        let take = if op.flags != 0 { condition } else { !condition };
+        debug_assert_eq!(op.next, $vm.hot_pc + 1);
+        if take {
+            branch_dispatch!($vm, branch, op.next, branch.x, $regs, $handlers, $ops)
+        } else {
+            dispatch_fast!($vm, branch.next, $regs, $handlers, $ops)
+        }
+    }};
+}
+
+/// Every entry of the stop table: ends a single step. `dispatch_fast!` already
+/// stored the next op in `hot_pc`.
+unsafe extern "rust-preserve-none" fn h_step_stop(
+    _vm: &mut Interpreter,
+    _op: *const PreparedOp,
+    _regs: *mut RegisterWord,
+    _handlers: *const HandlerSlot,
+    _ops: *const PreparedOp,
+) {
+}
 
 /// Approximate native stack position of the caller's frame.
 #[cfg(test)]
@@ -7574,7 +7797,7 @@ fn chain_stack_check(vm: &Interpreter) {
 #[inline(always)]
 unsafe fn run_handler_once(vm: &mut Interpreter, handler: Handler, op: *const PreparedOp) {
     let chain = std::mem::replace(&mut vm.gate.chain, false);
-    unsafe { handler(vm, op) };
+    unsafe { vm.call_handler(handler, op) };
     vm.gate.chain = chain & !vm.chain_stop;
 }
 
@@ -7767,6 +7990,12 @@ struct PreparedFunction {
     entry_arg_dsts: [u16; ARGUMENT_REGISTER_COUNT],
     needs_argument_bank: bool,
     needs_return_bank: bool,
+    /// A call needs nothing but a frame: the function is synchronous, not
+    /// concurrent, has no memo table and is not a `computed` getter. Such
+    /// calls take `try_enter_plain_call`.
+    plain_call: bool,
+    /// `plain_call` and not a module body: a return only pops the frame.
+    plain_return: bool,
     module_slot: u32,
     kind: FunctionKind,
     uses_this: bool,
@@ -7783,6 +8012,9 @@ struct PreparedFunction {
 }
 
 struct PreparedProgram {
+    /// As long as the longest function and filled with `h_step_stop`: indexed
+    /// like any handler table by the next prepared-op index.
+    stop_handlers: Box<[HandlerSlot]>,
     functions: Vec<PreparedFunction>,
     function_by_id: FastMap<FuncId, u32>,
     class_by_id: FastMap<ClassId, u32>,
@@ -7912,7 +8144,10 @@ impl PreparedProgram {
             )?);
         }
 
+        let longest = functions.iter().map(|function| function.ops.len()).max().unwrap_or(0);
         Ok(Self {
+            // One past the longest function, so every `next` index is covered.
+            stop_handlers: vec![HandlerSlot(h_step_stop); longest + 1].into_boxed_slice(),
             functions,
             function_by_id,
             class_by_id,
@@ -8343,6 +8578,14 @@ impl PreparedProgram {
             point.slots.iter().chain(point.inlined_frames.iter().flat_map(|frame| frame.slots.iter()))
                 .any(|slot| matches!(slot.location, DeoptLocation::Return(_)))
         });
+        let plain_call = !function.is_async
+            && !function.is_concurrent
+            && !function.memoization.enabled()
+            && function
+                .frame
+                .captures
+                .iter()
+                .all(|binding| binding.capture_index < function.capture_count);
         let needs_argument_bank = temps.iter().any(|temp| {
             matches!(temp.opcode, Opcode::MoveFromArg | Opcode::MoveToArg)
         }) || gc_maps.iter().any(|map| map.arguments != 0) || deopt_uses_argument;
@@ -8412,6 +8655,8 @@ impl PreparedProgram {
             entry_arg_dsts,
             needs_argument_bank,
             needs_return_bank,
+            plain_call,
+            plain_return: plain_call && function.kind != FunctionKind::ModuleBody,
             module_slot,
             kind: function.kind,
             uses_this,
@@ -9747,11 +9992,27 @@ impl DispatchGate {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MemoKey {
     // Arity is a per-function invariant, so keeping it in every key only bloats
     // the SwissTable entry. Unused words remain zero for 1..3 argument calls.
     words: [u64; 4],
+}
+
+impl Hash for MemoKey {
+    /// Word by word: a derived hash feeds the 32 bytes (and a length prefix)
+    /// through the hasher's byte path on every memoized call. Most keys are
+    /// one argument, whose three unused words are skipped.
+    #[inline(always)]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let [a, b, c, d] = self.words;
+        state.write_u64(a);
+        if (b | c | d) != 0 {
+            state.write_u64(b);
+            state.write_u64(c);
+            state.write_u64(d);
+        }
+    }
 }
 
 enum MemoProbe {
@@ -10051,6 +10312,9 @@ pub struct Interpreter<'p> {
     hot_function_index: u32,
     hot_ops: *const PreparedOp,
     hot_handlers: *const Handler,
+    /// `PreparedProgram::stop_handlers`: the table single-stepping callers pass
+    /// to handlers (see `dispatch_fast!`).
+    stop_handlers: *const HandlerSlot,
     hot_constants: *const RegisterWord,
     hot_inline_caches: *mut InlineCacheState,
     /// Prepared-op PC cached alongside the hot frame. While the interpreter is
@@ -10225,6 +10489,7 @@ impl<'p> Interpreter<'p> {
         BytecodeVerifier::verify_program(program)
             .map_err(|error| RuntimeError::new(format!("bytecode verification failed: {error}")))?;
         let mut prepared = Box::new(PreparedProgram::prepare(program)?);
+        let stop_handlers = prepared.stop_handlers.as_ptr();
         let fiber_trace_metadata = Arc::new(FiberTraceMetadata {
             gc_maps: prepared
                 .functions
@@ -10599,6 +10864,7 @@ impl<'p> Interpreter<'p> {
             hot_function_index: NO_INDEX,
             hot_ops: std::ptr::null(),
             hot_handlers: std::ptr::null(),
+            stop_handlers,
             chain_floor: 0,
             chain_stop: false,
             #[cfg(test)]
@@ -11272,7 +11538,7 @@ impl<'p> Interpreter<'p> {
                 // pointer adds and one indirect call, with no Vec traversal.
                 let handler = unsafe { *self.hot_handlers.add(pc) };
                 let op = unsafe { self.hot_ops.add(pc) };
-                unsafe { handler(self, op) };
+                unsafe { self.call_handler(handler, op) };
             }
             }
 
@@ -11330,7 +11596,7 @@ impl<'p> Interpreter<'p> {
             let op = unsafe { self.hot_ops.add(pc) };
             self.chain_stop = false;
             self.gate.chain = !self.heap.shared_mode;
-            unsafe { handler(self, op) };
+            unsafe { self.call_handler(handler, op) };
         }
         self.chain_floor = outer_floor;
         self.chain_stop = outer_stop;
@@ -11340,6 +11606,20 @@ impl<'p> Interpreter<'p> {
             self.chain_floor_fiber = outer_floor_fiber;
             self.chain_stack_base = outer_stack_base;
         }
+    }
+
+    /// Enter `handler` for `op` of the current frame from outside the handler
+    /// chain. While the gate lets handlers chain they continue in the current
+    /// function's table; otherwise the caller wants exactly this operation, and
+    /// the stop table ends the step in handlers that do not test the gate.
+    #[inline(always)]
+    unsafe fn call_handler(&mut self, handler: Handler, op: *const PreparedOp) {
+        let handlers: *const HandlerSlot = if self.gate.chain {
+            self.hot_handlers.cast()
+        } else {
+            self.stop_handlers
+        };
+        unsafe { handler(self, op, self.hot_registers, handlers, self.hot_ops) }
     }
 
     #[inline(always)]
@@ -11446,6 +11726,159 @@ impl<'p> Interpreter<'p> {
             .inline_caches
             .get_unchecked_mut(frame.function as usize)
             .as_mut_ptr();
+    }
+
+    /// Make `frame` (at `banks`, GPR window `registers`) of `function` the hot
+    /// frame, resuming at `frame.pc`: `refresh_hot_frame_live` for a caller that
+    /// already holds every pointer it would look up again.
+    #[inline(always)]
+    unsafe fn install_hot_frame(
+        &mut self,
+        frame: *mut Frame,
+        banks: *mut FrameBanks,
+        registers: *mut RegisterWord,
+        function: u32,
+    ) {
+        unsafe {
+            let pc = (*frame).pc;
+            self.hot_pc = pc;
+            self.hot_frame = frame;
+            self.hot_banks = banks;
+            self.hot_registers = registers;
+            self.hot_function_index = function;
+            let prepared = self.prepared.functions.as_mut_ptr().add(function as usize);
+            self.hot_function = prepared;
+            if self.jit_entry_threshold != 0 {
+                (*prepared).install_entry_hook(pc as usize);
+            }
+            self.hot_ops = (&(*prepared).ops).as_ptr();
+            self.hot_handlers = (&(*prepared).handlers).as_ptr();
+            self.hot_constants = self.resolved_constants.get_unchecked(function as usize).as_ptr();
+            self.hot_inline_caches = self.inline_caches.get_unchecked_mut(function as usize).as_mut_ptr();
+        }
+    }
+
+    /// Call boundary of a plain callee (`PreparedFunction::plain_call`) when the
+    /// fiber already owns the storage the frame needs: the
+    /// ordinary case once a call depth has been reached before. It publishes
+    /// the caller's GC point and resume PC, builds the frame and makes it hot,
+    /// without the async/concurrent/memo dispatch, the growth accounting and
+    /// the frame re-derivation of the general path.
+    ///
+    /// `captures` is the capture payload of `closure` (empty without one), as
+    /// the caller read it from the closure object.
+    ///
+    /// Returns false, having changed nothing, when the callee is not plain,
+    /// the payload does not fit it or its frame needs new storage: the general
+    /// path then does it all, errors included.
+    #[inline(always)]
+    unsafe fn try_enter_plain_call(
+        &mut self,
+        op: &PreparedOp,
+        function: u32,
+        receiver: Option<RegisterWord>,
+        args: &[RegisterWord],
+        closure: Option<Value>,
+        captures: &[RegisterWord],
+    ) -> bool {
+        unsafe {
+            let prepared = &*self.prepared.functions.as_ptr().add(function as usize);
+            if unlikely(!prepared.plain_call || captures.len() != prepared.capture_count as usize) {
+                return false;
+            }
+            let cell = self.fibers.get_unchecked(self.current_fiber as usize).as_ref().unwrap_unchecked();
+            let fiber = cell.get_mut();
+            let depth = fiber.frames.len();
+            let base = fiber.register_top;
+            let needed = base + prepared.frame.general_register_count as usize;
+            if unlikely(
+                needed > fiber.registers.len()
+                    || depth == fiber.frames.capacity()
+                    || depth >= fiber.banks.len()
+                    || args.len() > ARGUMENT_REGISTER_COUNT
+                    || base > u32::MAX as usize,
+            ) {
+                return false;
+            }
+            // The callee starts at prepared op 0: start pulling it in while
+            // the frame is built.
+            prefetch_read(prepared.ops.as_ptr(), Locality::L1);
+            prefetch_read(prepared.handlers.as_ptr(), Locality::L1);
+
+            // Caller side: `mark_gc_point`, `advance` and `flush_hot_pc` in one.
+            let caller_raw_pc = self.raw_pc_for_op(op);
+            let caller = &mut *self.hot_frame;
+            let gc_map = *(&(*self.hot_function).gc_map_by_op).get_unchecked(self.hot_pc as usize);
+            if gc_map != NO_INDEX {
+                caller.root_map = gc_map;
+            }
+            caller.pc = op.next;
+
+            fiber.register_top = needed;
+            let window = fiber.registers.as_mut_ptr().add(base);
+            let banks = fiber.banks.as_mut_ptr().add(depth);
+            if let Some(receiver) = receiver {
+                (*banks).special[SpecialReg::This.index()] = receiver;
+                if prepared.entry_this_dst != u16::MAX {
+                    *window.add(prepared.entry_this_dst as usize) = receiver;
+                }
+            }
+            (*banks).special[SpecialReg::Module.index()] =
+                self.modules.get_unchecked(prepared.module_slot as usize).module_value.word();
+            (*banks).special[SpecialReg::Fiber.index()] = fiber.object.word();
+            if let Some(closure) = closure {
+                (*banks).special[SpecialReg::Closure.index()] = closure.word();
+                // The payload length was checked against the callee above.
+                for binding in &prepared.frame.captures {
+                    *window.add(binding.destination.index()) =
+                        *captures.get_unchecked(binding.capture_index as usize);
+                }
+            }
+
+            // Arguments, then `null` for every omitted formal (frame storage
+            // is reused, so stale words must not show through).
+            let formal = prepared.arity as usize;
+            let supplied = args.len();
+            let mut index = 0usize;
+            while index < supplied {
+                let value = *args.get_unchecked(index);
+                let dst = *prepared.entry_arg_dsts.get_unchecked(index);
+                if dst != u16::MAX {
+                    *window.add(dst as usize) = value;
+                }
+                index += 1;
+            }
+            while index < formal {
+                let dst = *prepared.entry_arg_dsts.get_unchecked(index);
+                if dst != u16::MAX {
+                    *window.add(dst as usize) = Value::NULL.word();
+                }
+                index += 1;
+            }
+            if unlikely(prepared.needs_argument_bank) {
+                let bank = &mut (*banks).arguments;
+                for (slot, value) in bank.iter_mut().zip(args) {
+                    *slot = *value;
+                }
+                for slot in bank.iter_mut().take(formal).skip(supplied) {
+                    *slot = Value::NULL.word();
+                }
+            }
+
+            let frame = fiber.frames.as_mut_ptr().add(depth);
+            frame.write(Frame {
+                function,
+                pc: 0,
+                reg_base: base as u32,
+                reg_count: prepared.frame.general_register_count,
+                return_dst: op.a as u16,
+                caller_pc: caller_raw_pc,
+                root_map: prepared.entry_gc_map,
+            });
+            fiber.frames.set_len(depth + 1);
+            self.install_hot_frame(frame, banks, window, function);
+            true
+        }
     }
 
     /// Refresh the cached frame and GPR base after a potentially empty fiber
@@ -12302,7 +12735,50 @@ impl<'p> Interpreter<'p> {
         Ok(())
     }
 
+    /// Return from the current frame. A plain function (`plain_return`)
+    /// returning to a caller only pops its frame, delivers the value and makes
+    /// the caller hot; memo results, module bodies and the end of a fiber take
+    /// `return_from_frame_general`.
+    #[inline(always)]
     fn return_from_frame(&mut self, value0: RegisterWord, value1: Option<RegisterWord>) {
+        unsafe {
+            let functions = self.prepared.functions.as_ptr();
+            let cell = self.fibers.get_unchecked(self.current_fiber as usize).as_ref().unwrap_unchecked();
+            let fiber = cell.get_mut();
+            debug_assert!(!fiber.frames.is_empty(), "return with empty frame stack");
+            let depth = fiber.frames.len() - 1;
+            let frames = fiber.frames.as_mut_ptr();
+            let finished = &*frames.add(depth);
+            if likely(depth != 0 && (*functions.add(finished.function as usize)).plain_return) {
+                let return_dst = finished.return_dst;
+                fiber.register_top = finished.reg_base as usize;
+                fiber.frames.set_len(depth);
+                let caller = frames.add(depth - 1);
+                let caller_function = (*caller).function;
+                let window = fiber.registers.as_mut_ptr().add((*caller).reg_base as usize);
+                let banks = fiber.banks.as_mut_ptr().add(depth - 1);
+                if unlikely((*functions.add(caller_function as usize)).needs_return_bank) {
+                    (*banks).returns[0] = value0;
+                    if let Some(value1) = value1 {
+                        (*banks).returns[1] = value1;
+                    }
+                }
+                if return_dst != NO_REG {
+                    *window.add(return_dst as usize) = value0;
+                }
+                self.install_hot_frame(caller, banks, window, caller_function);
+                // A bounded chain stops once the stack is back at its floor.
+                if unlikely(depth <= self.chain_floor as usize) {
+                    self.stop_bounded_chain();
+                }
+                return;
+            }
+        }
+        self.return_from_frame_general(value0, value1)
+    }
+
+    #[inline(never)]
+    fn return_from_frame_general(&mut self, value0: RegisterWord, value1: Option<RegisterWord>) {
         let current = self.current_fiber;
         let prepared_functions_for_prefetch = self.prepared.functions.as_ptr();
         let (return_dst, base, finished_function, memo_key) = {
@@ -12776,6 +13252,9 @@ impl<'p> Interpreter<'p> {
         args: &[RegisterWord],
         closure: Option<Value>,
     ) {
+        if closure.is_none() && unsafe { self.try_enter_plain_call(op, function, receiver, args, None, &[]) } {
+            return;
+        }
         // `op` may be a detached copy, so resolve the caller PC before advancing
         // and before push_frame() retargets the hot function to the callee.
         let caller_raw_pc = self.raw_pc_for_op(op);
@@ -12890,6 +13369,9 @@ impl<'p> Interpreter<'p> {
         args: &[RegisterWord],
     ) {
         if !self.whole_function_jit.as_ref().is_some_and(|jit| jit.may_enter(function)) {
+            if likely(unsafe { self.try_enter_plain_call(op, function, Some(receiver), args, None, &[]) }) {
+                return;
+            }
             self.enter_bytecode_call(op, function, Some(receiver), args, None);
             return;
         }
@@ -12920,6 +13402,9 @@ impl<'p> Interpreter<'p> {
         } else {
             (None, sources)
         };
+        if closure.is_none() && likely(unsafe { self.try_enter_plain_call(op, function, receiver, args, None, &[]) }) {
+            return;
+        }
         self.enter_bytecode_call(op, function, receiver, args, closure);
     }
 
@@ -12946,6 +13431,9 @@ impl<'p> Interpreter<'p> {
         // copies these immutable closure words into the callee register stack.
         let captures = std::slice::from_raw_parts(captures_ptr, capture_len);
         if !self.whole_function_jit.as_ref().is_some_and(|jit| jit.may_enter(function)) {
+            if likely(self.try_enter_plain_call(op, function, None, args, Some(closure), captures)) {
+                return;
+            }
             self.enter_bytecode_call_with_capture_words(op, function, args, closure, captures);
             return;
         }
@@ -19782,85 +20270,81 @@ fn fused_alu_return_handler(opcode: Opcode) -> Option<Handler> {
 // Tiny hot handlers
 // =============================================================================
 
-unsafe fn h_nop(vm: &mut Interpreter, ptr: *const PreparedOp) { vm.advance(&*ptr);dispatch_next!(vm)}
-unsafe fn h_trap(vm: &mut Interpreter, ptr: *const PreparedOp) { vm.fail_at(&*ptr, "TRAP executed");dispatch_next!(vm)}
-unsafe fn h_unreachable_fused(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_nop(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) { dispatch_fast!(vm,(*ptr).next,regs,handlers,ops) }
+unsafe extern "rust-preserve-none" fn h_trap(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) { vm.fail_at(&*ptr, "TRAP executed");dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_unreachable_fused(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     vm.fail_at(unsafe { &*ptr }, "entered unreachable fused handler");
     dispatch_next!(vm)
 }
 
-unsafe fn h_move(vm: &mut Interpreter, ptr: *const PreparedOp) {
-    let op = &*ptr; let value = vm.reg(op.b); vm.set_reg(op.a, value); vm.advance(op);
-    dispatch_next!(vm)
-}
-unsafe fn h_swap(vm: &mut Interpreter, ptr: *const PreparedOp) {
-    let op=&*ptr; let a=vm.reg(op.a); let b=vm.reg(op.b); vm.set_reg(op.a,b); vm.set_reg(op.b,a); vm.advance(op);
-    dispatch_next!(vm)
-}
-unsafe fn h_load_null(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::NULL.word());vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_load_false(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::FALSE.word());vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_load_true(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::TRUE.word());vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_load_i8(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,i32_word(op.b as i8 as i32));vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_load_i32(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,i32_word(op.x as i32));vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_load_const(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_move(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
+    let op = &*ptr; let value = rget(regs,op.b); rset(regs,op.a, value); dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_swap(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
+    let op=&*ptr; let a=rget(regs,op.a); let b=rget(regs,op.b); rset(regs,op.a,b); rset(regs,op.b,a); dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_load_null(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;rset(regs,op.a,Value::NULL.word());dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_load_false(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;rset(regs,op.a,Value::FALSE.word());dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_load_true(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;rset(regs,op.a,Value::TRUE.word());dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_load_i8(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;rset(regs,op.a,i32_word(op.b as i8 as i32));dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_load_i32(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;rset(regs,op.a,i32_word(op.x as i32));dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_load_const(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let value=vm.hot_constant_word_unchecked(op.x);
-    vm.set_reg(op.a,value);
-    vm.advance(op);
-    dispatch_next!(vm)
-}
-unsafe fn h_move_from_arg(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().arguments.get_unchecked(op.b as usize);vm.set_reg(op.a,v);vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_move_to_arg(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);*vm.current_banks_mut().arguments.get_unchecked_mut(op.a as usize)=v;vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_move_from_ret(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().returns.get_unchecked(op.b as usize);vm.set_reg(op.a,v);vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_move_to_ret(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);*vm.current_banks_mut().returns.get_unchecked_mut(op.a as usize)=v;vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_move_from_special(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().special.get_unchecked(op.b as usize);vm.set_reg(op.a,v);vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_move_to_special(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);*vm.current_banks_mut().special.get_unchecked_mut(op.a as usize)=v;vm.advance(op);dispatch_next!(vm)}
+    rset(regs,op.a,value);
+    dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_move_from_arg(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=*vm.current_banks().arguments.get_unchecked(op.b as usize);rset(regs,op.a,v);dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_move_to_arg(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=rget(regs,op.b);*vm.current_banks_mut().arguments.get_unchecked_mut(op.a as usize)=v;dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_move_from_ret(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=*vm.current_banks().returns.get_unchecked(op.b as usize);rset(regs,op.a,v);dispatch_fast!(vm,op.next,regs,handlers,ops);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_move_to_ret(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=rget(regs,op.b);*vm.current_banks_mut().returns.get_unchecked_mut(op.a as usize)=v;dispatch_fast!(vm,op.next,regs,handlers,ops);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_move_from_special(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=*vm.current_banks().special.get_unchecked(op.b as usize);rset(regs,op.a,v);dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_move_to_special(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=rget(regs,op.b);*vm.current_banks_mut().special.get_unchecked_mut(op.a as usize)=v;dispatch_fast!(vm,op.next,regs,handlers,ops)}
 
-unsafe fn h_jump(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.branch_to(op,op.x);dispatch_next!(vm)}
-unsafe fn h_jump_if_false(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;if Value::from_word(vm.reg(op.a)).is_falsey(){vm.branch_to(op,op.x)}else{vm.advance(op)};dispatch_next!(vm)}
-unsafe fn h_jump_if_true(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;if !Value::from_word(vm.reg(op.a)).is_falsey(){vm.branch_to(op,op.x)}else{vm.advance(op)};dispatch_next!(vm)}
-unsafe fn h_switch(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_jump(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;branch_dispatch!(vm,op,vm.hot_pc,op.x,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_jump_if_false(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;if Value::from_word(rget(regs,op.a)).is_falsey(){branch_dispatch!(vm,op,vm.hot_pc,op.x,regs,handlers,ops)}else{dispatch_fast!(vm,op.next,regs,handlers,ops)}}
+unsafe extern "rust-preserve-none" fn h_jump_if_true(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;if !Value::from_word(rget(regs,op.a)).is_falsey(){branch_dispatch!(vm,op,vm.hot_pc,op.x,regs,handlers,ops)}else{dispatch_fast!(vm,op.next,regs,handlers,ops)}}
+unsafe extern "rust-preserve-none" fn h_switch(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
+    let op=&*ptr; let word=rget(regs,op.a); let value=Value::from_word(word);
+    let v=if value.is_num(){f64::from_bits(word.0) as i64}else{word_i32(word) as i64};
+    let table=(((op.y as u64)<<32)|op.x as u64) as usize as *const PreparedSwitch;
+    let target=(*table).target(v);
+    if likely(target>=vm.hot_pc){dispatch_fast!(vm,target,regs,handlers,ops)}
+    become h_switch_backward(vm,ptr,regs,handlers,ops)
+}
+/// A Switch case that jumps backwards: the general branch path.
+#[inline(never)]
+unsafe extern "rust-preserve-none" fn h_switch_backward(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr; let word=vm.reg(op.a); let value=Value::from_word(word);
     let v=if value.is_num(){f64::from_bits(word.0) as i64}else{word_i32(word) as i64};
     let table=(((op.y as u64)<<32)|op.x as u64) as usize as *const PreparedSwitch;
     let target=(*table).target(v); vm.branch_to(op,target);
     dispatch_next!(vm)
 }
-unsafe fn h_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.a);vm.return_from_frame(v,None);dispatch_next!(vm)}
-unsafe fn h_return2(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let a=vm.reg(op.a);let b=vm.reg(op.b);vm.return_from_frame(a,Some(b));dispatch_next!(vm)}
-unsafe fn h_move_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);vm.return_from_frame(v,None);dispatch_next!(vm)}
-#[inline(always)]
-unsafe fn fused_unconditional_branch(vm: &mut Interpreter, ptr: *const PreparedOp) {
-    let op = &*ptr;
-    let branch = &*ptr.add(1);
-    debug_assert_eq!(op.next, vm.hot_pc + 1);
-    vm.set_pc(op.next);
-    vm.branch_to(branch, branch.x);
-}
-unsafe fn h_move_jump(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);vm.set_reg(op.a,v);fused_unconditional_branch(vm,ptr);dispatch_next!(vm)}
-unsafe fn h_move_move(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let first=vm.reg(op.b);vm.set_reg(op.a,first);let dst=(op.x&0xff)as u8;let src=((op.x>>8)&0xff)as u8;let second=vm.reg(src);vm.set_reg(dst,second);vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_move_move_move(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let first=vm.reg(op.b);vm.set_reg(op.a,first);let dst1=(op.x&0xff)as u8;let src1=((op.x>>8)&0xff)as u8;let second=vm.reg(src1);vm.set_reg(dst1,second);let dst2=(op.y&0xff)as u8;let src2=((op.y>>8)&0xff)as u8;let third=vm.reg(src2);vm.set_reg(dst2,third);vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_load_null_return(vm:&mut Interpreter, _ptr:*const PreparedOp){vm.return_from_frame(Value::NULL.word(),None);dispatch_next!(vm)}
-unsafe fn h_load_false_return(vm:&mut Interpreter, _ptr:*const PreparedOp){vm.return_from_frame(Value::FALSE.word(),None);dispatch_next!(vm)}
-unsafe fn h_load_true_return(vm:&mut Interpreter, _ptr:*const PreparedOp){vm.return_from_frame(Value::TRUE.word(),None);dispatch_next!(vm)}
-unsafe fn h_load_i8_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(op.b as i8 as i32),None);dispatch_next!(vm)}
-unsafe fn h_load_i32_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(op.x as i32),None);dispatch_next!(vm)}
-unsafe fn h_load_const_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.hot_constant_word_unchecked(op.x);vm.return_from_frame(v,None);dispatch_next!(vm)}
-unsafe fn h_move_from_arg_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().arguments.get_unchecked(op.b as usize);vm.return_from_frame(v,None);dispatch_next!(vm)}
-unsafe fn h_move_from_ret_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().returns.get_unchecked(op.b as usize);vm.return_from_frame(v,None);dispatch_next!(vm)}
-unsafe fn h_move_from_special_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=*vm.current_banks().special.get_unchecked(op.b as usize);vm.return_from_frame(v,None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=vm.reg(op.a);vm.return_from_frame(v,None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_return2(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let a=vm.reg(op.a);let b=vm.reg(op.b);vm.return_from_frame(a,Some(b));dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_move_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);vm.return_from_frame(v,None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_move_jump(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=rget(regs,op.b);rset(regs,op.a,v);fused_jump_dispatch!(vm,ptr,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_move_move(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let first=rget(regs,op.b);rset(regs,op.a,first);let dst=(op.x&0xff)as u8;let src=((op.x>>8)&0xff)as u8;let second=rget(regs,src);rset(regs,dst,second);dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_move_move_move(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let first=rget(regs,op.b);rset(regs,op.a,first);let dst1=(op.x&0xff)as u8;let src1=((op.x>>8)&0xff)as u8;let second=rget(regs,src1);rset(regs,dst1,second);let dst2=(op.y&0xff)as u8;let src2=((op.y>>8)&0xff)as u8;let third=rget(regs,src2);rset(regs,dst2,third);dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_load_null_return(vm: &mut Interpreter, _ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){vm.return_from_frame(Value::NULL.word(),None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_load_false_return(vm: &mut Interpreter, _ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){vm.return_from_frame(Value::FALSE.word(),None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_load_true_return(vm: &mut Interpreter, _ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){vm.return_from_frame(Value::TRUE.word(),None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_load_i8_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(op.b as i8 as i32),None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_load_i32_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(op.x as i32),None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_load_const_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=vm.hot_constant_word_unchecked(op.x);vm.return_from_frame(v,None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_move_from_arg_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=*vm.current_banks().arguments.get_unchecked(op.b as usize);vm.return_from_frame(v,None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_move_from_ret_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=*vm.current_banks().returns.get_unchecked(op.b as usize);vm.return_from_frame(v,None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_move_from_special_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=*vm.current_banks().special.get_unchecked(op.b as usize);vm.return_from_frame(v,None);dispatch_next!(vm)}
 
-unsafe fn h_safepoint(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_safepoint(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr; vm.mark_gc_point(op); vm.maybe_collect(); match vm.host.safepoint(){Ok(())=>vm.advance(op),Err(e)=>vm.fail_at(op,e.message)}
     dispatch_next!(vm)
 }
-unsafe fn h_osr_point(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_osr_point(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr; let (f,pc)=vm.current_location(op); match vm.host.osr_point(f,pc){Ok(())=>vm.advance(op),Err(e)=>vm.fail_at(op,e.message)}
     dispatch_next!(vm)
 }
 
 /// Only entry points pay for tiering. Ordinary bytecode dispatch stays unchanged.
-unsafe fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let function = vm.current_function_index();
     let index = vm.hot_pc as usize;
 
@@ -19880,7 +20364,7 @@ unsafe fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp) {
             .get_unchecked(index)
             .unwrap_or(*prepared.handlers.get_unchecked(index));
         let op = vm.hot_ops.add(index);
-        become handler(vm, op)
+        become handler(vm, op, regs, handlers, ops)
     }
 
     let function_ptr = vm.prepared.functions.as_mut_ptr().add(function);
@@ -19914,7 +20398,7 @@ unsafe fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp) {
                     .get_unchecked(index)
                     .unwrap_or(*prepared.handlers.get_unchecked(index));
                 let op = vm.hot_ops.add(index);
-                become handler(vm, op)
+                become handler(vm, op, regs, handlers, ops)
             }
         }
 
@@ -19928,7 +20412,7 @@ unsafe fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp) {
                 .get_unchecked(index)
                 .unwrap_or(*prepared.handlers.get_unchecked(index));
             let op = vm.hot_ops.add(index);
-            become handler(vm, op)
+            become handler(vm, op, regs, handlers, ops)
         };
         if cached == NO_INDEX {
             if shared_ready {
@@ -19990,38 +20474,41 @@ unsafe fn h_jit_entry(vm: &mut Interpreter, _: *const PreparedOp) {
         .jit_entry_handlers
         .get_unchecked(index)
         .unwrap_or(*prepared.handlers.get_unchecked(index));
-    let op = vm.hot_ops.add(index);
-    become handler(vm, op)
+    // The trace or recording above may have left another frame current: pass
+    // on the VM's state, not the state this hook was entered with.
+    let ops = vm.hot_ops;
+    let handlers: *const HandlerSlot = if vm.gate.chain { vm.hot_handlers.cast() } else { vm.stop_handlers };
+    become handler(vm, ops.add(index), vm.hot_registers, handlers, ops)
 }
 
-unsafe fn h_guard_type(vm:&mut Interpreter, ptr:*const PreparedOp){
-    let op=&*ptr; let f=vm.current_function_index(); let desc:&TypeGuardDescriptor=vm.program.functions.get_unchecked(f).chunk.type_guards.get_unchecked(op.x as usize); let src=vm.reg(op.b);
-    if likely(vm.type_matches(src,&desc.expected)){vm.set_reg(op.a,src);vm.advance(op)}else{vm.deopt(op,op.y)}
+unsafe extern "rust-preserve-none" fn h_guard_type(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
+    let op=&*ptr; let f=vm.current_function_index(); let desc:&TypeGuardDescriptor=vm.program.functions.get_unchecked(f).chunk.type_guards.get_unchecked(op.x as usize); let src=rget(regs,op.b);
+    if likely(vm.type_matches(src,&desc.expected)){rset(regs,op.a,src);dispatch_fast!(vm,op.next,regs,handlers,ops)}else{vm.deopt(op,op.y)}
     dispatch_next!(vm)
 }
-unsafe fn h_guard_class(vm:&mut Interpreter, ptr:*const PreparedOp){
-    let op=&*ptr; let f=vm.current_function_index(); let desc:&ClassGuardDescriptor=vm.program.functions.get_unchecked(f).chunk.class_guards.get_unchecked(op.x as usize); let value=Value::from_word(vm.reg(op.b));
+unsafe extern "rust-preserve-none" fn h_guard_class(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
+    let op=&*ptr; let f=vm.current_function_index(); let desc:&ClassGuardDescriptor=vm.program.functions.get_unchecked(f).chunk.class_guards.get_unchecked(op.x as usize); let value=Value::from_word(rget(regs,op.b));
     let ok=match vm.heap.get(value){Some(HeapObject::Instance(InstanceObject { class_slot, .. }))|Some(HeapObject::Foreign{class_slot,..})=>{if desc.expected.is_unknown(){true}else{desc.expected.contains(vm.classes.get_unchecked(*class_slot as usize).id)}},Some(HeapObject::ClassObject{class_slot})=>{if desc.expected.is_unknown(){true}else{desc.expected.contains(vm.classes.get_unchecked(*class_slot as usize).id)}},_=>false};
-    if likely(ok){vm.set_reg(op.a,value.word());vm.advance(op)}else{vm.deopt(op,op.y)}
+    if likely(ok){rset(regs,op.a,value.word());dispatch_fast!(vm,op.next,regs,handlers,ops)}else{vm.deopt(op,op.y)}
     dispatch_next!(vm)
 }
-unsafe fn h_guard_bounds(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let i=word_i32(vm.reg(op.a));let n=word_i32(vm.reg(op.b));if likely(i>=0&&i<n){vm.advance(op)}else{vm.deopt(op,op.x)};dispatch_next!(vm)}
-unsafe fn h_guard_not_null(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=vm.reg(op.b);if likely(!Value::from_word(v).is_null()){vm.set_reg(op.a,v);vm.advance(op)}else{vm.deopt(op,op.x)};dispatch_next!(vm)}
-unsafe fn h_guard_int32(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_guard_bounds(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let i=word_i32(rget(regs,op.a));let n=word_i32(rget(regs,op.b));if likely(i>=0&&i<n){dispatch_fast!(vm,op.next,regs,handlers,ops)}else{vm.deopt(op,op.x)};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_guard_not_null(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=rget(regs,op.b);if likely(!Value::from_word(v).is_null()){rset(regs,op.a,v);dispatch_fast!(vm,op.next,regs,handlers,ops)}else{vm.deopt(op,op.x)};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_guard_int32(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
-    let v=Value::from_word(vm.reg(op.b));
+    let v=Value::from_word(rget(regs,op.b));
     if likely(v.is_num()){
         let n=f64::from_bits(v.raw_bits());
         let value=n as i32;
-        if likely(value as f64==n){vm.set_reg(op.a,i32_word(value));vm.advance(op);return;}
+        if likely(value as f64==n){rset(regs,op.a,i32_word(value));dispatch_fast!(vm,op.next,regs,handlers,ops);return;}
     }
     vm.deopt(op,op.x);
     dispatch_next!(vm)
 }
-unsafe fn h_guard_f64(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let v=Value::from_word(vm.reg(op.b));if likely(v.is_num()){vm.set_reg(op.a,f64_word(f64::from_bits(v.raw_bits())));vm.advance(op)}else{vm.deopt(op,op.x)};dispatch_next!(vm)}
-unsafe fn h_bailout(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let _reason=decode_bailout_reason(op.a).unwrap_or(BailoutReason::Explicit);vm.deopt(op,op.x);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_guard_f64(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=Value::from_word(rget(regs,op.b));if likely(v.is_num()){rset(regs,op.a,f64_word(f64::from_bits(v.raw_bits())));dispatch_fast!(vm,op.next,regs,handlers,ops)}else{vm.deopt(op,op.x)};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_bailout(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let _reason=decode_bailout_reason(op.a).unwrap_or(BailoutReason::Explicit);vm.deopt(op,op.x);dispatch_next!(vm)}
 
-unsafe fn h_invoke(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_invoke(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     // Copy the descriptor so quickening may mutate the prepared opcode/handler
     // without aliasing the currently executing PreparedOp reference.
     let op=*ptr;
@@ -20095,17 +20582,17 @@ unsafe fn invoke_args_and_target(
     }
 }
 
-unsafe fn h_invoke_mono_map_property_get(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_invoke_mono_map_property_get(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { *ptr };
     let receiver = unsafe { vm.reg(op.b) };
     let map = Value::from_word(receiver);
     let site = vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(map, site.class)) {
         vm.disable_current_monomorphic_invoke();
-        unsafe { become h_invoke(vm, ptr) }
+        unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
     }
     let CallTarget::NativeBuiltin(NativeBuiltin::MapPropertyGet(_method)) = site.target else {
-        unsafe { become h_invoke_mono(vm, ptr) }
+        unsafe { become h_invoke_mono(vm, ptr, regs, handlers, ops) }
     };
 
     let function = unsafe { (*vm.hot_frame).function as usize };
@@ -20119,7 +20606,7 @@ unsafe fn h_invoke_mono_map_property_get(vm: &mut Interpreter, ptr: *const Prepa
     };
     let Some(name) = (unsafe { (*state).key }) else {
         vm.disable_current_monomorphic_invoke();
-        unsafe { become h_invoke(vm, ptr) }
+        unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
     };
     match vm.heap.map_get_named_with_pic(map, name, unsafe { &mut (*state).cache }) {
         Ok(value) => unsafe {
@@ -20131,14 +20618,14 @@ unsafe fn h_invoke_mono_map_property_get(vm: &mut Interpreter, ptr: *const Prepa
     dispatch_next!(vm)
 }
 
-unsafe fn h_invoke_mono(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_invoke_mono(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=*ptr;
     let receiver=vm.reg(op.b);
     let receiver_value=Value::from_word(receiver);
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(receiver_value,site.class)) {
         vm.disable_current_monomorphic_invoke();
-        unsafe { become h_invoke(vm, ptr) }
+        unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
     }
     invoke_args_and_target(vm,&op,site.target,receiver);
     dispatch_next!(vm)
@@ -20149,13 +20636,13 @@ unsafe fn h_invoke_mono(vm:&mut Interpreter, ptr:*const PreparedOp){
 /// case runs inline: no target match, no argument staging, no `dyn Host` call,
 /// and no GC poll unless the primitive can grow the heap. Anything else takes
 /// the ordinary call, which recomputes the same result or error.
-unsafe fn h_invoke_quick_primitive<const Q: u8>(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_invoke_quick_primitive<const Q: u8>(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=*ptr;
     let receiver=vm.reg(op.b);
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(Value::from_word(receiver),site.class)) {
         vm.disable_current_monomorphic_invoke();
-        unsafe { become h_invoke(vm, ptr) }
+        unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
     }
     let quick=QuickPrimitive::from_index(Q);
     let mut args=[Value::NULL;1];
@@ -20178,13 +20665,13 @@ unsafe fn h_invoke_quick_primitive<const Q: u8>(vm:&mut Interpreter, ptr:*const 
 /// Monomorphic Invoke of a Bytes native with an inline common case (kind `K`
 /// from `quick_bytes_native`; the arity matches `op.c`). Non-allocating, so no
 /// GC poll; anything else takes the ordinary native call.
-unsafe fn h_invoke_quick_bytes<const K: u8>(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_invoke_quick_bytes<const K: u8>(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=*ptr;
     let receiver=vm.reg(op.b);
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(Value::from_word(receiver),site.class)) {
         vm.disable_current_monomorphic_invoke();
-        unsafe { become h_invoke(vm, ptr) }
+        unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
     }
     let arg=if K==bytes_vm::QUICK_BYTES_LENGTH { Value::NULL } else {
         Value::from_word(vm.reg(Interpreter::packed_call_reg(&op,0)))
@@ -20210,18 +20697,18 @@ const QUICK_PRIMITIVE_HANDLERS: [Handler; QuickPrimitive::COUNT] = [
     h_invoke_quick_primitive::<12>, h_invoke_quick_primitive::<13>,
 ];
 
-unsafe fn h_invoke_mono_bytecode_small<const N: usize>(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_invoke_mono_bytecode_small<const N: usize>(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=*ptr;
     let receiver=vm.reg(op.b);
     let receiver_value=Value::from_word(receiver);
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(receiver_value,site.class)) {
         vm.disable_current_monomorphic_invoke();
-        unsafe { become h_invoke(vm, ptr) }
+        unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
     }
     let CallTarget::Bytecode(function)=site.target else {
         cold_path();
-        unsafe { become h_invoke_mono(vm, ptr) }
+        unsafe { become h_invoke_mono(vm, ptr, regs, handlers, ops) }
     };
     vm.note_monomorphic_bytecode_hit();
     let args=vm.gather_call_words_const::<N>(&op);
@@ -20229,18 +20716,18 @@ unsafe fn h_invoke_mono_bytecode_small<const N: usize>(vm:&mut Interpreter, ptr:
     dispatch_next!(vm)
 }
 
-unsafe fn h_invoke_mono_bytecode(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_invoke_mono_bytecode(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=*ptr;
     let receiver=vm.reg(op.b);
     let receiver_value=Value::from_word(receiver);
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(receiver_value,site.class)) {
         vm.disable_current_monomorphic_invoke();
-        unsafe { become h_invoke(vm, ptr) }
+        unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
     }
     let CallTarget::Bytecode(function)=site.target else {
         cold_path();
-        unsafe { become h_invoke_mono(vm, ptr) }
+        unsafe { become h_invoke_mono(vm, ptr, regs, handlers, ops) }
     };
     vm.note_monomorphic_bytecode_hit();
     h_invoke_bytecode_target(vm,&op,function,receiver);
@@ -20252,34 +20739,34 @@ unsafe fn h_invoke_mono_bytecode(vm:&mut Interpreter, ptr:*const PreparedOp){
 /// monomorphic handler (exact receiver class; any miss falls back to the
 /// generic IC and disables the site) but no profiling work on the hot path.
 /// The whole-function JIT lowers these sites to native guarded direct calls.
-unsafe fn h_invoke_direct_profiled_small<const N: usize>(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_invoke_direct_profiled_small<const N: usize>(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=*ptr;
     let receiver=vm.reg(op.b);
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(Value::from_word(receiver),site.class)) {
         vm.disable_current_monomorphic_invoke();
-        unsafe { become h_invoke(vm, ptr) }
+        unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
     }
     let CallTarget::Bytecode(function)=site.target else {
         cold_path();
-        unsafe { become h_invoke_mono(vm, ptr) }
+        unsafe { become h_invoke_mono(vm, ptr, regs, handlers, ops) }
     };
     let args=vm.gather_call_words_const::<N>(&op);
     vm.enter_method_bytecode_call(&op,function,receiver,&args[..N]);
     dispatch_next!(vm)
 }
 
-unsafe fn h_invoke_direct_profiled(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_invoke_direct_profiled(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=*ptr;
     let receiver=vm.reg(op.b);
     let site=vm.current_quick_invoke();
     if unlikely(!vm.receiver_matches_class(Value::from_word(receiver),site.class)) {
         vm.disable_current_monomorphic_invoke();
-        unsafe { become h_invoke(vm, ptr) }
+        unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
     }
     let CallTarget::Bytecode(function)=site.target else {
         cold_path();
-        unsafe { become h_invoke_mono(vm, ptr) }
+        unsafe { become h_invoke_mono(vm, ptr, regs, handlers, ops) }
     };
     h_invoke_bytecode_target(vm,&op,function,receiver);
     dispatch_next!(vm)
@@ -20370,37 +20857,34 @@ fn numeric_quick_handler_for<const PREFIX: u8>(
 /// 3/4=fused false/true branch preserving the result.
 /// PREFIX is 0=none, 1=LoadConst, 2=GetFieldClass, 3=numeric Add Invoke,
 /// 4=numeric Add Invoke followed by LoadConst.
-unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8, const PREFIX: u8>(
-    vm: &mut Interpreter,
-    ptr: *const PreparedOp,
-) {
+unsafe extern "rust-preserve-none" fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8, const PREFIX: u8>(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let ptr = if PREFIX != 0 {
         if unlikely(!vm.gate.chains() || vm.heap.shared_mode) {
             match PREFIX {
-                1 => unsafe { become h_load_const(vm, ptr) },
-                2 => unsafe { become h_get_field_class(vm, ptr) },
-                _ => unsafe { become h_invoke_num_quick_specialized::<3, 0, 0>(vm, ptr) },
+                1 => unsafe { become h_load_const(vm, ptr, regs, handlers, ops) },
+                2 => unsafe { become h_get_field_class(vm, ptr, regs, handlers, ops) },
+                _ => unsafe { become h_invoke_num_quick_specialized::<3, 0, 0>(vm, ptr, regs, handlers, ops) },
             }
         }
         let prefix = &*ptr;
         if PREFIX == 1 {
             let value = vm.hot_constant_word_unchecked(prefix.x);
-            vm.set_reg(prefix.a, value);
+            rset(regs, prefix.a, value);
             vm.advance(prefix);
         } else if PREFIX == 2 {
             if !execute_get_field_class(vm, prefix) { return; }
         } else {
-            let lhs = Value::from_word(vm.reg(prefix.b));
-            let rhs = Value::from_word(vm.reg(prefix.y as u8));
+            let lhs = Value::from_word(rget(regs, prefix.b));
+            let rhs = Value::from_word(rget(regs, prefix.y as u8));
             let (Some(lhs), Some(rhs)) = (lhs.as_num(), rhs.as_num()) else {
-                unsafe { become h_invoke(vm, ptr) }
+                unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
             };
-            vm.set_reg(prefix.a, Value::from_num(lhs + rhs).word());
+            rset(regs, prefix.a, Value::from_num(lhs + rhs).word());
             vm.advance(prefix);
             if PREFIX == 4 {
                 let load = &*ptr.add(1);
                 let value = vm.hot_constant_word_unchecked(load.x);
-                vm.set_reg(load.a, value);
+                rset(regs, load.a, value);
                 vm.advance(load);
             }
         }
@@ -20409,18 +20893,18 @@ unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8, const P
         ptr
     };
     let op = *ptr;
-    let receiver = Value::from_word(vm.reg(op.b));
+    let receiver = Value::from_word(rget(regs, op.b));
     // The site was quickened after observing Num receivers; anything else falls
     // back to the generic Invoke and is expected to be rare.
     if unlikely(!receiver.is_num()) {
-        unsafe { become h_invoke(vm, ptr) }
+        unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
     }
     let lhs = f64::from_bits(receiver.raw_bits());
 
     // Unary quick operations never read argument metadata. Every binary numeric
     // site caches its first argument register in `y` when quickened.
     let rhs_value = if OP >= 3 {
-        Some(Value::from_word(vm.reg(op.y as u8)))
+        Some(Value::from_word(rget(regs, op.y as u8)))
     } else {
         None
     };
@@ -20431,7 +20915,7 @@ unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8, const P
             8 | 9 | 10 | 11 => {
                 let Some(rhs) = rhs_value.and_then(Value::as_num) else {
                     cold_path();
-                    unsafe { become h_invoke(vm, ptr) }
+                    unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
                 };
                 match OP {
                     8 => lhs < rhs,
@@ -20448,19 +20932,16 @@ unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8, const P
 
         let branch = &*ptr.add(1);
         if BRANCH >= 3 {
-            vm.set_reg(op.a, Value::from_bool(condition).word());
+            rset(regs, op.a, Value::from_bool(condition).word());
         }
         let take = if BRANCH == 2 || BRANCH == 4 { condition } else { !condition };
-        // Make the cached PC match the logical branch instruction before taking
-        // a possible backedge so tiering observes the correct from-index/PC.
-        vm.set_pc(op.next);
+        // `op.next` is the logical branch instruction: a possible backedge
+        // reports it as the from-index to the tiering code.
         if take {
-            vm.branch_to(branch, branch.x);
+            branch_dispatch!(vm, branch, op.next, branch.x, regs, handlers, ops)
         } else {
-            vm.set_pc(branch.next);
+            dispatch_fast!(vm, branch.next, regs, handlers, ops)
         }
-        dispatch_next!(vm);
-        return;
     }
 
     let result = match OP {
@@ -20471,14 +20952,25 @@ unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8, const P
         3..=11 | 14..=18 => {
             let Some(rhs) = rhs_value.and_then(Value::as_num) else {
                 cold_path();
-                unsafe { become h_invoke(vm, ptr) }
+                unsafe { become h_invoke(vm, ptr, regs, handlers, ops) }
             };
             match OP {
                 3 => Value::from_num(lhs + rhs),
                 4 => Value::from_num(lhs - rhs),
                 5 => Value::from_num(lhs * rhs),
                 6 => Value::from_num(lhs / rhs),
-                7 => Value::from_num(lhs % rhs),
+                7 => {
+                    // Non-negative integral operands (indices, counters, hash
+                    // reduction): the machine remainder is the exact result,
+                    // without the call into fmod. A negative or -0.0 dividend
+                    // keeps fmod's sign rules.
+                    let (l, r) = (lhs as u32, rhs as u32);
+                    if likely(l as f64 == lhs && r as f64 == rhs && r != 0 && !lhs.is_sign_negative()) {
+                        Value::from_num((l % r) as f64)
+                    } else {
+                        Value::from_num(lhs % rhs)
+                    }
+                }
                 8 => Value::from_bool(lhs < rhs),
                 9 => Value::from_bool(lhs <= rhs),
                 10 => Value::from_bool(lhs > rhs),
@@ -20501,12 +20993,11 @@ unsafe fn h_invoke_num_quick_specialized<const OP: u8, const BRANCH: u8, const P
         _ => std::hint::unreachable_unchecked(),
     };
 
-    vm.set_reg(op.a, result.word());
-    vm.advance(&op);
-    dispatch_next!(vm)
+    rset(regs, op.a, result.word());
+    dispatch_fast!(vm, op.next, regs, handlers, ops)
 }
 
-unsafe fn h_call_direct_small<const N: usize>(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_call_direct_small<const N: usize>(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let words=vm.gather_call_words_const::<N>(op);
     if unsafe { function_jit::try_direct_call(vm, op, &words[..N]) } { return; }
@@ -20514,7 +21005,7 @@ unsafe fn h_call_direct_small<const N: usize>(vm:&mut Interpreter, ptr:*const Pr
     dispatch_next!(vm)
 }
 
-unsafe fn h_call_closure_small<const N: usize>(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_call_closure_small<const N: usize>(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let closure=Value::from_word(vm.reg(op.b));
     let (function,captures_ptr,capture_len)=match vm.heap.get(closure){
@@ -20526,7 +21017,7 @@ unsafe fn h_call_closure_small<const N: usize>(vm:&mut Interpreter, ptr:*const P
     dispatch_next!(vm)
 }
 
-unsafe fn h_call_direct(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_call_direct(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     if op.c <= 4 {
         let mut words=[RegisterWord(0);4];
@@ -20541,7 +21032,7 @@ unsafe fn h_call_direct(vm:&mut Interpreter, ptr:*const PreparedOp){
     }
     dispatch_next!(vm)
 }
-unsafe fn h_call_closure(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_call_closure(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let closure=Value::from_word(vm.reg(op.b));
     let (function,captures_ptr,capture_len)=match vm.heap.get(closure){
@@ -20559,7 +21050,7 @@ unsafe fn h_call_closure(vm:&mut Interpreter, ptr:*const PreparedOp){
     }
     dispatch_next!(vm)
 }
-unsafe fn h_call_primitive(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_call_primitive(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr; vm.mark_gc_point(op);
     if op.c <= 4 {
         let mut words=[RegisterWord(0);4]; let count=vm.gather_call_words_small(op,&mut words); vm.stage_runtime_call_args(&words[..count]);
@@ -20572,7 +21063,7 @@ unsafe fn h_call_primitive(vm:&mut Interpreter, ptr:*const PreparedOp){
     }
     dispatch_next!(vm)
 }
-unsafe fn h_call_foreign(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_call_foreign(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr; vm.mark_gc_point(op);
     if op.c <= 4 {
         let mut words=[RegisterWord(0);4]; let count=vm.gather_call_words_small(op,&mut words); vm.stage_runtime_call_args(&words[..count]);
@@ -20589,7 +21080,7 @@ unsafe fn h_call_foreign(vm:&mut Interpreter, ptr:*const PreparedOp){
 /// Execute a complete class definition in a single token-threaded dispatch.
 /// The compiler only emits this opcode when its absorbed BindMethod operations
 /// have no separately observable control-flow or deoptimization entry points.
-unsafe fn h_define_class_specialized(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_define_class_specialized(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     use crate::napalm_bytecode::{SpecializedDescriptor, SpecializedMethodTarget};
 
     let op = unsafe { &*ptr };
@@ -20678,7 +21169,7 @@ unsafe fn h_define_class_specialized(vm: &mut Interpreter, ptr: *const PreparedO
 /// Interface and type aliases are canonicalized into RuntimeMetadata before
 /// bytecode execution. This instruction verifies the named declaration; it must
 /// never create another contract identity or replace the existing canonical one.
-unsafe fn h_define_contract_specialized(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_define_contract_specialized(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     use crate::napalm_bytecode::SpecializedDescriptor;
 
     let op = unsafe { &*ptr };
@@ -20705,7 +21196,7 @@ unsafe fn h_define_contract_specialized(vm: &mut Interpreter, ptr: *const Prepar
 /// complete baseline semantics and independently verified GC roots.
 /// Install a persistent structural contract using the original transactional
 /// validator. Interface contracts remain open; Record contracts forbid additions.
-unsafe fn h_implement_structural_contract(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_implement_structural_contract(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     use crate::napalm_bytecode::SpecializedDescriptor;
     let op = unsafe { &*ptr };
     vm.mark_gc_point(op);
@@ -20752,7 +21243,7 @@ fn allocate_specialized_typed_array(
     Ok(value)
 }
 
-unsafe fn h_define_typed_array(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_define_typed_array(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     vm.mark_gc_point(op);
     vm.maybe_collect();
@@ -20945,19 +21436,19 @@ unsafe fn h_new_object_factory(vm: &mut Interpreter, ptr: *const PreparedOp, opc
     }
 }
 
-unsafe fn h_new_object_empty(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_new_object_empty(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     unsafe { h_new_object_factory(vm, ptr, Opcode::NewObjectEmpty) }
     dispatch_next!(vm)
 }
-unsafe fn h_new_object_with_properties(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_new_object_with_properties(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     unsafe { h_new_object_factory(vm, ptr, Opcode::NewObjectWithProperties) }
     dispatch_next!(vm)
 }
-unsafe fn h_new_interface_or_type_object(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_new_interface_or_type_object(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     unsafe { h_new_object_factory(vm, ptr, Opcode::NewInterfaceOrTypeObject) }
     dispatch_next!(vm)
 }
-unsafe fn h_new_object_shape(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_new_object_shape(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     unsafe { h_new_object_factory(vm, ptr, Opcode::NewObjectShape) }
     dispatch_next!(vm)
 }
@@ -20978,7 +21469,7 @@ fn allocate_class_instance_shell(vm: &mut Interpreter<'_>, op: &PreparedOp) -> R
     Ok(vm.heap.alloc(HeapObject::Instance(InstanceObject::nulls(op.y, count))))
 }
 
-unsafe fn h_new_class_instance(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_new_class_instance(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     // Preparation resolved Y = class slot and CACHE = constructor index.
     let slot = op.y;
@@ -21022,13 +21513,13 @@ unsafe fn h_new_class_instance(vm: &mut Interpreter, ptr: *const PreparedOp) {
     dispatch_next!(vm)
 }
 
-unsafe fn h_unsupported_specialized_opcode(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_unsupported_specialized_opcode(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     vm.fail_at(op, "specialized opcode is not implemented in the interpreter");
     dispatch_next!(vm)
 }
 
-unsafe fn h_create_class(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_create_class(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let slot=op.x;
     let superclass=if op.c!=0{
@@ -21047,9 +21538,9 @@ unsafe fn h_create_class(vm:&mut Interpreter, ptr:*const PreparedOp){
     vm.advance(op);
     dispatch_next!(vm)
 }
-unsafe fn h_bind_method(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let class_value=Value::from_word(vm.reg(op.a));let slot=match vm.heap.get(class_value){Some(HeapObject::ClassObject{class_slot})=>*class_slot,_=>{vm.fail_at(op,"BindMethod target is not a class");return;}};let function=match vm.prepared.function_by_id.get(&FuncId(op.y)).copied(){Some(v)=>v,None=>{vm.fail_at(op,"BindMethod function does not exist");return;}};let table=if op.b!=0{&mut vm.classes[slot as usize].static_methods}else{&mut vm.classes[slot as usize].instance_methods};match table.get_mut(op.x as usize){Some(entry)=>{*entry=Some(CallTarget::Bytecode(function));vm.invalidate_method_traces();vm.advance(op)},None=>vm.fail_at(op,"BindMethod symbol out of range")};dispatch_next!(vm)}
-unsafe fn h_bind_foreign_method(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let class_value=Value::from_word(vm.reg(op.a));let slot=match vm.heap.get(class_value){Some(HeapObject::ClassObject{class_slot})=>*class_slot,_=>{vm.fail_at(op,"BindForeignMethod target is not a class");return;}};let table=if op.b!=0{&mut vm.classes[slot as usize].static_methods}else{&mut vm.classes[slot as usize].instance_methods};match table.get_mut(op.x as usize){Some(entry)=>{*entry=Some(CallTarget::Foreign(ForeignFnId(op.y)));vm.invalidate_method_traces();vm.advance(op)},None=>vm.fail_at(op,"BindForeignMethod symbol out of range")};dispatch_next!(vm)}
-unsafe fn h_alloc_instance(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_bind_method(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let class_value=Value::from_word(vm.reg(op.a));let slot=match vm.heap.get(class_value){Some(HeapObject::ClassObject{class_slot})=>*class_slot,_=>{vm.fail_at(op,"BindMethod target is not a class");return;}};let function=match vm.prepared.function_by_id.get(&FuncId(op.y)).copied(){Some(v)=>v,None=>{vm.fail_at(op,"BindMethod function does not exist");return;}};let table=if op.b!=0{&mut vm.classes[slot as usize].static_methods}else{&mut vm.classes[slot as usize].instance_methods};match table.get_mut(op.x as usize){Some(entry)=>{*entry=Some(CallTarget::Bytecode(function));vm.invalidate_method_traces();vm.advance(op)},None=>vm.fail_at(op,"BindMethod symbol out of range")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_bind_foreign_method(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let class_value=Value::from_word(vm.reg(op.a));let slot=match vm.heap.get(class_value){Some(HeapObject::ClassObject{class_slot})=>*class_slot,_=>{vm.fail_at(op,"BindForeignMethod target is not a class");return;}};let table=if op.b!=0{&mut vm.classes[slot as usize].static_methods}else{&mut vm.classes[slot as usize].instance_methods};match table.get_mut(op.x as usize){Some(entry)=>{*entry=Some(CallTarget::Foreign(ForeignFnId(op.y)));vm.invalidate_method_traces();vm.advance(op)},None=>vm.fail_at(op,"BindForeignMethod symbol out of range")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_alloc_instance(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     vm.mark_gc_point(op);
     vm.maybe_collect();
@@ -21065,7 +21556,7 @@ unsafe fn h_alloc_instance(vm:&mut Interpreter, ptr:*const PreparedOp){
     vm.advance(op);
     dispatch_next!(vm)
 }
-unsafe fn h_alloc_foreign(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let size=word_i32(vm.reg(op.b));if size<0{vm.fail_at(op,"negative foreign allocation size");return;}let value=vm.heap.alloc(HeapObject::Foreign{class_slot:op.x,bytes:vec![0;size as usize]});vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_alloc_foreign(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let size=word_i32(vm.reg(op.b));if size<0{vm.fail_at(op,"negative foreign allocation size");return;}let value=vm.heap.alloc(HeapObject::Foreign{class_slot:op.x,bytes:vec![0;size as usize]});vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
 // Known-layout field bytecodes use the same write barriers, reactive tracking,
 // nullability checks and polymorphic inline caches as their baseline equivalents.
 // The prepare pass turns descriptor IDs into physical layout/field operands.
@@ -21077,7 +21568,7 @@ unsafe fn h_alloc_foreign(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*p
 ///   replaces the field-name search;
 /// anything else (dictionary maps, misses, nulls needing a trap) takes the
 /// authoritative LoadProperty path.
-unsafe fn h_get_field_shape(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_get_field_shape(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     let object = Value::from_word(unsafe { vm.reg(op.b) });
     let function = vm.current_function_index();
@@ -21125,20 +21616,39 @@ unsafe fn h_get_field_shape(vm: &mut Interpreter, ptr: *const PreparedOp) {
         prepared.structural_instance_caches[op.cache as usize] =
             StructuralInstanceCache { class_slot, field: field as u32 };
     }
-    unsafe { become h_load_property(vm, ptr) }
+    unsafe { become h_load_property(vm, ptr, regs, handlers, ops) }
 }
 
 #[inline(always)]
-unsafe fn h_set_field_shape(vm: &mut Interpreter, ptr: *const PreparedOp) {
-    unsafe { become h_store_property(vm, ptr) }
+unsafe extern "rust-preserve-none" fn h_set_field_shape(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
+    unsafe { become h_store_property(vm, ptr, regs, handlers, ops) }
 }
 
 /// Known-class field read at a relocated absolute offset (X). Y carries the
 /// compile-time facts: a nullable field needs no uninitialized-field trap.
-unsafe fn h_get_field_class(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_get_field_class(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
+    let op = unsafe { &*ptr };
+    let obj = Value::from_word(unsafe { rget(regs, op.b) });
+    if let Some(HeapObject::Instance(fields)) = vm.heap.get(obj) {
+        debug_assert!((op.x as usize) < fields.len(), "verified GetFieldClass slot is out of range");
+        let value = unsafe { *fields.get_unchecked(op.x as usize) };
+        // A null in a non-nullable field may be an uninitialized read, and a
+        // tracked read must be recorded: both take the general path.
+        let plain = !value.is_null() || op.y & crate::napalm_bytecode::FIELD_CLASS_NULLABLE != 0;
+        if likely(plain && !vm.reactive_tracking_active) {
+            unsafe { rset(regs, op.a, value.word()) };
+            dispatch_fast!(vm, op.next, regs, handlers, ops)
+        }
+    }
+    unsafe { become h_get_field_class_general(vm, ptr, regs, handlers, ops) }
+}
+
+#[inline(never)]
+unsafe extern "rust-preserve-none" fn h_get_field_class_general(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     if !unsafe { execute_get_field_class(vm, op) } { return; }
-    dispatch_next!(vm)
+    // A field read stays in its frame (dependency tracking only records).
+    dispatch_fast!(vm, op.next, regs, handlers, ops)
 }
 
 #[inline(always)]
@@ -21165,10 +21675,10 @@ unsafe fn execute_get_field_class(vm: &mut Interpreter, op: &PreparedOp) -> bool
 /// static type already satisfies the field contract: no runtime type check, no
 /// field-type clone, no generic check and a single object lookup (plus the
 /// remembered-set barrier for references).
-unsafe fn h_set_field_class(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_set_field_class(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     if op.y & crate::napalm_bytecode::FIELD_CLASS_UNCHECKED_STORE == 0 {
-        unsafe { become h_store_field(vm, ptr) }
+        unsafe { become h_store_field(vm, ptr, regs, handlers, ops) }
     }
     let obj = Value::from_word(unsafe { vm.reg(op.a) });
     let value = Value::from_word(unsafe { vm.reg(op.b) });
@@ -21182,17 +21692,22 @@ unsafe fn h_set_field_class(vm: &mut Interpreter, ptr: *const PreparedOp) {
         }
         _ => { vm.fail_at(op, "StoreField object is not an instance"); return; }
     };
-    if unlikely(vm.reactive_enabled) && old.raw_bits() != value.raw_bits() {
-        vm.reactive_trigger(obj, ReactiveSourceKind::InstanceField, op.x);
+    if unlikely(vm.reactive_enabled) {
+        // A visible change may notify observers: reload the VM's state.
+        if old.raw_bits() != value.raw_bits() {
+            vm.reactive_trigger(obj, ReactiveSourceKind::InstanceField, op.x);
+        }
+        unsafe { vm.advance(op) }
+        dispatch_next!(vm);
+        return;
     }
-    unsafe { vm.advance(op) }
-    dispatch_next!(vm)
+    dispatch_fast!(vm, op.next, regs, handlers, ops)
 }
 
 /// The optimistic method target is valid only while lookup resolves to the
 /// descriptor's function. Inherited overrides and later method rebinding take
 /// the exact original inline-cache path, including its errors and host methods.
-unsafe fn h_invoke_method_direct(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_invoke_method_direct(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { *ptr };
     let receiver = unsafe { vm.reg(op.b) };
     let receiver_value = Value::from_word(receiver);
@@ -21218,9 +21733,24 @@ unsafe fn h_invoke_method_direct(vm: &mut Interpreter, ptr: *const PreparedOp) {
     dispatch_next!(vm)
 }
 
-unsafe fn h_load_field(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_load_field(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
+    let op=&*ptr;
+    let obj=Value::from_word(rget(regs,op.b));
+    if let Some(HeapObject::Instance(fields))=vm.heap.get(obj) {
+        debug_assert!((op.x as usize) < fields.len(), "verified LoadField slot is out of range");
+        let value=*fields.get_unchecked(op.x as usize);
+        // Null (a possible uninitialized read) and tracked reads: general path.
+        if likely(!value.is_null() && !vm.reactive_tracking_active) {
+            rset(regs,op.a,value.word());
+            dispatch_fast!(vm, op.next, regs, handlers, ops)
+        }
+    }
+    become h_load_field_general(vm, ptr, regs, handlers, ops)
+}
+#[inline(never)]
+unsafe extern "rust-preserve-none" fn h_load_field_general(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     if !execute_load_field(vm, &*ptr) { return; }
-    dispatch_next!(vm)
+    dispatch_fast!(vm, (*ptr).next, regs, handlers, ops)
 }
 
 #[inline(always)]
@@ -21249,7 +21779,7 @@ unsafe fn execute_load_field(vm: &mut Interpreter, op: &PreparedOp) -> bool {
     vm.set_reg(op.a,value.word());vm.advance(op);
     true
 }
-unsafe fn h_load_field_return(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_load_field_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;let obj=Value::from_word(vm.reg(op.b));
     let slot=op.x as usize;
     let (class_slot,value)={
@@ -21274,7 +21804,7 @@ unsafe fn h_load_field_return(vm:&mut Interpreter, ptr:*const PreparedOp){
     vm.return_from_frame(value.word(),None);
     dispatch_next!(vm)
 }
-unsafe fn h_store_field(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_store_field(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;let obj=Value::from_word(vm.reg(op.a));let value=Value::from_word(vm.reg(op.b));
     let (class_slot,index,old)=match vm.heap.get(obj){
         Some(HeapObject::Instance(fields @ InstanceObject { class_slot, .. }))=>{
@@ -21296,7 +21826,7 @@ unsafe fn h_store_field(vm:&mut Interpreter, ptr:*const PreparedOp){
     vm.advance(op);
     dispatch_next!(vm)
 }
-unsafe fn h_load_static_field(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_load_static_field(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;let class=Value::from_word(vm.reg(op.b));
     let slot=match vm.heap.get(class){Some(HeapObject::ClassObject{class_slot})=>*class_slot,_=>{vm.fail_at(op,"LoadStaticField target is not class");return;}};
     let index=op.x as usize;
@@ -21314,7 +21844,7 @@ unsafe fn h_load_static_field(vm:&mut Interpreter, ptr:*const PreparedOp){
     vm.set_reg(op.a,v.word());vm.advance(op);
     dispatch_next!(vm)
 }
-unsafe fn h_load_static_field_return(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_load_static_field_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;let class=Value::from_word(vm.reg(op.b));
     let slot=match vm.heap.get(class){Some(HeapObject::ClassObject{class_slot})=>*class_slot,_=>{vm.fail_at(op,"LoadStaticField target is not class");return;}};
     let index=op.x as usize;
@@ -21332,7 +21862,7 @@ unsafe fn h_load_static_field_return(vm:&mut Interpreter, ptr:*const PreparedOp)
     vm.return_from_frame(v.word(),None);
     dispatch_next!(vm)
 }
-unsafe fn h_store_static_field(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_store_static_field(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;let class=Value::from_word(vm.reg(op.a));let value=Value::from_word(vm.reg(op.b));
     let slot=match vm.heap.get(class){Some(HeapObject::ClassObject{class_slot})=>*class_slot,_=>{vm.fail_at(op,"StoreStaticField target is not class");return;}};
     let index=op.x as usize;
@@ -21344,7 +21874,7 @@ unsafe fn h_store_static_field(vm:&mut Interpreter, ptr:*const PreparedOp){
     vm.advance(op);
     dispatch_next!(vm)
 }
-unsafe fn h_is_instance(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_is_instance(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = &*ptr;
     let value = Value::from_word(vm.reg(op.b));
     let class = Value::from_word(vm.reg(op.c));
@@ -21403,7 +21933,7 @@ fn builtin_instance_type(builtin: BuiltinId) -> Option<Type> {
     })
 }
 
-unsafe fn h_import_module(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_import_module(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let slot=match vm.prepared.module_by_name.get(&StringId(op.x)).copied(){
         Some(v)=>v,
@@ -21441,24 +21971,24 @@ unsafe fn h_import_module(vm:&mut Interpreter, ptr:*const PreparedOp){
     }
     dispatch_next!(vm)
 }
-unsafe fn h_import_variable(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let module=Value::from_word(vm.reg(op.b));let slot=match vm.heap.get(module){Some(HeapObject::ModuleObject{module_slot})=>*module_slot,_=>{vm.fail_at(op,"ImportVariable operand is not module");return;}};let name=StringId(op.x);let index=vm.modules[slot as usize].exports.get(&name).copied();match index.and_then(|i|vm.modules[slot as usize].variables.get(i as usize).copied()){Some(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},None=>vm.fail_at(op,"imported variable name is not bound")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_import_variable(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let module=Value::from_word(vm.reg(op.b));let slot=match vm.heap.get(module){Some(HeapObject::ModuleObject{module_slot})=>*module_slot,_=>{vm.fail_at(op,"ImportVariable operand is not module");return;}};let name=StringId(op.x);let index=vm.modules[slot as usize].exports.get(&name).copied();match index.and_then(|i|vm.modules[slot as usize].variables.get(i as usize).copied()){Some(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},None=>vm.fail_at(op,"imported variable name is not bound")};dispatch_next!(vm)}
 #[inline(always)]
 unsafe fn module_slot_ptr(op: &PreparedOp) -> *mut Value {
     (((op.y as u64) << 32) | op.x as u64) as usize as *mut Value
 }
 
-unsafe fn h_load_module_var(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_load_module_var(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     if unlikely(vm.is_concurrent_worker && op.cache == 0) {
         vm.fail_at(op,"concurrent worker cannot read module data; pass the value through launch arguments");
         return;
     }
     let v=*module_slot_ptr(op);
-    vm.set_reg(op.a,v.word());
-    vm.advance(op);
+    rset(regs,op.a,v.word());
+    dispatch_fast!(vm,op.next,regs,handlers,ops);
     dispatch_next!(vm)
 }
-unsafe fn h_load_module_var_return(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_load_module_var_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     if unlikely(vm.is_concurrent_worker && op.cache == 0) {
         vm.fail_at(op,"concurrent worker cannot read module data; pass the value through launch arguments");
@@ -21468,23 +21998,23 @@ unsafe fn h_load_module_var_return(vm:&mut Interpreter, ptr:*const PreparedOp){
     vm.return_from_frame(v.word(),None);
     dispatch_next!(vm)
 }
-unsafe fn h_store_module_var(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_store_module_var(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     if unlikely(vm.is_concurrent_worker) {
         vm.fail_at(op,"concurrent worker cannot write module data; return the value or pass state explicitly");
         return;
     }
-    let value=Value::from_word(vm.reg(op.a));
+    let value=Value::from_word(rget(regs,op.a));
     *module_slot_ptr(op)=value;
-    vm.advance(op);
+    dispatch_fast!(vm,op.next,regs,handlers,ops);
     dispatch_next!(vm)
 }
 
-unsafe fn h_alloc_cell(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::Cell(Box::new(vm.reg(op.b))));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_load_cell(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cell=Value::from_word(vm.reg(op.b));match vm.heap.get(cell){Some(HeapObject::Cell(value))=>{vm.set_reg(op.a,**value);vm.advance(op)},_=>vm.fail_at(op,"LoadCell operand is not cell")};dispatch_next!(vm)}
-unsafe fn h_load_cell_return(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cell=Value::from_word(vm.reg(op.b));match vm.heap.get(cell){Some(HeapObject::Cell(value))=>vm.return_from_frame(**value,None),_=>vm.fail_at(op,"LoadCell operand is not cell")};dispatch_next!(vm)}
-unsafe fn h_store_cell(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cell=Value::from_word(vm.reg(op.a));let word=vm.reg(op.b);let value=Value::from_word(word);vm.heap.remember_if_reference(cell,value);match vm.heap.get_mut(cell){Some(HeapObject::Cell(slot))=>{**slot=word;vm.advance(op)},_=>vm.fail_at(op,"StoreCell operand is not cell")};dispatch_next!(vm)}
-unsafe fn h_make_closure(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let count=((op.b as u16)|((op.c as u16)<<8)) as usize;let current=vm.current_function_index();let start=op.args_offset as usize;let current_function=vm.prepared.functions.get_unchecked(current);let mut captures=Vec::with_capacity(count);for index in 0..count{let reg=*current_function.call_args.get_unchecked(start+index);captures.push(vm.reg(reg.0));}let reference_indices=vm.prepared.functions.get_unchecked(op.x as usize).capture_reference_indices.clone();let value=vm.heap.alloc(HeapObject::Closure{function_index:op.x,captures:captures.into_boxed_slice(),reference_indices});vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_alloc_cell(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::Cell(Box::new(vm.reg(op.b))));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_load_cell(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let cell=Value::from_word(rget(regs,op.b));match vm.heap.get(cell){Some(HeapObject::Cell(value))=>{rset(regs,op.a,**value);dispatch_fast!(vm,op.next,regs,handlers,ops)},_=>vm.fail_at(op,"LoadCell operand is not cell")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_load_cell_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let cell=Value::from_word(vm.reg(op.b));match vm.heap.get(cell){Some(HeapObject::Cell(value))=>vm.return_from_frame(**value,None),_=>vm.fail_at(op,"LoadCell operand is not cell")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_store_cell(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let cell=Value::from_word(rget(regs,op.a));let word=rget(regs,op.b);let value=Value::from_word(word);vm.heap.remember_if_reference(cell,value);match vm.heap.get_mut(cell){Some(HeapObject::Cell(slot))=>{**slot=word;dispatch_fast!(vm,op.next,regs,handlers,ops)},_=>vm.fail_at(op,"StoreCell operand is not cell")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_make_closure(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let count=((op.b as u16)|((op.c as u16)<<8)) as usize;let current=vm.current_function_index();let start=op.args_offset as usize;let current_function=vm.prepared.functions.get_unchecked(current);let mut captures=Vec::with_capacity(count);for index in 0..count{let reg=*current_function.call_args.get_unchecked(start+index);captures.push(vm.reg(reg.0));}let reference_indices=vm.prepared.functions.get_unchecked(op.x as usize).capture_reference_indices.clone();let value=vm.heap.alloc(HeapObject::Closure{function_index:op.x,captures:captures.into_boxed_slice(),reference_indices});vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
 
 #[inline(always)]
 fn normalize_index(index: i32, len: usize) -> Option<usize> {
@@ -21496,12 +22026,12 @@ fn normalize_index(index: i32, len: usize) -> Option<usize> {
     len.checked_sub(distance)
 }
 
-unsafe fn h_alloc_list(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::List(Vec::new()));vm.set_reg(op.a,v.word());vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_alloc_list_cap(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let cap=word_i32(vm.reg(op.b));if cap<0{vm.fail_at(op,"negative list capacity");return;}vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::List(Vec::with_capacity(cap as usize)));vm.set_reg(op.a,v.word());vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_list_len(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let list=Value::from_word(vm.reg(op.b));match vm.heap.get(list){Some(HeapObject::List(values))=>{vm.set_reg(op.a,i32_word(values.len() as i32));vm.advance(op)},_=>vm.fail_at(op,"ListLen operand is not list")};dispatch_next!(vm)}
-unsafe fn h_list_get(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let list=Value::from_word(vm.reg(op.b));let index=word_i32(vm.reg(op.c));let value=match vm.heap.get(list){Some(HeapObject::List(values))=>normalize_index(index,values.len()).map(|i|*values.get_unchecked(i)),_=>None};match value{Some(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},None=>vm.fail_at(op,"list index out of bounds")};dispatch_next!(vm)}
-unsafe fn h_list_set(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let list=Value::from_word(vm.reg(op.a));let index=word_i32(vm.reg(op.b));let value=Value::from_word(vm.reg(op.c));if let Err(error)=vm.heap.check_list_write(list,value){vm.fail_at(op,error.message);return;}vm.heap.remember_if_reference(list,value);match vm.heap.get_mut(list){Some(HeapObject::List(values))=>if let Some(i)=normalize_index(index,values.len()){*values.get_unchecked_mut(i)=value;vm.advance(op)}else{vm.fail_at(op,"list index out of bounds")},_=>vm.fail_at(op,"ListSet operand is not list")};dispatch_next!(vm)}
-unsafe fn h_list_append(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_alloc_list(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::List(Vec::new()));vm.set_reg(op.a,v.word());vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_alloc_list_cap(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let cap=word_i32(vm.reg(op.b));if cap<0{vm.fail_at(op,"negative list capacity");return;}vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::List(Vec::with_capacity(cap as usize)));vm.set_reg(op.a,v.word());vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_list_len(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let list=Value::from_word(rget(regs,op.b));match vm.heap.get(list){Some(HeapObject::List(values))=>{rset(regs,op.a,i32_word(values.len() as i32));dispatch_fast!(vm,op.next,regs,handlers,ops)},_=>vm.fail_at(op,"ListLen operand is not list")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_list_get(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let list=Value::from_word(rget(regs,op.b));let index=word_i32(rget(regs,op.c));let value=match vm.heap.get(list){Some(HeapObject::List(values))=>normalize_index(index,values.len()).map(|i|*values.get_unchecked(i)),_=>None};match value{Some(v)=>{rset(regs,op.a,v.word());dispatch_fast!(vm,op.next,regs,handlers,ops)},None=>vm.fail_at(op,"list index out of bounds")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_list_set(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let list=Value::from_word(rget(regs,op.a));let index=word_i32(rget(regs,op.b));let value=Value::from_word(rget(regs,op.c));if let Err(error)=vm.heap.check_list_write(list,value){vm.fail_at(op,error.message);return;}vm.heap.remember_if_reference(list,value);match vm.heap.get_mut(list){Some(HeapObject::List(values))=>if let Some(i)=normalize_index(index,values.len()){*values.get_unchecked_mut(i)=value;dispatch_fast!(vm,op.next,regs,handlers,ops)}else{vm.fail_at(op,"list index out of bounds")},_=>vm.fail_at(op,"ListSet operand is not list")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_list_append(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let list=Value::from_word(vm.reg(op.a));
     let value=Value::from_word(vm.reg(op.b));
@@ -21513,7 +22043,7 @@ unsafe fn h_list_append(vm:&mut Interpreter, ptr:*const PreparedOp){
     }
     dispatch_next!(vm)
 }
-unsafe fn h_list_insert(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_list_insert(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let list=Value::from_word(vm.reg(op.a));
     let index=word_i32(vm.reg(op.b));
@@ -21526,7 +22056,7 @@ unsafe fn h_list_insert(vm:&mut Interpreter, ptr:*const PreparedOp){
     }
     dispatch_next!(vm)
 }
-unsafe fn h_list_remove_at(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_list_remove_at(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let list=Value::from_word(vm.reg(op.b));
     let index=word_i32(vm.reg(op.c));
@@ -21537,7 +22067,7 @@ unsafe fn h_list_remove_at(vm:&mut Interpreter, ptr:*const PreparedOp){
     dispatch_next!(vm)
 }
 
-unsafe fn h_alloc_map(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::Map(NapalmMap::default()));vm.set_reg(op.a,v.word());vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_alloc_map(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.mark_gc_point(op);vm.maybe_collect();let v=vm.heap.alloc(HeapObject::Map(NapalmMap::default()));vm.set_reg(op.a,v.word());vm.advance(op);dispatch_next!(vm)}
 
 fn allocate_prepared_small_map_literal<const N: usize>(
     vm: &mut Interpreter<'_>,
@@ -21597,7 +22127,7 @@ fn allocate_prepared_small_map_literal_dynamic(
     }
 }
 
-unsafe fn h_alloc_map_literal<const N: usize>(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_alloc_map_literal<const N: usize>(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     vm.mark_gc_point(op);
     vm.maybe_collect();
@@ -21611,7 +22141,7 @@ unsafe fn h_alloc_map_literal<const N: usize>(vm: &mut Interpreter, ptr: *const 
     }
     dispatch_next!(vm)
 }
-unsafe fn h_map_len(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let map=Value::from_word(vm.reg(op.b));match vm.heap.map_len(map){Some(len)=>{vm.set_reg(op.a,i32_word(len as i32));vm.advance(op)},None=>vm.fail_at(op,"MapLen operand is not map")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_map_len(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let map=Value::from_word(rget(regs,op.b));match vm.heap.map_len(map){Some(len)=>{rset(regs,op.a,i32_word(len as i32));dispatch_fast!(vm,op.next,regs,handlers,ops)},None=>vm.fail_at(op,"MapLen operand is not map")};dispatch_next!(vm)}
 fn map_get_value(
     vm: &mut Interpreter<'_>,
     map: Value,
@@ -21660,7 +22190,7 @@ fn map_set_value(
     Ok(())
 }
 
-unsafe fn h_map_get(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_map_get(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let map=Value::from_word(vm.reg(op.b));
     let key=Value::from_word(vm.reg(op.c));
@@ -21674,7 +22204,7 @@ unsafe fn h_map_get(vm:&mut Interpreter, ptr:*const PreparedOp){
     }
     dispatch_next!(vm)
 }
-unsafe fn h_map_set(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_map_set(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let map=Value::from_word(vm.reg(op.a));
     let key=Value::from_word(vm.reg(op.b));
@@ -21692,7 +22222,7 @@ unsafe fn h_map_set(vm:&mut Interpreter, ptr:*const PreparedOp){
 }
 /// Shared by baseline dispatch and both native runtime-call ABIs. Read the
 /// fourth operand after the safepoint, including when A aliases that register.
-unsafe fn h_map_lookup_or_insert(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_map_lookup_or_insert(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     vm.mark_gc_point(op);
     vm.maybe_collect();
@@ -21706,7 +22236,7 @@ unsafe fn h_map_lookup_or_insert(vm: &mut Interpreter, ptr: *const PreparedOp) {
     dispatch_next!(vm)
 }
 
-unsafe fn h_load_property(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_load_property(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     let map = Value::from_word(unsafe { vm.reg(op.b) });
     let key = Value::from_word(unsafe { vm.reg(op.c) });
@@ -21740,7 +22270,7 @@ unsafe fn h_load_property(vm: &mut Interpreter, ptr: *const PreparedOp) {
     dispatch_next!(vm)
 }
 
-unsafe fn h_store_property(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_store_property(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     let map = Value::from_word(unsafe { vm.reg(op.a) });
     let key = Value::from_word(unsafe { vm.reg(op.b) });
@@ -21786,7 +22316,7 @@ unsafe fn h_store_property(vm: &mut Interpreter, ptr: *const PreparedOp) {
     dispatch_next!(vm)
 }
 
-unsafe fn h_launch(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_launch(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     let closure = Value::from_word(unsafe { vm.reg(op.b) });
 
@@ -21828,7 +22358,7 @@ unsafe fn h_launch(vm: &mut Interpreter, ptr: *const PreparedOp) {
     dispatch_next!(vm)
 }
 
-unsafe fn h_store_property_if_present(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_store_property_if_present(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = unsafe { &*ptr };
     let presence_reg = Reg(((op.y >> 16) & 0xff) as u8);
     let present = Value::from_word(unsafe { vm.reg(presence_reg.0) });
@@ -21873,7 +22403,7 @@ unsafe fn h_store_property_if_present(vm: &mut Interpreter, ptr: *const Prepared
     dispatch_next!(vm)
 }
 
-unsafe fn h_map_remove(vm:&mut Interpreter, ptr:*const PreparedOp){
+unsafe extern "rust-preserve-none" fn h_map_remove(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){
     let op=&*ptr;
     let map=Value::from_word(vm.reg(op.b));
     let key=Value::from_word(vm.reg(op.c));
@@ -21931,58 +22461,58 @@ fn normalize_byte_index(index: i32, len: usize, allow_end: bool) -> Option<usize
     (distance <= len).then_some(len - distance)
 }
 
-unsafe fn h_string_len(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));match vm.heap.get(string){Some(HeapObject::String(s))=>{vm.set_reg(op.a,i32_word(s.code_points as i32));vm.advance(op)},_=>vm.fail_at(op,"StringLen operand is not string")};dispatch_next!(vm)}
-unsafe fn h_string_concat(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let left=Value::from_word(vm.reg(op.b));let right=Value::from_word(vm.reg(op.c));let joined=match(vm.heap.get(left),vm.heap.get(right)){(Some(HeapObject::String(a)),Some(HeapObject::String(b)))=>NapalmString::concat(a,b),_=>{vm.fail_at(op,"StringConcat operands must be strings");return;}};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::String(joined));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_string_slice(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));let start=word_i32(vm.reg(op.c));let count=word_i32(vm.reg(op.x as u8));if count<0{vm.fail_at(op,"negative string slice length");return;}let source=match vm.heap.get(string){Some(HeapObject::String(s))=>s.clone(),_=>{vm.fail_at(op,"StringSlice operand is not string");return;}};let Some(begin)=normalize_byte_index(start,source.len(),true)else{vm.fail_at(op,"string byte offset out of bounds");return;};let Some(end)=begin.checked_add(count as usize).filter(|end|*end<=source.len())else{vm.fail_at(op,"string slice out of bounds");return;};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::String(NapalmString::new(StrBytes::from(&source[begin..end]))));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_string_code_point_at(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));let index=word_i32(vm.reg(op.c));let code=match vm.heap.get(string){Some(HeapObject::String(bytes))=>normalize_byte_index(index,bytes.len(),false).map(|i|decode_napalm_code_point(bytes.as_ref(),i).0 as i32),_=>None};match code{Some(c)=>{vm.set_reg(op.a,i32_word(c));vm.advance(op)},None=>vm.fail_at(op,"string byte offset out of bounds")};dispatch_next!(vm)}
-unsafe fn h_make_range(vm:&mut Interpreter, ptr:*const PreparedOp){let op=&*ptr;let from=Value::from_word(vm.reg(op.b)).as_num();let to=Value::from_word(vm.reg(op.c)).as_num();let(Some(from),Some(to))=(from,to)else{vm.fail_at(op,"range endpoints must be numbers");return;};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::Range{from,to,inclusive:op.x!=0});vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_string_len(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let string=Value::from_word(rget(regs,op.b));match vm.heap.get(string){Some(HeapObject::String(s))=>{rset(regs,op.a,i32_word(s.code_points as i32));dispatch_fast!(vm,op.next,regs,handlers,ops)},_=>vm.fail_at(op,"StringLen operand is not string")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_string_concat(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let left=Value::from_word(vm.reg(op.b));let right=Value::from_word(vm.reg(op.c));let joined=match(vm.heap.get(left),vm.heap.get(right)){(Some(HeapObject::String(a)),Some(HeapObject::String(b)))=>NapalmString::concat(a,b),_=>{vm.fail_at(op,"StringConcat operands must be strings");return;}};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::String(joined));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_string_slice(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let string=Value::from_word(vm.reg(op.b));let start=word_i32(vm.reg(op.c));let count=word_i32(vm.reg(op.x as u8));if count<0{vm.fail_at(op,"negative string slice length");return;}let source=match vm.heap.get(string){Some(HeapObject::String(s))=>s.clone(),_=>{vm.fail_at(op,"StringSlice operand is not string");return;}};let Some(begin)=normalize_byte_index(start,source.len(),true)else{vm.fail_at(op,"string byte offset out of bounds");return;};let Some(end)=begin.checked_add(count as usize).filter(|end|*end<=source.len())else{vm.fail_at(op,"string slice out of bounds");return;};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::String(NapalmString::new(StrBytes::from(&source[begin..end]))));vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_string_code_point_at(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let string=Value::from_word(rget(regs,op.b));let index=word_i32(rget(regs,op.c));let code=match vm.heap.get(string){Some(HeapObject::String(bytes))=>normalize_byte_index(index,bytes.len(),false).map(|i|decode_napalm_code_point(bytes.as_ref(),i).0 as i32),_=>None};match code{Some(c)=>{rset(regs,op.a,i32_word(c));dispatch_fast!(vm,op.next,regs,handlers,ops)},None=>vm.fail_at(op,"string byte offset out of bounds")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_make_range(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let from=Value::from_word(vm.reg(op.b)).as_num();let to=Value::from_word(vm.reg(op.c)).as_num();let(Some(from),Some(to))=(from,to)else{vm.fail_at(op,"range endpoints must be numbers");return;};vm.mark_gc_point(op);vm.maybe_collect();let value=vm.heap.alloc(HeapObject::Range{from,to,inclusive:op.x!=0});vm.set_reg(op.a,value.word());vm.advance(op);dispatch_next!(vm)}
 
-macro_rules! int_bin_handler {($name:ident,$expr:expr)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));let b=word_i32(vm.reg(op.c));let r: i32=($expr)(a,b);vm.set_reg(op.a,i32_word(r));vm.advance(op);dispatch_next!(vm)}}}
-unsafe fn h_ineg(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));vm.set_reg(op.a,i32_word(a.wrapping_neg()));vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_ibitnot(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));vm.set_reg(op.a,i32_word(!a));vm.advance(op);dispatch_next!(vm)}
+macro_rules! int_bin_handler {($name:ident,$expr:expr)=>{unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let a=word_i32(rget(regs,op.b));let b=word_i32(rget(regs,op.c));let r: i32=($expr)(a,b);rset(regs,op.a,i32_word(r));dispatch_fast!(vm,op.next,regs,handlers,ops)}}}
+unsafe extern "rust-preserve-none" fn h_ineg(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let a=word_i32(rget(regs,op.b));rset(regs,op.a,i32_word(a.wrapping_neg()));dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_ibitnot(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let a=word_i32(rget(regs,op.b));rset(regs,op.a,i32_word(!a));dispatch_fast!(vm,op.next,regs,handlers,ops)}
 int_bin_handler!(h_iadd,|a:i32,b:i32|a.wrapping_add(b));
 int_bin_handler!(h_isub,|a:i32,b:i32|a.wrapping_sub(b));
 int_bin_handler!(h_imul,|a:i32,b:i32|a.wrapping_mul(b));
-unsafe fn h_idiv(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));let b=word_i32(vm.reg(op.c));if unlikely(b==0){vm.fail_at(op,"integer division by zero")}else if unlikely(a==i32::MIN&&b==-1){vm.set_reg(op.a,i32_word(i32::MIN));vm.advance(op)}else{vm.set_reg(op.a,i32_word(a/b));vm.advance(op)};dispatch_next!(vm)}
-unsafe fn h_irem(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_i32(vm.reg(op.b));let b=word_i32(vm.reg(op.c));if unlikely(b==0){vm.fail_at(op,"integer remainder by zero")}else{vm.set_reg(op.a,i32_word(a.wrapping_rem(b)));vm.advance(op)};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_idiv(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let a=word_i32(rget(regs,op.b));let b=word_i32(rget(regs,op.c));if unlikely(b==0){vm.fail_at(op,"integer division by zero")}else if unlikely(a==i32::MIN&&b==-1){rset(regs,op.a,i32_word(i32::MIN));dispatch_fast!(vm,op.next,regs,handlers,ops)}else{rset(regs,op.a,i32_word(a/b));dispatch_fast!(vm,op.next,regs,handlers,ops)};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_irem(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let a=word_i32(rget(regs,op.b));let b=word_i32(rget(regs,op.c));if unlikely(b==0){vm.fail_at(op,"integer remainder by zero")}else{rset(regs,op.a,i32_word(a.wrapping_rem(b)));dispatch_fast!(vm,op.next,regs,handlers,ops)};dispatch_next!(vm)}
 int_bin_handler!(h_iand,|a:i32,b:i32|a&b); int_bin_handler!(h_ior,|a:i32,b:i32|a|b); int_bin_handler!(h_ixor,|a:i32,b:i32|a^b);
 int_bin_handler!(h_ishl,|a:i32,b:i32|a.wrapping_shl((b as u32)&31));
 int_bin_handler!(h_ishru,|a:i32,b:i32|((a as u32)>>((b as u32)&31)) as i32);
 int_bin_handler!(h_isar,|a:i32,b:i32|a>>((b as u32)&31));
 
-macro_rules! f_bin_handler {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));vm.set_reg(i.a,f64_word(a $op b));vm.advance(i);dispatch_next!(vm)}}}
-unsafe fn h_fneg(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));vm.set_reg(op.a,f64_word(-a));vm.advance(op);dispatch_next!(vm)}
+macro_rules! f_bin_handler {($name:ident,$op:tt)=>{unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let i=&*ptr;let a=word_f64(rget(regs,i.b));let b=word_f64(rget(regs,i.c));rset(regs,i.a,f64_word(a $op b));dispatch_fast!(vm,i.next,regs,handlers,ops)}}}
+unsafe extern "rust-preserve-none" fn h_fneg(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let a=word_f64(rget(regs,op.b));rset(regs,op.a,f64_word(-a));dispatch_fast!(vm,op.next,regs,handlers,ops)}
 f_bin_handler!(h_fadd,+); f_bin_handler!(h_fsub,-); f_bin_handler!(h_fmul,*); f_bin_handler!(h_fdiv,/);
-unsafe fn h_frem(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));let b=word_f64(vm.reg(op.c));vm.set_reg(op.a,f64_word(a%b));vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_frem(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let a=word_f64(rget(regs,op.b));let b=word_f64(rget(regs,op.c));rset(regs,op.a,f64_word(a%b));dispatch_fast!(vm,op.next,regs,handlers,ops)}
 
-macro_rules! i_cmp_handler {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_i32(vm.reg(i.b));let b=word_i32(vm.reg(i.c));vm.set_reg(i.a,Value::from_bool(a $op b).word());vm.advance(i);dispatch_next!(vm)}}}
+macro_rules! i_cmp_handler {($name:ident,$op:tt)=>{unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let i=&*ptr;let a=word_i32(rget(regs,i.b));let b=word_i32(rget(regs,i.c));rset(regs,i.a,Value::from_bool(a $op b).word());dispatch_fast!(vm,i.next,regs,handlers,ops)}}}
 i_cmp_handler!(h_icmp_eq,==);i_cmp_handler!(h_icmp_ne,!=);i_cmp_handler!(h_icmp_lt,<);i_cmp_handler!(h_icmp_le,<=);i_cmp_handler!(h_icmp_gt,>);i_cmp_handler!(h_icmp_ge,>=);
-macro_rules! f_cmp_handler {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));vm.set_reg(i.a,Value::from_bool(a $op b).word());vm.advance(i);dispatch_next!(vm)}}}
+macro_rules! f_cmp_handler {($name:ident,$op:tt)=>{unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let i=&*ptr;let a=word_f64(rget(regs,i.b));let b=word_f64(rget(regs,i.c));rset(regs,i.a,Value::from_bool(a $op b).word());dispatch_fast!(vm,i.next,regs,handlers,ops)}}}
 f_cmp_handler!(h_fcmp_eq,==);f_cmp_handler!(h_fcmp_ne,!=);f_cmp_handler!(h_fcmp_lt,<);f_cmp_handler!(h_fcmp_le,<=);f_cmp_handler!(h_fcmp_gt,>);f_cmp_handler!(h_fcmp_ge,>=);
-unsafe fn h_ref_eq(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.set_reg(op.a,Value::from_bool(vm.reg(op.b).0==vm.reg(op.c).0).word());vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_num_to_i32(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;if let Some(v)=Value::from_word(vm.reg(op.b)).as_num(){let value=v as i32;if value as f64==v{vm.set_reg(op.a,i32_word(value));vm.advance(op);return;}}vm.fail_at(op,"NumToInt32 conversion failed");dispatch_next!(vm)}
-unsafe fn h_num_to_f64(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;match Value::from_word(vm.reg(op.b)).as_num(){Some(v)=>{vm.set_reg(op.a,f64_word(v));vm.advance(op)},None=>vm.fail_at(op,"NumToF64 operand is not Num")};dispatch_next!(vm)}
-unsafe fn h_i32_to_num(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=word_i32(vm.reg(op.b));vm.set_reg(op.a,Value::from_num(v as f64).word());vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_f64_to_num(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=word_f64(vm.reg(op.b));vm.set_reg(op.a,Value::from_num(v).word());vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_ref_eq(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;rset(regs,op.a,Value::from_bool(rget(regs,op.b).0==rget(regs,op.c).0).word());dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_num_to_i32(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;if let Some(v)=Value::from_word(rget(regs,op.b)).as_num(){let value=v as i32;if value as f64==v{rset(regs,op.a,i32_word(value));dispatch_fast!(vm,op.next,regs,handlers,ops);return;}}vm.fail_at(op,"NumToInt32 conversion failed");dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_num_to_f64(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;match Value::from_word(rget(regs,op.b)).as_num(){Some(v)=>{rset(regs,op.a,f64_word(v));dispatch_fast!(vm,op.next,regs,handlers,ops)},None=>vm.fail_at(op,"NumToF64 operand is not Num")};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_i32_to_num(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=word_i32(rget(regs,op.b));rset(regs,op.a,Value::from_num(v as f64).word());dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_f64_to_num(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=word_f64(rget(regs,op.b));rset(regs,op.a,Value::from_num(v).word());dispatch_fast!(vm,op.next,regs,handlers,ops)}
 
 // ALU+jump and ALU+return superinstructions. These are deliberately limited to
 // operations that cannot raise a language-level error, so fusion never changes
 // exception/diagnostic boundaries.
 macro_rules! fused_i_bin_jump_handler {
     ($name:ident, $expr:expr) => {
-        unsafe fn $name(vm: &mut Interpreter, ptr: *const PreparedOp) {
+        unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
             let op = &*ptr;
-            let a = word_i32(vm.reg(op.b));
-            let b = word_i32(vm.reg(op.c));
+            let a = word_i32(rget(regs,op.b));
+            let b = word_i32(rget(regs,op.c));
             let result: i32 = ($expr)(a, b);
-            vm.set_reg(op.a, i32_word(result));
-            fused_unconditional_branch(vm, ptr); dispatch_next!(vm)
+            rset(regs,op.a, i32_word(result));
+            fused_jump_dispatch!(vm, ptr, regs, handlers, ops)
         }
     };
 }
 macro_rules! fused_i_bin_return_handler {
     ($name:ident, $expr:expr) => {
-        unsafe fn $name(vm: &mut Interpreter, ptr: *const PreparedOp) {
+        unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
             let op = &*ptr;
             let a = word_i32(vm.reg(op.b));
             let b = word_i32(vm.reg(op.c));
@@ -21992,8 +22522,8 @@ macro_rules! fused_i_bin_return_handler {
     };
 }
 
-unsafe fn h_ineg_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=word_i32(vm.reg(op.b)).wrapping_neg();vm.set_reg(op.a,i32_word(v));fused_unconditional_branch(vm,ptr);dispatch_next!(vm)}
-unsafe fn h_ibitnot_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=!word_i32(vm.reg(op.b));vm.set_reg(op.a,i32_word(v));fused_unconditional_branch(vm,ptr);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_ineg_jump(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=word_i32(rget(regs,op.b)).wrapping_neg();rset(regs,op.a,i32_word(v));fused_jump_dispatch!(vm,ptr,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_ibitnot_jump(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=!word_i32(rget(regs,op.b));rset(regs,op.a,i32_word(v));fused_jump_dispatch!(vm,ptr,regs,handlers,ops)}
 fused_i_bin_jump_handler!(h_iadd_jump,|a:i32,b:i32|a.wrapping_add(b));
 fused_i_bin_jump_handler!(h_isub_jump,|a:i32,b:i32|a.wrapping_sub(b));
 fused_i_bin_jump_handler!(h_imul_jump,|a:i32,b:i32|a.wrapping_mul(b));
@@ -22004,8 +22534,8 @@ fused_i_bin_jump_handler!(h_ishl_jump,|a:i32,b:i32|a.wrapping_shl((b as u32)&31)
 fused_i_bin_jump_handler!(h_ishru_jump,|a:i32,b:i32|((a as u32)>>((b as u32)&31)) as i32);
 fused_i_bin_jump_handler!(h_isar_jump,|a:i32,b:i32|a>>((b as u32)&31));
 
-unsafe fn h_ineg_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(word_i32(vm.reg(op.b)).wrapping_neg()),None);dispatch_next!(vm)}
-unsafe fn h_ibitnot_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(!word_i32(vm.reg(op.b))),None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_ineg_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(word_i32(vm.reg(op.b)).wrapping_neg()),None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_ibitnot_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.return_from_frame(i32_word(!word_i32(vm.reg(op.b))),None);dispatch_next!(vm)}
 fused_i_bin_return_handler!(h_iadd_return,|a:i32,b:i32|a.wrapping_add(b));
 fused_i_bin_return_handler!(h_isub_return,|a:i32,b:i32|a.wrapping_sub(b));
 fused_i_bin_return_handler!(h_imul_return,|a:i32,b:i32|a.wrapping_mul(b));
@@ -22018,18 +22548,18 @@ fused_i_bin_return_handler!(h_isar_return,|a:i32,b:i32|a>>((b as u32)&31));
 
 macro_rules! fused_f_bin_jump_handler {
     ($name:ident, $op:tt) => {
-        unsafe fn $name(vm: &mut Interpreter, ptr: *const PreparedOp) {
+        unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
             let i = &*ptr;
-            let a = word_f64(vm.reg(i.b));
-            let b = word_f64(vm.reg(i.c));
-            vm.set_reg(i.a, f64_word(a $op b));
-            fused_unconditional_branch(vm, ptr); dispatch_next!(vm)
+            let a = word_f64(rget(regs,i.b));
+            let b = word_f64(rget(regs,i.c));
+            rset(regs,i.a, f64_word(a $op b));
+            fused_jump_dispatch!(vm, ptr, regs, handlers, ops)
         }
     };
 }
 macro_rules! fused_f_bin_return_handler {
     ($name:ident, $op:tt) => {
-        unsafe fn $name(vm: &mut Interpreter, ptr: *const PreparedOp) {
+        unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
             let i = &*ptr;
             let a = word_f64(vm.reg(i.b));
             let b = word_f64(vm.reg(i.c));
@@ -22037,14 +22567,14 @@ macro_rules! fused_f_bin_return_handler {
         }
     };
 }
-unsafe fn h_fneg_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let v=-word_f64(vm.reg(op.b));vm.set_reg(op.a,f64_word(v));fused_unconditional_branch(vm,ptr);dispatch_next!(vm)}
-unsafe fn h_frem_jump(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));let b=word_f64(vm.reg(op.c));vm.set_reg(op.a,f64_word(a%b));fused_unconditional_branch(vm,ptr);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_fneg_jump(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let v=-word_f64(rget(regs,op.b));rset(regs,op.a,f64_word(v));fused_jump_dispatch!(vm,ptr,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_frem_jump(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let a=word_f64(rget(regs,op.b));let b=word_f64(rget(regs,op.c));rset(regs,op.a,f64_word(a%b));fused_jump_dispatch!(vm,ptr,regs,handlers,ops)}
 fused_f_bin_jump_handler!(h_fadd_jump,+);
 fused_f_bin_jump_handler!(h_fsub_jump,-);
 fused_f_bin_jump_handler!(h_fmul_jump,*);
 fused_f_bin_jump_handler!(h_fdiv_jump,/);
-unsafe fn h_fneg_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(f64_word(-word_f64(vm.reg(op.b))),None);dispatch_next!(vm)}
-unsafe fn h_frem_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));let b=word_f64(vm.reg(op.c));vm.return_from_frame(f64_word(a%b),None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_fneg_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.return_from_frame(f64_word(-word_f64(vm.reg(op.b))),None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_frem_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let a=word_f64(vm.reg(op.b));let b=word_f64(vm.reg(op.c));vm.return_from_frame(f64_word(a%b),None);dispatch_next!(vm)}
 fused_f_bin_return_handler!(h_fadd_return,+);
 fused_f_bin_return_handler!(h_fsub_return,-);
 fused_f_bin_return_handler!(h_fmul_return,*);
@@ -22052,35 +22582,35 @@ fused_f_bin_return_handler!(h_fdiv_return,/);
 
 macro_rules! fused_i_cmp_return {
     ($name:ident, $op:tt) => {
-        unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_i32(vm.reg(i.b));let b=word_i32(vm.reg(i.c));vm.return_from_frame(Value::from_bool(a $op b).word(),None);dispatch_next!(vm)}
+        unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let i=&*ptr;let a=word_i32(vm.reg(i.b));let b=word_i32(vm.reg(i.c));vm.return_from_frame(Value::from_bool(a $op b).word(),None);dispatch_next!(vm)}
     };
 }
 macro_rules! fused_f_cmp_return {
     ($name:ident, $op:tt) => {
-        unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));vm.return_from_frame(Value::from_bool(a $op b).word(),None);dispatch_next!(vm)}
+        unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));vm.return_from_frame(Value::from_bool(a $op b).word(),None);dispatch_next!(vm)}
     };
 }
 fused_i_cmp_return!(h_icmp_eq_return,==);fused_i_cmp_return!(h_icmp_ne_return,!=);fused_i_cmp_return!(h_icmp_lt_return,<);fused_i_cmp_return!(h_icmp_le_return,<=);fused_i_cmp_return!(h_icmp_gt_return,>);fused_i_cmp_return!(h_icmp_ge_return,>=);
 fused_f_cmp_return!(h_fcmp_eq_return,==);fused_f_cmp_return!(h_fcmp_ne_return,!=);fused_f_cmp_return!(h_fcmp_lt_return,<);fused_f_cmp_return!(h_fcmp_le_return,<=);fused_f_cmp_return!(h_fcmp_gt_return,>);fused_f_cmp_return!(h_fcmp_ge_return,>=);
-unsafe fn h_ref_eq_return(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.return_from_frame(Value::from_bool(vm.reg(op.b).0==vm.reg(op.c).0).word(),None);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_ref_eq_return(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.return_from_frame(Value::from_bool(vm.reg(op.b).0==vm.reg(op.c).0).word(),None);dispatch_next!(vm)}
 
-unsafe fn h_make_fiber(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let closure=Value::from_word(vm.reg(op.b));vm.mark_gc_point(op);vm.maybe_collect();match vm.allocate_fiber(closure){Ok(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},Err(e)=>vm.fail_at(op,e.message)};dispatch_next!(vm)}
-unsafe fn h_fiber_call(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,true,false);dispatch_next!(vm)}
-unsafe fn h_fiber_try(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,true,true);dispatch_next!(vm)}
-unsafe fn h_fiber_transfer(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,false,false);dispatch_next!(vm)}
-unsafe fn h_fiber_transfer_error(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let error=Value::from_word(vm.reg(op.c));vm.transfer_error_to_fiber(op,fiber,error);dispatch_next!(vm)}
-unsafe fn h_fiber_yield(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let value=Value::from_word(vm.reg(op.b));vm.yield_current_fiber(op,value,Some(Reg(op.a)));dispatch_next!(vm)}
-unsafe fn h_fiber_suspend(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;vm.suspend_vm(op,Reg(op.a));dispatch_next!(vm)}
-unsafe fn h_fiber_abort(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let error=Value::from_word(vm.reg(op.a));if !vm.raise_value_exception(op,error){vm.abort_current_fiber(op,error)};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_make_fiber(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let closure=Value::from_word(vm.reg(op.b));vm.mark_gc_point(op);vm.maybe_collect();match vm.allocate_fiber(closure){Ok(v)=>{vm.set_reg(op.a,v.word());vm.advance(op)},Err(e)=>vm.fail_at(op,e.message)};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_fiber_call(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,true,false);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_fiber_try(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,true,true);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_fiber_transfer(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let arg=Value::from_word(vm.reg(op.c));vm.activate_fiber(op,fiber,arg,false,false);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_fiber_transfer_error(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let fiber=Value::from_word(vm.reg(op.b));let error=Value::from_word(vm.reg(op.c));vm.transfer_error_to_fiber(op,fiber,error);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_fiber_yield(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let value=Value::from_word(vm.reg(op.b));vm.yield_current_fiber(op,value,Some(Reg(op.a)));dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_fiber_suspend(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;vm.suspend_vm(op,Reg(op.a));dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_fiber_abort(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let error=Value::from_word(vm.reg(op.a));if !vm.raise_value_exception(op,error){vm.abort_current_fiber(op,error)};dispatch_next!(vm)}
 
-unsafe fn h_write_barrier(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let owner=Value::from_word(vm.reg(op.a));let value=Value::from_word(vm.reg(op.b));vm.heap.remember_if_reference(owner,value);vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_read_barrier(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let value=vm.reg(op.b);vm.set_reg(op.a,value);vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_profile_block(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let f=vm.current_function_index();let counter=vm.profile_counters.get_unchecked_mut(f).get_unchecked_mut(op.x as usize);*counter=counter.saturating_add(1);vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_profile_numeric(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let f=vm.current_function_index();let counter=vm.profile_counters.get_unchecked_mut(f).get_unchecked_mut(op.x as usize);*counter=counter.saturating_add(1);vm.advance(op);dispatch_next!(vm)}
-unsafe fn h_breakpoint(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let(f,pc)=vm.current_location(op);match vm.host.breakpoint(f,pc){Ok(())=>vm.advance(op),Err(e)=>vm.fail_at(op,e.message)};dispatch_next!(vm)}
-unsafe fn h_await(vm:&mut Interpreter,ptr:*const PreparedOp){let op=&*ptr;let promise=Value::from_word(vm.reg(op.b));vm.await_promise(op,promise,Reg(op.a));dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_write_barrier(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let owner=Value::from_word(rget(regs,op.a));let value=Value::from_word(rget(regs,op.b));vm.heap.remember_if_reference(owner,value);dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_read_barrier(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let value=rget(regs,op.b);rset(regs,op.a,value);dispatch_fast!(vm,op.next,regs,handlers,ops)}
+unsafe extern "rust-preserve-none" fn h_profile_block(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let f=vm.current_function_index();let counter=vm.profile_counters.get_unchecked_mut(f).get_unchecked_mut(op.x as usize);*counter=counter.saturating_add(1);vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_profile_numeric(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let f=vm.current_function_index();let counter=vm.profile_counters.get_unchecked_mut(f).get_unchecked_mut(op.x as usize);*counter=counter.saturating_add(1);vm.advance(op);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_breakpoint(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let(f,pc)=vm.current_location(op);match vm.host.breakpoint(f,pc){Ok(())=>vm.advance(op),Err(e)=>vm.fail_at(op,e.message)};dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_await(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let op=&*ptr;let promise=Value::from_word(vm.reg(op.b));vm.await_promise(op,promise,Reg(op.a));dispatch_next!(vm)}
 
-unsafe fn h_catch(vm: &mut Interpreter, ptr: *const PreparedOp) {
+unsafe extern "rust-preserve-none" fn h_catch(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp) {
     let op = &*ptr;
     vm.mark_gc_point(op);
 
@@ -22099,13 +22629,11 @@ unsafe fn h_catch(vm: &mut Interpreter, ptr: *const PreparedOp) {
 }
 
 
-#[inline(always)]
-unsafe fn fused_branch(vm:&mut Interpreter,ptr:*const PreparedOp,condition:bool){let op=&*ptr;let branch=&*ptr.add(1);let take=if op.flags!=0{condition}else{!condition};debug_assert_eq!(op.next,vm.hot_pc+1);vm.set_pc(op.next);if take{vm.branch_to(branch,branch.x)}else{vm.set_pc(branch.next)}}
-macro_rules! fused_i_cmp {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_i32(vm.reg(i.b));let b=word_i32(vm.reg(i.c));let condition=a $op b;vm.set_reg(i.a,Value::from_bool(condition).word());fused_branch(vm,ptr,condition);dispatch_next!(vm)}}}
+macro_rules! fused_i_cmp {($name:ident,$op:tt)=>{unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let i=&*ptr;let a=word_i32(rget(regs,i.b));let b=word_i32(rget(regs,i.c));let condition=a $op b;rset(regs,i.a,Value::from_bool(condition).word());fused_branch_dispatch!(vm,ptr,condition,regs,handlers,ops)}}}
 fused_i_cmp!(h_fused_icmp_eq_branch,==);fused_i_cmp!(h_fused_icmp_ne_branch,!=);fused_i_cmp!(h_fused_icmp_lt_branch,<);fused_i_cmp!(h_fused_icmp_le_branch,<=);fused_i_cmp!(h_fused_icmp_gt_branch,>);fused_i_cmp!(h_fused_icmp_ge_branch,>=);
-macro_rules! fused_f_cmp {($name:ident,$op:tt)=>{unsafe fn $name(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let a=word_f64(vm.reg(i.b));let b=word_f64(vm.reg(i.c));let condition=a $op b;vm.set_reg(i.a,Value::from_bool(condition).word());fused_branch(vm,ptr,condition);dispatch_next!(vm)}}}
+macro_rules! fused_f_cmp {($name:ident,$op:tt)=>{unsafe extern "rust-preserve-none" fn $name(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let i=&*ptr;let a=word_f64(rget(regs,i.b));let b=word_f64(rget(regs,i.c));let condition=a $op b;rset(regs,i.a,Value::from_bool(condition).word());fused_branch_dispatch!(vm,ptr,condition,regs,handlers,ops)}}}
 fused_f_cmp!(h_fused_fcmp_eq_branch,==);fused_f_cmp!(h_fused_fcmp_ne_branch,!=);fused_f_cmp!(h_fused_fcmp_lt_branch,<);fused_f_cmp!(h_fused_fcmp_le_branch,<=);fused_f_cmp!(h_fused_fcmp_gt_branch,>);fused_f_cmp!(h_fused_fcmp_ge_branch,>=);
-unsafe fn h_fused_ref_eq_branch(vm:&mut Interpreter,ptr:*const PreparedOp){let i=&*ptr;let condition=vm.reg(i.b).0==vm.reg(i.c).0;vm.set_reg(i.a,Value::from_bool(condition).word());fused_branch(vm,ptr,condition);dispatch_next!(vm)}
+unsafe extern "rust-preserve-none" fn h_fused_ref_eq_branch(vm: &mut Interpreter, ptr: *const PreparedOp, regs: *mut RegisterWord, handlers: *const HandlerSlot, ops: *const PreparedOp){let i=&*ptr;let condition=rget(regs,i.b).0==rget(regs,i.c).0;rset(regs,i.a,Value::from_bool(condition).word());fused_branch_dispatch!(vm,ptr,condition,regs,handlers,ops)}
 
 // =============================================================================
 // Introspection / diagnostics
@@ -23230,7 +23758,7 @@ impl TraceRuntime for Interpreter<'_> {
             let op = unsafe { self.hot_ops.add(pc) };
             self.chain_stop = false;
             self.gate.chain = bounded & !self.heap.shared_mode;
-            unsafe { handler(self, op) };
+            unsafe { self.call_handler(handler, op) };
         }
         self.chain_floor = outer_floor;
         self.chain_stop = outer_stop;
@@ -23497,8 +24025,7 @@ unsafe extern "C" fn trace_heap_write_barrier(runtime: *mut std::ffi::c_void, ob
     if object == 0 { return; }
     let vm = unsafe { &mut *(runtime as *mut Interpreter<'_>) };
     let object = unsafe { GcObject::from_address(object) };
-    // Same handle-level barrier as the interpreter: only a young stored value
-    // is remembered, never a rescan of the whole owner.
+    // Same barrier as the interpreter (see `Heap::logs_owner`).
     vm.heap.remember_store(object, Value::from_word(RegisterWord(value)));
 }
 
@@ -28376,20 +28903,28 @@ var result = CallLoop.run();
         assert!(weak.upgrade(mutator).is_none());
     }
 
-    #[test]
-    fn young_values_in_mature_owners_use_handle_remembered_set() {
+    /// Stores young values into a mature list of `prefill` numbers plus what the
+    /// rounds add, and checks the barrier `Heap::logs_owner` selects: a logged
+    /// owner (no remembered value), or a remembered value (owner left unlogged,
+    /// one entry per epoch however often the value is stored). Either way every
+    /// stored value must survive nursery and full collections.
+    fn young_values_stored_into_mature_list(prefill: usize) {
         let mut asm = Assembler::new();
         asm.emit_a(Opcode::LoadNull, 0);
         asm.emit_a(Opcode::Return, 0);
         let program = simple_program(asm.finish().unwrap(), 1);
         let mut vm = Interpreter::new(&program).unwrap();
-        let list = vm.heap.alloc(HeapObject::List(Vec::new()));
+        let list = vm.heap.alloc(HeapObject::List(vec![Value::from_num(1.0); prefill]));
         let list_root = vm.add_root(list);
         for round in 0..24 {
             // Every collection leaves the surviving list mature and unlogged.
             vm.heap.mutator.collect();
             let list_object = vm.heap.object(list).unwrap();
             assert!(unsafe { vm.heap.mutator.is_unlogged(list_object) });
+            let logs_owner = vm.heap.logs_owner(list_object);
+            if !crate::napalm_gc::settled_heap() {
+                assert_eq!(logs_owner, prefill + 2 * round <= 1024, "only a small owner is logged while collections are frequent");
+            }
             let child = vm.heap.alloc(HeapObject::String(NapalmString::new(
                 StrBytes::from(format!("young{round}").as_bytes()))));
             {
@@ -28398,18 +28933,23 @@ var result = CallLoop.run();
                 context.list_push(list, child).unwrap();
             }
             let list_object = vm.heap.object(list).unwrap();
-            assert!(unsafe { vm.heap.mutator.is_unlogged(list_object) },
-                "a young store must not log (and later rescan) the whole mature owner");
             let remembered = unsafe { &*vm.heap.remembered.handles.get() };
-            assert_eq!(remembered.iter().filter(|&&h| Some(h) == child.heap_handle()).count(), 1,
-                "the young handle is remembered once per epoch");
+            let entries = remembered.iter().filter(|&&h| Some(h) == child.heap_handle()).count();
+            if logs_owner {
+                assert!(!unsafe { vm.heap.mutator.is_unlogged(list_object) }, "the first store logs the owner");
+                assert_eq!(entries, 0, "a logged owner needs no remembered value");
+            } else {
+                assert!(unsafe { vm.heap.mutator.is_unlogged(list_object) },
+                    "a remembered value must not log (and later rescan) the whole mature owner");
+                assert_eq!(entries, 1, "the young handle is remembered once per epoch");
+            }
         }
         vm.heap.mutator.collect();
         vm.heap.collect_full();
         match vm.heap.get(list).unwrap() {
             HeapObject::List(items) => {
-                assert_eq!(items.len(), 48);
-                for (index, item) in items.iter().enumerate() {
+                assert_eq!(items.len(), prefill + 48);
+                for (index, item) in items[prefill..].iter().enumerate() {
                     let Some(HeapObject::String(text)) = vm.heap.get(*item) else {
                         panic!("element {index} was reclaimed");
                     };
@@ -28419,6 +28959,16 @@ var result = CallLoop.run();
             _ => unreachable!(),
         }
         vm.release_root(list_root);
+    }
+
+    #[test]
+    fn young_values_in_small_mature_owners_log_the_owner() {
+        young_values_stored_into_mature_list(0);
+    }
+
+    #[test]
+    fn young_values_in_large_mature_owners_use_handle_remembered_set() {
+        young_values_stored_into_mature_list(4096);
     }
 
     #[test]

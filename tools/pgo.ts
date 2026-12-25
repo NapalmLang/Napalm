@@ -1,9 +1,9 @@
 // Profile-guided optimization (PGO) build of Napalm.
 //
 // 1. Builds an instrumented Napalm (`-Cprofile-generate`).
-// 2. Trains it: every script in ./scripts and ./lsp/scripts (with the JIT and
-//    interpreter-only), the LSP test suite (live LSP sessions over stdio) and
-//    the Rust integration tests (which drive the napalm executable).
+// 2. Trains it: every script in ./scripts, ./bench and ./lsp/scripts (with the
+//    JIT and interpreter-only), the LSP test suite (live LSP sessions over stdio)
+//    and the Rust integration tests (which drive the napalm executable).
 // 3. Merges the profiles with the toolchain's `llvm-profdata`.
 // 4. Rebuilds Napalm with `-Cprofile-use`.
 //
@@ -11,6 +11,8 @@
 //   node tools/pgo.ts [options]
 //
 // Options:
+//   --benchmarks-only     Train on all Napalm benchmarks only, without the
+//                         functional scripts, LSP test suite or Rust tests.
 //   --quick               Train on the scripts only (no LSP or Rust tests).
 //   --no-lsp              Skip the LSP test suite.
 //   --no-rust-tests       Skip the Rust integration tests.
@@ -37,6 +39,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 interface Options {
+    benchmarksOnly: boolean;
     lsp: boolean;
     rustTests: boolean;
     unitTests: boolean;
@@ -63,15 +66,18 @@ const SKIP_LSP_TESTS = new Set(["build-vscode.test.mjs"]);
 const SCRIPT_ARGS: Record<string, string[]> = {
     parse_file: ["lsp/src/parser.napalm"],
 };
-/// Benchmarks timed by --compare (scripts/ and lsp/scripts/ names).
-const COMPARE_SCRIPTS = [
+/// Benchmark workloads outside ./bench. Used for training and --compare;
+/// ./bench/*.napalm is discovered automatically by benchmarkFiles().
+const BENCHMARK_SCRIPTS = [
     "scripts/fib.napalm", "scripts/trees.napalm", "scripts/lev.napalm", "scripts/jit.napalm",
     "scripts/gc.napalm", "scripts/reactive_bench.napalm", "scripts/jit_entries.napalm",
+    "scripts/concurrent.napalm", "scripts/shared_concurrent.napalm", "scripts/reactive_api_bench.napalm",
     "lsp/scripts/parser_bench.napalm", "lsp/scripts/parser_selfhost.napalm", "lsp/scripts/intelligence_smoke.napalm",
 ];
 
 function parseArgs(argv: string[]): Options {
     const options: Options = {
+        benchmarksOnly: false,
         lsp: true,
         rustTests: true,
         unitTests: false,
@@ -89,6 +95,7 @@ function parseArgs(argv: string[]): Options {
             return next;
         };
         switch (arg) {
+            case "--benchmarks-only": options.benchmarksOnly = true; break;
             case "--quick": options.lsp = false; options.rustTests = false; break;
             case "--no-lsp": options.lsp = false; break;
             case "--no-rust-tests": options.rustTests = false; break;
@@ -101,7 +108,7 @@ function parseArgs(argv: string[]): Options {
             case "--copy-to": options.copyTo = resolve(value()); break;
             case "-h":
             case "--help":
-                console.log("usage: node tools/pgo.ts [--quick] [--no-lsp] [--no-rust-tests] [--unit-tests] [--extra DIR]... [--jobs N] [--timeout S] [--compare] [--rounds N] [--copy-to DIR]");
+                console.log("usage: node tools/pgo.ts [--benchmarks-only] [--quick] [--no-lsp] [--no-rust-tests] [--unit-tests] [--extra DIR]... [--jobs N] [--timeout S] [--compare] [--rounds N] [--copy-to DIR]");
                 process.exit(0);
             default:
                 throw new Error(`unknown option ${arg}`);
@@ -210,6 +217,13 @@ function napalmFiles(dir: string): string[] {
         .sort();
 }
 
+function benchmarkFiles(): string[] {
+    return [
+        ...BENCHMARK_SCRIPTS.map((file) => join(root, file)).filter(existsSync),
+        ...napalmFiles(join(root, "bench")),
+    ];
+}
+
 function profileFiles(): string[] {
     return existsSync(dataDir) ? readdirSync(dataDir).filter((file) => file.endsWith(".profraw")) : [];
 }
@@ -268,12 +282,15 @@ function rustTestTraining(host: string, unitTests: boolean): void {
 }
 
 async function train(exe: string, host: string, options: Options): Promise<void> {
-    const scripts = [
-        ...napalmFiles(join(root, "scripts")),
-        ...napalmFiles(join(root, "lsp", "scripts")),
+    const scripts = [...new Set([
+        ...(options.benchmarksOnly ? benchmarkFiles() : [
+            ...napalmFiles(join(root, "scripts")),
+            ...napalmFiles(join(root, "bench")),
+            ...napalmFiles(join(root, "lsp", "scripts")),
+        ]),
         ...options.extra.flatMap(napalmFiles),
-    ];
-    const jobs = [...scriptJobs(exe, scripts), ...(options.lsp ? lspJobs(exe) : [])];
+    ])];
+    const jobs = [...scriptJobs(exe, scripts), ...(options.lsp && !options.benchmarksOnly ? lspJobs(exe) : [])];
     console.log(`\nTraining: ${jobs.length} runs, ${options.jobs} at a time`);
     const results = await runPool(jobs, options.jobs, options.timeoutSeconds * 1000);
     const failed = results.filter((r) => r.timedOut || r.code !== 0).length;
@@ -282,7 +299,7 @@ async function train(exe: string, host: string, options: Options): Promise<void>
         // only killed ones (timeouts) are lost.
         console.log(`  ${failed} run(s) did not pass; their profile counts as long as they exited normally.`);
     }
-    if (options.rustTests || options.unitTests) rustTestTraining(host, options.unitTests);
+    if (!options.benchmarksOnly && (options.rustTests || options.unitTests)) rustTestTraining(host, options.unitTests);
 }
 
 function median(values: number[]): number {
@@ -295,10 +312,10 @@ async function compare(pgoExe: string, rounds: number): Promise<void> {
     if (!existsSync(baseExe)) run("cargo", ["build", "--release"]);
     console.log(`\nComparing ${rounds} interleaved rounds: target/release vs PGO`);
     const times = new Map<string, { base: number[]; pgo: number[] }>();
+    const scripts = benchmarkFiles();
     for (let round = 0; round < rounds; round++) {
-        for (const script of COMPARE_SCRIPTS) {
-            const file = join(root, script);
-            if (!existsSync(file)) continue;
+        for (const file of scripts) {
+            const script = file.slice(root.length + 1);
             const entry = times.get(script) ?? { base: [], pgo: [] };
             for (const [kind, exe] of [["base", baseExe], ["pgo", pgoExe]] as const) {
                 const job: Job = { label: script, command: exe, args: [file], cwd: root, env: {} };
@@ -333,7 +350,8 @@ async function main(): Promise<void> {
     if (raw.length === 0) throw new Error(`no .profraw files were written to ${dataDir}`);
 
     console.log("\n== 3/4 Merging profiles");
-    const merged = join(dataDir, "napalm.profdata");
+    // A fresh path makes Cargo rebuild with the new profile on every run.
+    const merged = join(dataDir, `napalm-${Date.now()}.profdata`);
     run(profdata, ["merge", "-o", merged, ...raw.map((file) => join(dataDir, file))]);
     console.log(`  ${raw.length} raw profile(s) -> ${merged} (${(statSync(merged).size / 1024).toFixed(0)} KiB)`);
 

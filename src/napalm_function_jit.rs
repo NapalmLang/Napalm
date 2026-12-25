@@ -2646,7 +2646,7 @@ unsafe extern "C" fn napalm_wfjit_runtime_op(vm: *mut c_void, op_index: u32) -> 
         let numeric_quick = (op.flags & QUICK_GENERIC_DISABLED) == 0
             && NumericQuickOp::from_flag(op.flags).is_some();
         if numeric_quick || is_unfused_monomorphic_invoke_handler(current) {
-            unsafe { current(vm, &op); }
+            unsafe { vm.call_handler(current, &op); }
         } else {
             // Unsupported/polymorphic Invoke stays authoritative in baseline. The
             // native caller sees a null helper result, returns WFJIT_BAILOUT, and

@@ -21,11 +21,25 @@ pub(super) struct Optimize<'a> {
 #[derive(Default)]
 pub(super) struct Analyses {
     cfg: Option<Cfg>,
+    /// Arena the cached analyses are built in: they outlive the pass that
+    /// first asks for them, whose own scratch arena is reclaimed when it ends.
+    home: Option<std::rc::Rc<bumpalo::Bump>>,
 }
 
 impl Analyses {
+    /// Analyses cached in the scratch arena that is current now.
+    fn in_stage() -> Self {
+        Self { cfg: None, home: Some(crate::napalm_arena::bump()) }
+    }
+
     pub fn cfg<'a>(&'a mut self, f: &WfFunction) -> &'a Cfg {
-        self.cfg.get_or_insert_with(|| Cfg::new(f))
+        if self.cfg.is_none() {
+            self.cfg = Some(match &self.home {
+                Some(home) => crate::napalm_arena::with_arena(home, || Cfg::new(f)),
+                None => Cfg::new(f),
+            });
+        }
+        self.cfg.as_ref().unwrap()
     }
 
     fn invalidate_cfg(&mut self) { self.cfg = None; }
@@ -35,11 +49,14 @@ impl Optimize<'_> {
     pub fn run(&self, f: &mut WfFunction) -> Result<(), String> {
         let _scratch = crate::napalm_arena::StageArena::enter("wf-optimization");
         verify(f)?;
-        let mut analyses = Analyses::default();
+        let mut analyses = Analyses::in_stage();
+        // Each pass allocates in this arena, reclaimed when the pass ends.
+        let mut steps = crate::napalm_arena::StepArena::new();
         let profile = std::env::var_os("NAPALM_JIT_PASS_EVENTS").is_some();
         for round in 0..self.max_rounds {
             let mut changed = false;
             for pass in self.passes {
+                let _step = steps.enter();
                 let start = profile.then(std::time::Instant::now);
                 let modified = pass.run(f, &mut analyses);
                 if let Some(start) = start {
